@@ -12,9 +12,11 @@
 //!   a slow sink: at the `Close` CQE its write was still in the kernel, and the
 //!   receive buffer it read was given back to the ring. Later connections then
 //!   received into it, and the sink got their bytes.
-//! - A `ForwardToFuture` dropped with its write waiting for room in the sink:
-//!   the caller closes the sink, its descriptor number goes to a new socket,
-//!   and the runtime must not resubmit the remainder to that number.
+//!
+//! A `ForwardToFuture` dropped with its write in the kernel must not resubmit
+//! to its sink, whose descriptor the caller may close and reuse: unit tests in
+//! `backend/uring/event_loop.rs` (`a_dropped_forward_to_*`), because a short
+//! write or an `EAGAIN` from a socket sink is not reliably produced here.
 //!
 //! `RINGLINE_FIN_RUNS` sets the rounds of the slow-sink test (default 5).
 
@@ -23,7 +25,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, RawFd};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
 use ringline::{AsyncEventHandler, ConfigBuilder, ConnCtx, ParseResult, RinglineBuilder, SinkFd};
@@ -32,11 +34,8 @@ use ringline::{AsyncEventHandler, ConfigBuilder, ConnCtx, ParseResult, RinglineB
 static SERIAL: Mutex<()> = Mutex::new(());
 static MODE: AtomicUsize = AtomicUsize::new(0);
 static SINK: Mutex<Option<SocketAddr>> = Mutex::new(None);
-static TRAP: Mutex<Option<SocketAddr>> = Mutex::new(None);
 static PEER: Mutex<Option<SocketAddr>> = Mutex::new(None);
 static DONE: AtomicUsize = AtomicUsize::new(0);
-static OLD_FD: AtomicI32 = AtomicI32::new(-1);
-static NEW_FD: AtomicI32 = AtomicI32::new(-1);
 
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -135,23 +134,6 @@ impl AsyncEventHandler for H {
                     }
                     let _ = conn.send_nowait(&v);
                 },
-                // forward_to a sink that fills; give up after 100 ms, close
-                // the sink, and open a socket that takes its number.
-                3 => {
-                    let s = small_sink(SINK.lock().unwrap().unwrap());
-                    OLD_FD.store(s.as_raw_fd(), SeqCst);
-                    {
-                        let k = SinkFd::socket(s.as_fd());
-                        let _ = ringline::timeout(ms(100), conn.forward_to(&k, 1 << 30)).await;
-                    }
-                    drop(s);
-                    let t = TcpStream::connect(TRAP.lock().unwrap().unwrap()).unwrap();
-                    t.set_nonblocking(true).unwrap();
-                    NEW_FD.store(t.as_raw_fd(), SeqCst);
-                    DONE.store(1, SeqCst);
-                    ringline::sleep(ms(1500)).await;
-                    drop(t);
-                }
                 _ => {}
             }
         }
@@ -332,64 +314,4 @@ fn forward_to_after_the_close_never_sends_another_connections_bytes() {
             "FIN first {fin_first}: the sink got bytes that are not the body's: {wrong:?}"
         );
     }
-}
-
-/// A `forward_to` dropped while its write waits for room in the sink, whose
-/// descriptor the caller then closes and a new socket takes. When the old
-/// sink drains, the runtime must not send the rest to the new socket.
-#[test]
-fn a_dropped_forward_to_never_writes_to_a_reused_descriptor() {
-    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let sink = small_listener();
-    *SINK.lock().unwrap() = Some(sink.local_addr().unwrap());
-    let trap = TcpListener::bind("127.0.0.1:0").unwrap();
-    *TRAP.lock().unwrap() = Some(trap.local_addr().unwrap());
-    MODE.store(3, SeqCst);
-    DONE.store(0, SeqCst);
-    OLD_FD.store(-1, SeqCst);
-    NEW_FD.store(-1, SeqCst);
-    let (rt, handles) = RinglineBuilder::new(config(4).build().unwrap())
-        .bind("127.0.0.1:0".parse().unwrap())
-        .launch::<H>()
-        .unwrap();
-    let addr = rt.bound_addr().unwrap();
-
-    let client = TcpStream::connect(addr).unwrap();
-    let (mut k, _) = sink.accept().unwrap();
-    let writer = {
-        let mut w = client.try_clone().unwrap();
-        w.set_write_timeout(Some(ms(3000))).unwrap();
-        std::thread::spawn(move || {
-            let _ = w.write_all(&body(3, 2 << 20));
-        })
-    };
-    let t = Instant::now();
-    while DONE.load(SeqCst) == 0 && t.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(ms(5));
-    }
-    assert_eq!(DONE.load(SeqCst), 1, "the forward was given up");
-    let (mut trapped, _) = trap.accept().unwrap();
-    // The old sink drains: its socket has room again.
-    k.set_read_timeout(Some(ms(500))).unwrap();
-    let mut v = Vec::new();
-    let _ = k.read_to_end(&mut v);
-    trapped.set_read_timeout(Some(ms(500))).unwrap();
-    let mut got = Vec::new();
-    let _ = trapped.read_to_end(&mut got);
-    let reused = OLD_FD.load(SeqCst) == NEW_FD.load(SeqCst);
-    let _ = client.shutdown(Shutdown::Both);
-    let _ = writer.join();
-    rt.shutdown();
-    for h in handles {
-        let _ = h.join();
-    }
-    assert!(
-        got.is_empty(),
-        "the socket that took the closed sink's number got {} bytes (number reused: {reused})",
-        got.len()
-    );
-    assert!(
-        v.iter().enumerate().all(|(i, x)| *x == pattern(3, i)),
-        "the old sink got a prefix of the body"
-    );
 }
