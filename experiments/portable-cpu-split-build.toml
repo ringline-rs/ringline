@@ -13,7 +13,7 @@ name = "portable-cpu-split build ({ref})"
 
 [params]
 repo = "https://github.com/ringline-rs/ringline"
-ref  = "e9c98c60b8585cd33c0ddddd02c2bf8bc58268e9"
+ref  = "5471c569c7b7b7aedb1979c75065772ec56c4363"
 
 [[jobs]]
 name = "build"
@@ -24,6 +24,7 @@ type = "anvil-vm"
 shape = "z4.c"
 image = "debian-13-6.12"
 slots = 1
+memory_gib = 8
 ports = 0
 gpu = false
 payload_timeout = 5400

@@ -15,8 +15,8 @@
 #     tp   perf stat -a: user and kernel instructions, context switches,
 #          every syscall, io_uring_enter, sched_wakeup and the io_uring
 #          tracepoints the kernel has
-#     rec  perf record -a -g -e cycles,instructions -c 4000037 (profile runs;
-#          their cpu/op is not used)
+#     rec  perf record -a -g -e cycles,instructions -c 4000037, or -c 1000003
+#          in one-connection cells (profile runs; their cpu/op is not used)
 #     none no perf (the cpu/op runs)
 #   perf runs for perf_s seconds from one second after warm-up; its start and
 #   exit times go to perf/<n>-<mode>.times (monotonic ns).
@@ -28,8 +28,15 @@
 #   tcp (--echo-mode copy), fwd (--echo-mode forward), tls (--echo-mode copy
 #   --tls; client --tls), region (--echo-mode copy --registered-region
 #   --msg-size <size>).
+# - Every echo server runs with --zc-copied-fallback off, so zero-copy sends
+#   (forwarded chunks at or above send_zc_threshold, region guards) stay
+#   zero-copy after the kernel reports a copy, as builds before the fallback
+#   existed did.
 # - No repeats of invalid runs; merge.py marks Little's-law and funnel
-#   failures, and the analysis reports them.
+#   failures. The client's last step fails the job unless every planned run
+#   produced a result with client, server and perf exit status 0 and no
+#   rig_invalid mark (/home/anvil/verdict); it runs after the server has
+#   uploaded its logs and profiles, so a failed job still carries them.
 name = "portable-cpu-split {label}"
 
 [params]
@@ -236,7 +243,7 @@ cat > ctl.py <<'PY'
 #   start ARM KIND SIZE N   start the server under test for run N
 #   cpu                     schedstat CPU of its threads, monotonic ns, busy ticks per vCPU
 #   snap N LABEL            per-thread utime/stime/schedstat and /proc/stat -> snap/N-LABEL.json
-#   perf N MODE SECS        start perf for SECS s (hw: per-thread user/kernel cycles and
+#   perf N MODE SECS [PERIOD] start perf for SECS s (hw: per-thread user/kernel cycles and
 #                           instructions of the server; tp: guest-wide user/kernel instructions,
 #                           context switches, syscalls and io_uring tracepoints; rec: guest-wide
 #                           instruction samples with call graphs; none)
@@ -299,14 +306,34 @@ def threads(pid):
             pass
     return out
 
+def ksoftirqd():
+    # Every ksoftirqd/N thread: softirq work the kernel moved off the
+    # interrupted task is charged here, not to the server.
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            comm = open("/proc/%s/comm" % pid).read().strip()
+            if not comm.startswith("ksoftirqd/"):
+                continue
+            st = open("/proc/%s/stat" % pid).read()
+            f = st[st.rindex(")") + 2:].split()
+            rt = int(open("/proc/%s/schedstat" % pid).read().split()[0])
+            out.append(dict(tid=int(pid), comm=comm, utime=int(f[11]), stime=int(f[12]),
+                            cpu=int(f[36]), run_ns=rt))
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
 def snap(n, label):
     d = dict(mono_ns=time.monotonic_ns(), clk_tck=os.sysconf("SC_CLK_TCK"),
-             threads=threads(proc.pid), stat=stat_lines())
+             threads=threads(proc.pid), ksoftirqd=ksoftirqd(), stat=stat_lines())
     with open("%s/snap/%s-%s.json" % (HOME, n, label), "w") as f:
         json.dump(d, f)
     return "ok"
 
-def perf(n, mode, secs):
+def perf(n, mode, secs, period="4000037"):
     global perfp
     pre = ["sudo", "perf"]
     if mode == "hwc":
@@ -321,7 +348,7 @@ def perf(n, mode, secs):
         args = pre + ["stat", "-a", "-x,", "-e", "instructions:u,instructions:k,context-switches," + TP,
                       "-o", "%s/perf/%s-tp.csv" % (HOME, n), "--", "sleep", secs]
     elif mode == "rec":
-        args = pre + ["record", "-q", "-a", "-g", "-e", "cycles,instructions", "-c", "4000037",
+        args = pre + ["record", "-q", "-a", "-g", "-e", "cycles,instructions", "-c", period,
                       "-o", "%s/perf/%s-rec.data" % (HOME, n), "--", "sleep", secs]
     else:
         return "ok none"
@@ -381,6 +408,10 @@ def start(arm, kind, size, n):
                 ip + ":7878", "--workers", workers,
                 "--echo-mode", "forward" if kind == "fwd" else "copy",
                 "--metrics-out", "%s/metrics/%s.json" % (HOME, n)]
+        # --zc-copied-fallback off: keep zero-copy sends (forwarded chunks
+        # at or above the threshold, region guards) zero-copy after the
+        # kernel reports a copy, as builds before the fallback existed did.
+        args += ["--zc-copied-fallback", "off"]
         if kind == "tls":
             args.append("--tls")
         elif kind == "region":
@@ -426,7 +457,7 @@ while True:
             elif cmd[0] == "snap":
                 out = snap(cmd[1], cmd[2])
             elif cmd[0] == "perf":
-                out = perf(cmd[1], cmd[2], cmd[3])
+                out = perf(*cmd[1:5])
             elif cmd[0] == "perfwait":
                 out = perfwait()
             elif cmd[0] == "stop":
@@ -520,6 +551,11 @@ sudo chown -R anvil perf snap metrics 2>/dev/null
 pack_logs
 tail -5 .anvil-vm/ab-ctl.log; ls server-*.log | wc -l; ls -la server-logs.tgz perf-data.tgz
 '''
+
+[[jobs.steps]]
+type = "barrier"
+name = "reports-done"
+timeout = 4200
 
 [[jobs.steps]]
 type = "anvil-vm"
@@ -768,11 +804,11 @@ cat > merge.py <<'PY'
 # One runs.jsonl line per run. Exit 3 when the run produced no result.
 import json, os, sys
 def main(a):
-    (kind, cell, arm, mode, idx, rc, c1, m1, b1, c2, m2, b2, path, n, stop, perf_s) = a[1:17]
+    (kind, cell, arm, mode, idx, rc, c1, m1, b1, c2, m2, b2, path, n, stop, perf_s, perf_rc) = a[1:18]
     f = cell.split(":")
     conns = int(f[1])
     out = dict(n=int(n), cell=cell, kind=kind, arm=arm, mode=mode, idx=int(idx), client_rc=int(rc),
-               perf_s=int(perf_s), server_stop=stop)
+               perf_s=int(perf_s), server_stop=stop, perf_wait=perf_rc)
     if path == "START_FAILED":
         out["error"] = "server did not start: " + stop
         print(json.dumps(out)); sys.exit(3)
@@ -815,12 +851,13 @@ one_run() {  # cell arm mode idx
   local cell=$1 arm=$2 mode=$3 idx=$4 kind conns size
   kind=$(echo $cell | cut -d: -f1); conns=$(echo $cell | cut -d: -f2); size=$(echo $cell | cut -d: -f3)
   n=$((n + 1))
-  local raw="raw/$n-$kind-$conns-$arm-$mode-$idx.json" st c1="" m1="" b1="" c2="" m2="" b2="" rc=0 stp pid upid
+  local raw="raw/$n-$kind-$conns-$arm-$mode-$idx.json" st c1="" m1="" b1="" c2="" m2="" b2="" rc=0 stp pid upid prc period=4000037
+  [ "$conns" = 1 ] && period=1000003
   ctl start $arm $kind $size $n; st=$reply
   case "$st" in
     ok*) ;;
     *) echo "START FAILED $cell $arm: $st"; ctl stop
-       python3 merge.py "$kind" "$cell" "$arm" "$mode" "$idx" 0 0 0 0 0 0 0 START_FAILED "$n" "$st" {perf_s} | tee -a runs.jsonl
+       python3 merge.py "$kind" "$cell" "$arm" "$mode" "$idx" 0 0 0 0 0 0 0 START_FAILED "$n" "$st" {perf_s} none | tee -a runs.jsonl
        fails=$((fails + 1)); return ;;
   esac
   if [ "$kind" = udp ]; then
@@ -836,17 +873,17 @@ one_run() {  # cell arm mode idx
   pid=$!
   sleep $(({warmup} + 1))
   ctl cpu; read -r c1 m1 b1 <<< "$reply"
-  ctl perf $n $mode {perf_s}; echo "run $n $cell $arm $mode $idx perf: $reply"
+  ctl perf $n $mode {perf_s} $period; echo "run $n $cell $arm $mode $idx perf: $reply"
   ctl snap $n a
   sleep $(({duration} - 2))
   ctl snap $n b
   ctl cpu; read -r c2 m2 b2 <<< "$reply"
-  ctl perfwait; echo "run $n perfwait: $reply"
+  ctl perfwait; echo "run $n perfwait: $reply"; prc=$(echo "$reply" | tr ' ' '~')
   wait $pid
   rc=$?
   [ "$kind" = udp ] && { echo | sudo tee /proc/sys/net/ipv4/ip_local_reserved_ports > /dev/null; }
   ctl stop; stp=$(echo "$reply" | tr ' ' '~')
-  python3 merge.py "$kind" "$cell" "$arm" "$mode" "$idx" "$rc" "$c1" "$m1" "$b1" "$c2" "$m2" "$b2" "$raw" "$n" "$stp" {perf_s} > raw/$n-line.json
+  python3 merge.py "$kind" "$cell" "$arm" "$mode" "$idx" "$rc" "$c1" "$m1" "$b1" "$c2" "$m2" "$b2" "$raw" "$n" "$stp" {perf_s} "$prc" > raw/$n-line.json
   if [ $? = 0 ]; then fails=0; else fails=$((fails + 1)); fi
   tee -a runs.jsonl < raw/$n-line.json
   sleep 2
@@ -880,6 +917,37 @@ for tok in {cells}; do
 done 2>&1 | tee client.log
 tar czf raw.tgz raw
 echo "runs=$(wc -l < runs.jsonl)"
+cat > verdict.py <<'PY'
+# Writes "ok" when every planned run (cells x modes x arms) has a result with
+# client exit 0, server exit 0, perf exit 0 (or no perf) and no rig_invalid
+# mark; otherwise one line per problem.
+import json, sys
+cells, arms, modes = sys.argv[1].split(), sys.argv[2].split(), sys.argv[3].split()
+want = {}
+for tok in cells:
+    cell, _, a = tok.partition("@")
+    want[cell] = len(modes) * len(a.split(",") if a else arms)
+rows = [json.loads(l) for l in open("runs.jsonl") if l.strip()]
+bad = []
+for cell, k in want.items():
+    got = sum(1 for r in rows if r["cell"] == cell)
+    if got != k:
+        bad.append("%s: %d of %d runs" % (cell, got, k))
+for r in rows:
+    tag = "run %d %s %s %s" % (r["n"], r["cell"], r["arm"], r["mode"])
+    for why in ("error", "rig_invalid"):
+        if why in r:
+            bad.append("%s: %s %s" % (tag, why, r[why]))
+    if r.get("client_rc") != 0:
+        bad.append("%s: client_rc %s" % (tag, r.get("client_rc")))
+    if r.get("server_stop") != "ok~0":
+        bad.append("%s: server_stop %s" % (tag, r.get("server_stop")))
+    if r.get("perf_wait") not in ("ok~0", "ok~none"):
+        bad.append("%s: perf_wait %s" % (tag, r.get("perf_wait")))
+print("\n".join(bad) if bad else "ok")
+PY
+python3 verdict.py "{cells}" "{arms}" "{modes}" > verdict 2>&1 || echo "verdict.py failed" >> verdict
+echo "verdict:"; cat verdict
 exit 0
 '''
 
@@ -887,6 +955,17 @@ exit 0
 type = "barrier"
 name = "bench-done"
 timeout = 12600
+
+[[jobs.steps]]
+type = "barrier"
+name = "reports-done"
+timeout = 4200
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "verdict"
+payload = "cat /home/anvil/verdict; grep -qx ok /home/anvil/verdict"
 
 [[jobs.steps]]
 type = "anvil-vm"
