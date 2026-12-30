@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `ConfigBuilder::tcp_user_timeout(Duration)` sets `TCP_USER_TIMEOUT` on
+  accepted TCP connections, so a connection whose peer stops reading, or
+  stops acknowledging, ends with `ETIMEDOUT` once data has waited that
+  long, and the sends queued on it and their `SendGuard`s are released.
+  Off by default. The option is set on the TCP listener the runtime creates
+  for `bind`, and accepted sockets take it from there. It also drops a peer
+  that reads slowly, or pauses for longer than the timeout, while data
+  waits for it. Unix-domain listeners and outbound connections are not
+  affected. Linux-only, a no-op elsewhere. On mio a send in progress can
+  fail with `EPIPE` rather than `ETIMEDOUT`. Backport of #1184, an agreed
+  exception to this line taking only fixes.
+
 ### Fixed
 
 - io_uring: a zero-copy send that fails with `-ENOMEM` is sent with plain
