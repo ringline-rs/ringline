@@ -956,6 +956,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Performance
 
+- A wake from a thread other than its worker's no longer reads a global
+  `RwLock<HashMap>` or clones an `Arc` to find the worker's inbox: inboxes
+  sit in a table indexed by worker id, found with two atomic loads. An inbox
+  is under 100 bytes, kept for the life of the process after its worker
+  exits, because a waker can outlive its worker; the worker's wake handle
+  is still released when it exits. A wake for an exited worker is still
+  dropped. Measured on an 8-core AMD Threadripper 3970X guest over 8 runs
+  a side: with threads waking one worker in a tight loop, where most wakes
+  find one already pending, the mean time per wake fell from 152 to 48 ns
+  with one thread and from 1094 to 503 ns with four. When each wake waits
+  for the task to be polled, the mean wake call fell from 843 to 789 ns
+  with one thread and from 770 to 628 ns with four; the p99 of the wake
+  call and of the round trip did not change by more than run-to-run
+  noise, and the mean round trip fell from 2.19 to 1.81 µs with one thread
+  and rose from 2.70 to 2.96 µs with four, two of them on another L3 cache
+  from the worker (`experiments/ringline-153-wake-slab-ab.toml`).
+
 - On io_uring, connects with a timeout waiting to be pushed again (a full
   Unix listener backlog, or a push the ring refused) no longer cost the
   worker time in proportion to their number. Each `EAGAIN`, each wait and

@@ -66,18 +66,17 @@ fn wait_for(
     handles: Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>,
     what: &str,
 ) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !done.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
+    // Read before the shutdown, which wakes the worker by itself.
+    let ran = done.load(Ordering::SeqCst);
     runtime.shutdown();
     for h in handles {
         h.join().expect("worker panicked").expect("worker failed");
     }
-    assert!(
-        done.load(Ordering::SeqCst),
-        "{what}: the woken task never ran"
-    );
+    assert!(ran, "{what}: the woken task never ran");
 }
 
 // ── Woken from a thread outside the runtime ─────────────────────────

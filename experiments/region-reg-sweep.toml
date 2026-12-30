@@ -1,0 +1,136 @@
+# RINGLINE-141: where does the time from process start to "all regions
+# registered" go in a server that registers 50 GiB in regions of 1 GiB
+# (2 workers, z1.c guest with 2 slots on hv02, debian-13-7.1), and does it
+# scale with registered bytes?
+#
+# experiments/region-reg-bench.rs reproduces that startup (mapping advised
+# MADV_NOHUGEPAGE and zeroed, launch, register_region per GiB) and times each
+# phase from the start of main. One guest; it builds ringline main at
+# {main_rev} and, for one arm, {pinned_rev}.
+#
+# Prediction (filed in the context before the run; shortened here):
+# registration time is dominated by the kernel work of registering the regions
+# (page pinning), scales roughly linearly with registered bytes, and accounts
+# for nearly all of the startup time at 50 GiB. Refuted if the registration
+# step completes well under that time at full size, or if it does not scale
+# with size.
+#
+# Arms (w=2 unless named): TOTAL_MIB in 0, 256, 6144, 12288, 24576, 51200 with
+# fbs=1 (fixed_buffer_sends on; each register_region then
+# also reads /proc/self/smaps) and fbs=0; 51200 fbs=1 on the pinned revision;
+# 24576 fbs=1 at w=1 and w=4 (worker sweep). The 0 and 256 MiB arms are the
+# controls. Order rotates each round; {rounds} rounds. Before the rounds, one
+# run at 51200 fbs=1 w=2 in the fresh guest ("cold").
+#
+#   systemslab submit experiments/region-reg-sweep.toml --context <ctx>
+name = "ringline region registration sweep (RINGLINE-141)"
+
+[params]
+repo       = "https://github.com/ringline-rs/ringline"
+main_rev   = "8ca5f79a5cdadebcefdeac4d3c2572e8664f8348"
+pinned_rev = "12c2e21164bf76454d7aa7bb014b533c017a0d15"
+rounds     = "4"
+bench      = "region-reg-bench.rs"
+
+[[jobs]]
+name = "sweep"
+tags = ["z1.baremetal"]
+
+# The reproducer source, staged on the context as {bench} (it is
+# experiments/region-reg-bench.rs on task/ringline-141).
+[[jobs.steps]]
+uses = "systemslab/download-artifact"
+[jobs.steps.with]
+name = "{bench}"
+path = "bench.rs"
+
+[[jobs.steps]]
+uses = "anvil-vm"
+[jobs.steps.with]
+shape = "z1.c"
+slots = 2
+exclusive = true
+image = "debian-13-7.1"
+gpu = false
+boot_timeout = 600
+payload_timeout = 6600
+inputs = [{ src = "bench.rs", dest = "/home/anvil" }]
+artifacts = ["/home/anvil/sweep.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cd /home/anvil
+exec > >(tee /home/anvil/sweep.log) 2>&1
+cat /etc/anvil-instance.json 2>/dev/null; echo
+uname -srm; nproc; rustc --version; grep -E "MemTotal|MemAvailable" /proc/meminfo
+cat /sys/kernel/mm/transparent_hugepage/enabled
+sudo -n true || { echo "NO SUDO"; exit 1; }
+ulimit -Sn 65536
+
+build() {  # $1 rev, $2 out name
+  rm -rf src && git clone -q {repo} src && git -C src fetch -q origin "$1" && git -C src checkout -q "$1" || return 1
+  git -C src log --oneline -1
+  cp /home/anvil/bench.rs src/ringline/examples/region_reg_bench.rs
+  (cd src && cargo build --locked --release -q -p ringline --example region_reg_bench) || return 1
+  cp src/target/release/examples/region_reg_bench /home/anvil/$2
+}
+[ -f /home/anvil/bench.rs ] || { echo "BENCH SOURCE MISSING"; exit 1; }
+sha256sum /home/anvil/bench.rs
+build {main_rev} bench-main || { echo "BUILD FAILED main"; exit 1; }
+build {pinned_rev} bench-pinned || { echo "BUILD FAILED pinned"; exit 1; }
+rm -rf src
+sha256sum bench-main bench-pinned
+
+avail_kib() { awk '/MemAvailable/{print $2}' /proc/meminfo; }
+BASE=$(avail_kib)
+echo "MemAvailable at start ${BASE} KiB"
+
+run() {  # $1 bin, $2 mib, $3 workers, $4 fbs, $5 tag
+  # Wait for the previous run's memory to come back (ring teardown is
+  # asynchronous), up to 120 s, and record how long that took.
+  w0=$(date +%s%N)
+  for _ in $(seq 1 240); do
+    [ "$(avail_kib)" -ge $((BASE * 95 / 100)) ] && break; sleep 0.5
+  done
+  waited=$(( ($(date +%s%N) - w0) / 1000000 ))
+  need=$(( $2 * 1024 + 4 * 1024 * 1024 ))
+  if [ "$(avail_kib)" -lt "$need" ]; then
+    echo "SKIP tag=$5 mib=$2 avail=$(avail_kib)"; return
+  fi
+  a=$(date +%s%N)
+  out=$(sudo prlimit --memlock=unlimited -- env TOTAL_MIB=$2 WORKERS=$3 FBS=$4 LABEL=$5 ./$1 2>&1); rc=$?
+  b=$(date +%s%N)
+  echo "$out" | grep -E "^(RESULT|REGIONS)" | sed "s/^/$5 /"
+  echo "$out" | grep -v -E "^(RESULT|REGIONS)" | tail -5 | sed "s/^/$5 log: /"
+  echo "RUN tag=$5 bin=$1 mib=$2 workers=$3 fbs=$4 rc=$rc wall_ms=$(( (b - a) / 1000000 )) waited_ms=$waited avail_after_kib=$(avail_kib)"
+}
+
+# The cold run: the first touch of this guest's memory.
+run bench-main 51200 2 1 cold
+
+ARMS="m0f1 m0f0 m256f1 m256f0 m6144f1 m6144f0 m12288f1 m12288f0 m24576f1 m24576f0 m51200f1 m51200f0 p51200f1 w1m24576f1 w4m24576f1"
+for r in $(seq 1 {rounds}); do
+  for a in $ARMS; do
+    case $a in
+      p*) bin=bench-pinned; s=${a#p} ;;
+      *)  bin=bench-main; s=$a ;;
+    esac
+    w=2
+    case $s in w*) w=${s:1:1}; s=${s:2} ;; esac
+    s=${s#m}; mib=${s%f*}; fbs=${s##*f}
+    run $bin $mib $w $fbs "r$r-$a"
+  done
+  # Rotate: the next round starts one arm later.
+  ARMS="$(echo $ARMS | awk '{for(i=2;i<=NF;i++) printf "%s ", $i; print $1}')"
+done
+echo "SWEEP DONE"
+exit 0
+'''
+
+[[jobs.steps]]
+type = "shell"
+command = '''
+grep -q "SWEEP DONE" sweep.log || { echo "sweep did not finish"; exit 1; }
+grep -c "^RUN .* rc=0" sweep.log
+! grep -q "BUILD FAILED\|NO SUDO" sweep.log
+'''
