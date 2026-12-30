@@ -48,8 +48,10 @@
 //!   armed only while a receive waits, and [`Caps::READ_CLOSED`] is not set.
 //! - A socket error that a `Hangup` peek or a `Writable` probe reads may
 //!   have been cleared by that read (`SO_ERROR` always, a peek on Linux),
-//!   so the backend keeps it, and a following `Recv` reports it after any
-//!   bytes received before the error. A `Recv` or `Hangup` on a descriptor
+//!   so the backend keeps it. A following `Recv` reports it after any
+//!   bytes received before the error, and a `Send` or `SendV` that then
+//!   fails with `EPIPE` reports it instead and leaves it kept. A `Recv` or
+//!   `Hangup` on a descriptor
 //!   with a stored error makes its call even when the readable flag is
 //!   clear.
 //! - `Connect` calls `connect(2)` and, when it is in progress, reads

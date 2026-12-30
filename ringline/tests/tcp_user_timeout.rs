@@ -222,11 +222,18 @@ fn ends_within_the_bound(builder: RinglineBuilder, case: &str) {
         seen.send
     );
     // A zero-copy send is still in progress when the connection ends. A
-    // copied one (`MioBackend`, or io_uring's plain fallback) goes into the
-    // socket buffer, which on loopback grows to take all of it, so it
-    // completes first.
+    // copied one (`MioBackend`, or io_uring's plain fallback) completes first
+    // when the socket buffers take all of it, and otherwise fails with the
+    // same error; which of the two depends on the host's `tcp_wmem` and
+    // `tcp_rmem`.
     if stayed_zero_copy() {
         assert_eq!(seen.send, "Err(TimedOut)", "{case}");
+    } else {
+        assert!(
+            seen.send == "Err(TimedOut)" || seen.send == format!("Ok({GUARD_LEN})"),
+            "{case}: the send was {}",
+            seen.send
+        );
     }
     assert!(
         wait_guards_dropped(Duration::from_secs(5)),
