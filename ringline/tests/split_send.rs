@@ -1022,10 +1022,17 @@ fn a_forward_installed_before_a_split_send_does_not_land_between_pieces() {
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     stream.write_all(b"g").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    // Send the forward's bytes only once the message has begun to arrive:
+    // the split send is then between pieces, since the message is larger
+    // than the socket buffers take. Sent after a fixed sleep instead, they
+    // could arrive in the go byte's receive under load, where `go` consumed
+    // them and the forward waited for bytes that never came ("handler ran"
+    // after the read timeout, RINGLINE-182).
+    let mut got = vec![0u8; 1];
+    stream
+        .read_exact(&mut got)
+        .expect("the message's first byte");
     stream.write_all(b"FWD").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
-    let mut got = Vec::new();
     let _ = stream.read_to_end(&mut got);
     shutdown.shutdown();
     common::join_workers(&shutdown, handles);
@@ -1089,10 +1096,20 @@ fn a_running_forward_after_a_dropped_split_send_names_the_truncation() {
         .set_read_timeout(Some(Duration::from_secs(20)))
         .unwrap();
     stream.write_all(b"g").unwrap();
-    std::thread::sleep(Duration::from_millis(100));
+    // Send the forward's bytes only once the message has begun to arrive:
+    // sent earlier, they can share the go byte's receive, where `go`
+    // consumes them. The dropped split send shuts the write half, so EOF
+    // can arrive before the handler records the forward's result.
+    let mut got = vec![0u8; 1];
+    stream
+        .read_exact(&mut got)
+        .expect("the message's first byte");
     stream.write_all(b"FWD").unwrap();
-    let mut got = Vec::new();
     let _ = stream.read_to_end(&mut got);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while FWD_AFTER.lock().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     shutdown.shutdown();
     common::join_workers(&shutdown, handles);
     let (kind, raw, msg) = FWD_AFTER.lock().unwrap().take().expect("handler ran");
