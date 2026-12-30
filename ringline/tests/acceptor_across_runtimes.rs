@@ -22,9 +22,15 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 struct Handler;
 
+/// When set, the next accepted connection asks its worker to shut down.
+static STOP_FROM_HANDLER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl AsyncEventHandler for Handler {
     fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
         async move {
+            if STOP_FROM_HANDLER.load(std::sync::atomic::Ordering::SeqCst) {
+                conn.request_shutdown();
+            }
             let _ = conn.send_nowait(b"ok");
             std::future::pending::<()>().await;
         }
@@ -170,4 +176,32 @@ fn a_runtime_can_bind_the_address_of_one_just_stopped() {
     }
     runtime.shutdown();
     join(pending);
+}
+
+/// When the workers stop on a handler's `request_shutdown`, the acceptor
+/// closes the listening socket, and the port is free while the handle is
+/// still held.
+#[test]
+fn the_port_is_free_after_a_handler_stops_the_runtime() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    STOP_FROM_HANDLER.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (runtime, handles) = launch("127.0.0.1:0".parse().unwrap());
+    let addr = runtime.bound_addr().expect("bound address");
+    let client = TcpStream::connect(addr).expect("connect");
+    join(handles);
+    STOP_FROM_HANDLER.store(false, std::sync::atomic::Ordering::SeqCst);
+    drop(client);
+    // The acceptor sees its worker gone at the next connection it takes.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match TcpListener::bind(addr) {
+            Ok(_) => break,
+            Err(_) if Instant::now() < deadline => {
+                let _ = TcpStream::connect(addr);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("port still held with the handle alive: {e}"),
+        }
+    }
+    drop(runtime);
 }

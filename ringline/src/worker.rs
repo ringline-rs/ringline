@@ -5,7 +5,7 @@ use std::os::fd::IntoRawFd;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::Duration;
 
@@ -101,11 +101,11 @@ impl WorkerReadFd {
 pub struct ShutdownHandle {
     shutdown_flag: Arc<AtomicBool>,
     worker_wake_handles: Vec<crate::wakeup::WakeHandle>,
-    /// This handle's reference to the listening socket; the acceptor holds
-    /// the other. `shutdown` takes and drops it. The socket closes when the
-    /// last reference drops, so no thread is left holding a descriptor
-    /// number that another socket could reuse.
-    listener: Mutex<Option<Arc<OwnedFd>>>,
+    /// The listening socket, which the acceptor thread owns and closes when
+    /// it exits. `shutdown` upgrades this to reach the socket, so it never
+    /// acts on a descriptor number another socket has reused, and the
+    /// acceptor never accepts on one.
+    listener: Mutex<Option<Weak<OwnedFd>>>,
     /// Disconnects when the acceptor thread has dropped its reference to the
     /// listening socket.
     acceptor_exited: Option<crossbeam_channel::Receiver<()>>,
@@ -232,12 +232,12 @@ impl ShutdownHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(listener) = listener {
+        if let Some(listener) = listener.and_then(|weak| weak.upgrade()) {
             // shutdown(SHUT_RD): on Linux this wakes a thread blocked in
             // accept4 (with EINVAL) and releases the bound port at once.
             // Elsewhere the acceptor sees the flag within
-            // `acceptor::STOP_CHECK_INTERVAL_MS`. The socket itself closes
-            // when the acceptor drops its reference too, never from under it.
+            // `acceptor::STOP_CHECK_INTERVAL_MS`. The socket closes when the
+            // acceptor and this upgrade have both let go, never under either.
             unsafe {
                 libc::shutdown(listener.as_raw_fd(), libc::SHUT_RD);
             }
@@ -919,7 +919,7 @@ impl RinglineBuilder {
             // socket that nothing else owns.
             let listener = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
             let acceptor_config = AcceptorConfig {
-                listener: listener.clone(),
+                listener: Arc::clone(&listener),
                 worker_channels: pending_worker_txs.expect("worker senders must exist"),
                 worker_wake_handles: worker_wake_fds.clone(),
                 shutdown_flag: shutdown_flag.clone(),
@@ -949,7 +949,7 @@ impl RinglineBuilder {
                 rollback_workers(&shutdown_flag, &worker_wake_fds, handles);
                 return Err(crate::error::Error::Io(error));
             }
-            (Some(listener), Some(exited_rx), bound_addr)
+            (Some(Arc::downgrade(&listener)), Some(exited_rx), bound_addr)
         } else {
             (None, None, None)
         };

@@ -7,9 +7,10 @@ use crossbeam_channel::Sender;
 
 /// Configuration for the centralized acceptor thread.
 pub struct AcceptorConfig {
-    /// The listening socket. The acceptor's hold keeps it open while the
+    /// The listening socket, owned by the acceptor: it stays open while the
     /// acceptor runs, so the number it accepts on cannot be reused by another
-    /// socket; `ShutdownHandle` holds the other reference.
+    /// socket, and closes when the acceptor returns. `ShutdownHandle` holds a
+    /// `Weak` to it and upgrades it only for `shutdown(SHUT_RD)`.
     pub listener: Arc<OwnedFd>,
     /// Per-worker channels to send accepted (fd, peer_addr) pairs.
     pub worker_channels: Vec<Sender<(RawFd, SocketAddr)>>,
