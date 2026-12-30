@@ -579,9 +579,11 @@ fn a_unix_peers_full_shutdown_fails_the_send_without_a_tick() {
 }
 
 /// A TCP peer that does not read shuts down both directions while a send waits
-/// for room. macOS fails the next write with `EPIPE` (the peer's kernel resets
-/// the connection when data arrives after its `SHUT_RD`), and the error reaches
-/// the backend as an event. Linux sends nothing for `SHUT_RD`, so the peer's
+/// for room. On macOS the peer's kernel resets the connection when data arrives
+/// after its `SHUT_RD`, and that reaches the backend as an event. The send
+/// fails with `ECONNRESET` if the backend's hangup check read the socket's
+/// error before the write, and otherwise with the write's own error, `EPIPE` or
+/// `ECONNRESET`. Linux sends nothing for `SHUT_RD`, so the peer's
 /// window stays closed and the send waits, on both backends, until the peer
 /// closes, which resets the connection because it holds unread data. Either
 /// way the send must fail, never finish, within 3 s of the close, and the
@@ -614,7 +616,10 @@ fn a_tcp_peers_full_shutdown_fails_the_send_by_its_close() {
         start.elapsed()
     );
     if cfg!(target_vendor = "apple") {
-        assert_eq!(after_shutdown, libc::EPIPE, "macOS fails the write");
+        assert!(
+            after_shutdown == libc::EPIPE || after_shutdown == libc::ECONNRESET,
+            "macOS fails the write before the peer closes, got errno {after_shutdown}"
+        );
     }
     drop(peer);
     let deadline = Instant::now() + Duration::from_secs(3);
