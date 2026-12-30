@@ -50,6 +50,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- mio: a connection whose peer closed first (with a FIN, or an error such as
+  a reset) is torn down when its task returns or closes it. The close took
+  the closed receive side for a close already in progress and did nothing.
+  The socket stayed open, so a peer that had only shut down its write half
+  never saw the end of the stream, and the slot was never released: after
+  `max_connections` such connections, new ones were closed on accept. A TLS
+  connection whose peer went away during the handshake has no task to close
+  it, so the runtime now closes it, and a `connect_tls` waiting on it fails
+  with `UnexpectedEof` or the read's error instead of never resolving.
+  Backport of #370 (issue #368), except that on this line a FIN after the
+  connection is established does not close it: the task does, by returning
+  or calling `close`. A task spawned from `on_accept` can no longer go on
+  sending after `on_accept` has returned; after a peer's FIN it could,
+  because the close did nothing.
+- mio: a close waits until the connection's queued sends have reached the
+  socket, or a write fails, as on io_uring. It used to try once and drop the
+  rest. A peer that stops reading therefore keeps its slot, its descriptor
+  and the queued bytes after the task has returned, where the close used to
+  release them at once; `ConfigBuilder::tcp_user_timeout` bounds this on
+  Linux for accepted connections. While a close waits, further sends on the
+  connection fail with `NotConnected`. Part of the backport of #370.
+- mio: a TLS peer whose close_notify is read together with the end of its
+  handshake ends the receive side. The task used to see the end only when the
+  peer also sent a FIN, so a task that read to the end before it replied, and
+  a peer that waited for the reply, waited for each other.
 - io_uring: a zero-copy send that gets `-EAGAIN` waits for room and sends
   the rest. After the peer shuts down its write half and keeps reading, the
   kernel returns `-EAGAIN` to a large guarded send whose rest does not fit
