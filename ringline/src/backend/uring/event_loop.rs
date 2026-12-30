@@ -2394,9 +2394,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // TCP only: a merged listener is never a Unix socket
             // (SO_REUSEPORT does not apply to one), and never a socket from
             // `bind_fd`, which `launch()` refuses in merged mode.
+            //
+            // `TCP_USER_TIMEOUT` comes from the listener too
+            // (`acceptor::accepted_user_timeout` is `None` for a listener the
+            // runtime created); `tests/tcp_user_timeout.rs` shows it through
+            // multishot accept.
             crate::acceptor::apply_accepted_sockopts(
                 raw_fd,
                 crate::acceptor::accepted_nodelay(self.driver.tcp_nodelay, false, false),
+                None,
             );
             let peer = crate::backend::sockaddr::getpeername_peer_addr(raw_fd).unwrap_or(
                 crate::connection::PeerAddr::Tcp(std::net::SocketAddr::from(([0, 0, 0, 0], 0))),
@@ -12726,6 +12732,82 @@ mod tests {
             "the connection stays open while the bytes are unread"
         );
         assert_eq!(cs.write, crate::connection::WriteHalf::Shutdown);
+    }
+
+    /// A zero-copy send that fails with `-ENOBUFS` leaves no gap in the
+    /// stream: the send queued behind it fails without reaching the ring,
+    /// and a later send is refused with `EPIPE` without reaching it either,
+    /// while the connection stays open for the bytes its task has not read.
+    /// `-ENOBUFS` is not retried or copied; it ends the write half as any
+    /// other send error does.
+    #[test]
+    fn a_zero_copy_send_enobufs_leaves_no_gap_in_the_stream() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let generation = el.driver.connections.generation(conn_index);
+        let iovecs = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 100,
+        }];
+        let guards = [const { None }; crate::buffer::send_slab::MAX_GUARDS];
+        let (slab_idx, _msg) = el
+            .driver
+            .send_slab
+            .allocate(conn_index, generation, &iovecs, u16::MAX, guards, 0, 100)
+            .expect("slab room");
+        let failed = await_slab(&mut el, conn_index, slab_idx, 100);
+        let behind = built_copy_send(&mut el, conn_index, b"behind");
+        let queued = await_slot(&mut el, conn_index, behind.pool_slot, 6);
+        let state = &mut el.driver.send_queues[conn_index as usize];
+        state.queue.push_back(behind);
+        state.in_flight = true;
+
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(ud.raw(), -libc::ENOBUFS, 0);
+        // The abort reads the socket: bytes the peer sent, then empty.
+        let (recv, buf) = abort_drain_receive(&el, conn_index);
+        // SAFETY: the receive's buffer has room for `recv_direct_region` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(b"ping".as_ptr(), buf, 4) };
+        el.driver.ring.last_pushed = None;
+        el.test_dispatch_cqe(recv.raw(), 4, 0);
+        let (recv, _buf) = abort_drain_receive(&el, conn_index);
+        el.test_dispatch_cqe(recv.raw(), -libc::EAGAIN, 0);
+
+        assert_eq!(
+            send_result(&mut el, failed)
+                .expect("the failed send settled")
+                .expect_err("it failed")
+                .raw_os_error(),
+            Some(libc::ENOBUFS)
+        );
+        assert_eq!(
+            send_result(&mut el, queued)
+                .expect("the drained send settled")
+                .expect_err("it never reached the wire")
+                .kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+        assert!(!el.driver.send_slab.in_use(slab_idx));
+        assert!(el.driver.send_queues[conn_index as usize].queue.is_empty());
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert!(!cs.close_requested(), "open while bytes are unread");
+        assert_eq!(cs.write, crate::connection::WriteHalf::Shutdown);
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+
+        el.driver.ring.last_pushed = None;
+        let late = {
+            let mut ctx = el.driver.make_ctx();
+            ctx.send(crate::handler::ConnId::new(conn_index, generation), b"late")
+        };
+        assert_eq!(
+            late.expect_err("a later send is refused").raw_os_error(),
+            Some(libc::EPIPE)
+        );
+        assert!(
+            el.driver.ring.last_pushed.is_none(),
+            "the later send reached the ring"
+        );
     }
 
     /// A receive that returns bytes is followed by another, with or without

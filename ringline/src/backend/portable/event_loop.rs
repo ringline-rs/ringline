@@ -10290,6 +10290,107 @@ mod tests {
         );
     }
 
+    /// A send that fails leaves no gap in the stream, here with `ENOBUFS`,
+    /// which a zero-copy send can return: the send queued behind it fails
+    /// without reaching the socket, and a later send is refused at once with
+    /// `EPIPE`, while the connection stays open for the bytes its task has
+    /// not read. The peer receives only the bytes of the failed send, which
+    /// the backend wrote before the test replaced its completion's result.
+    #[test]
+    fn a_send_error_leaves_no_gap_in_the_stream() {
+        use std::io::{Read, Write};
+        // Small rings: on `UringBackend` a default-sized ring's setup can
+        // fail with `ENOMEM` on a host short of memory (#1091).
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .sq_entries(64)
+            .cq_entries(256)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .no_fs()
+            .build()
+            .expect("valid test config");
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        let generation = el.driver.connections.generation(conn_index);
+        client.write_all(b"ping").expect("client write");
+        wait_for_bytes(&el, conn_index, 4);
+        let ctx = ConnCtx::new(conn_index, generation);
+        let mut failed = in_poll(&mut el, || ctx.send(b"failed")).expect("queued");
+        el.driver.submit_dirty_sends();
+        let mut behind = in_poll(&mut el, || ctx.send(b"behind")).expect("queued");
+        el.driver.submit_dirty_sends();
+
+        let mut completion = None;
+        for _ in 0..50 {
+            let mut out = Vec::new();
+            el.driver
+                .backend
+                .wait(&mut out, Some(Duration::from_millis(10)))
+                .expect("wait");
+            for c in out {
+                if completion.is_none() && decode_user_data(c.user_data).0 == UD_SEND {
+                    completion = Some(c);
+                } else {
+                    el.handle_completion(c);
+                }
+            }
+            if completion.is_some() {
+                break;
+            }
+        }
+        let mut completion = completion.expect("the send completed");
+        completion.result = -libc::ENOBUFS;
+        el.handle_completion(completion);
+        pump_until(&mut el, |el| !el.driver.abort_drain_pending(conn_index));
+        el.deliver_settled_sends();
+
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for (name, send, errno) in [
+            ("failed", &mut failed, Some(libc::ENOBUFS)),
+            ("behind", &mut behind, Some(libc::ENOBUFS)),
+        ] {
+            match in_poll(&mut el, || std::pin::Pin::new(&mut *send).poll(&mut cx)) {
+                std::task::Poll::Ready(Err(e)) => {
+                    assert_eq!(e.raw_os_error(), errno, "{name}: {e}")
+                }
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        let late = in_poll(&mut el, || ctx.send(b"late"));
+        assert_eq!(
+            late.err().and_then(|e| e.raw_os_error()),
+            Some(libc::EPIPE),
+            "a later send fails at once"
+        );
+        let cs = el.driver.connections.get(conn_index).unwrap();
+        assert_eq!(cs.write, crate::connection::WriteHalf::Shutdown);
+        assert!(!cs_closing(&el, conn_index), "the bytes are unread");
+        assert_eq!(el.driver.accumulators.data(conn_index), b"ping");
+
+        for _ in 0..10 {
+            el.driver.submit_dirty_sends();
+            el.wait_for_io(Some(Duration::from_millis(10)))
+                .expect("wait_for_io");
+        }
+        client
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .expect("read timeout");
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            match client.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                Err(e) => panic!("client read: {e}"),
+            }
+        }
+        assert_eq!(got, b"failed", "nothing follows the failed send");
+    }
+
     /// A receive that returns bytes is followed by another non-blocking
     /// receive until one finds the socket empty (`-EAGAIN`), delivering every
     /// queued chunk before the send's error.
