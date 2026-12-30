@@ -74,3 +74,31 @@ Verdict: large, worthwhile only after a workload shows the recv memcpy at
 the top of a profile on >=6.15 kernels with capable NICs. Not this phase.
 Prereq checklist for revisiting: kernel >= 6.15 on the rig, NIC with HDS
 (mlx5/bnxt/ice), a profile showing accumulator append >= ~5% of worker CPU.
+
+## `-ENOMEM` from a zero-copy send
+
+From Linux 6.15, a `SendMsgZc` from memory that is not a registered buffer
+charges its pages to the user's `RLIMIT_MEMLOCK` while it is in flight. When
+the pages do not fit, the operation fails with `-ENOMEM` and sends nothing.
+`handle_send_msg_zc` marks the slab entry `plain_send` and sends the rest of
+it with plain `sendmsg`s from the same iovecs (same `SendMsgZc` tag; a plain
+`sendmsg` CQE has no `IORING_CQE_F_MORE`, so no notification is counted for
+it). Partial-write resubmits and a resubmit parked on a full SQ
+(`drain_zc_retries`) stay plain. An `-ENOMEM` from the plain fallback is a
+send error, so each send takes at most one, counted by the `ringline/pool`
+counter `send_zc_enomem`. A process with `CAP_IPC_LOCK` in the initial user
+namespace is not charged. Inside a `send_chain`, `-ENOMEM` fails the chain
+(#642).
+
+## `-EOPNOTSUPP` from a zero-copy send
+
+A socket that does not do zero-copy, such as a Unix-domain one, fails a
+`SendMsgZc` with `-EOPNOTSUPP`, having sent nothing. `handle_send_msg_zc`
+takes it the way it takes `-ENOMEM`: the entry is marked `plain_send` and the
+rest goes out as plain `sendmsg`s, so a guarded send on a Unix-domain
+connection arrives whole and the connection stays usable (as on main, #829).
+It is not counted in `send_zc_enomem`. Since a failed send ends the
+connection, treating it as a send error would close every Unix-domain
+connection that sends a guard above `send_zc_threshold`, where 0.6.12 only
+returned the error. Inside a `send_chain` it still fails the chain, which
+ends the connection.

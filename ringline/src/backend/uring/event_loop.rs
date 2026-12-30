@@ -2029,8 +2029,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         self.driver.send_copy_pool.release(pool_slot);
-        self.driver.drain_conn_send_queue(conn_index);
-        self.driver.note_send_finalized(conn_index);
+        if result < 0 {
+            self.end_after_send_error(conn_index);
+        } else {
+            self.driver.drain_conn_send_queue(conn_index);
+            self.driver.note_send_finalized(conn_index);
+        }
 
         let io_result = if result == 0 {
             Ok(0u32)
@@ -2076,8 +2080,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // this connection.
         if result < 0 {
             self.driver.send_copy_pool.release(pool_slot);
-            self.driver.drain_conn_send_queue(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.end_after_send_error(conn_index);
             self.executor
                 .wake_send(conn_index, Err(io::Error::from_raw_os_error(-result)));
             return;
@@ -2131,6 +2134,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// and fails the waiter.
     fn close_submitted(&self, conn_index: u32) -> bool {
         self.driver.send_queues[conn_index as usize].close_submitted
+    }
+
+    /// A send failed, so bytes of it, or of the sends queued behind it, will
+    /// never reach the peer. Drop the queue and close the connection, so that
+    /// no later send reaches the peer after the gap; the reader is woken to
+    /// see the close. The caller wakes the sender with the error.
+    fn end_after_send_error(&mut self, conn_index: u32) {
+        self.driver.drain_conn_send_queue(conn_index);
+        self.executor.wake_recv(conn_index);
+        self.driver.close_connection(conn_index);
     }
 
     /// Release the backing pool slots of a coalesced send, then the slab entry.
@@ -2239,10 +2252,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
-        // Real error — release everything and drain the connection's queue.
+        // Real error — release everything and end the connection: bytes of
+        // this send, and the sends queued behind it, are missing.
         self.release_coalesced(slab_idx);
-        self.driver.drain_conn_send_queue(conn_index);
-        self.driver.note_send_finalized(conn_index);
+        if result < 0 {
+            self.end_after_send_error(conn_index);
+        } else {
+            self.driver.drain_conn_send_queue(conn_index);
+            self.driver.note_send_finalized(conn_index);
+        }
         let io_result = if result == 0 {
             Ok(0u32)
         } else {
@@ -2268,8 +2286,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         if result < 0 {
             self.release_coalesced(slab_idx);
-            self.driver.drain_conn_send_queue(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.end_after_send_error(conn_index);
             self.executor
                 .wake_send(conn_index, Err(io::Error::from_raw_os_error(-result)));
             return;
@@ -2396,9 +2413,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         // Real error — replenish bids, release, and unwind the connection.
+        // A send queued behind this one would follow the gap, so an error
+        // ends the connection.
         self.release_recv_forward(slab_idx);
-        self.driver.submit_next_queued(conn_index);
-        self.driver.note_send_finalized(conn_index);
+        if result < 0 {
+            self.end_after_send_error(conn_index);
+        } else {
+            self.driver.submit_next_queued(conn_index);
+            self.driver.note_send_finalized(conn_index);
+        }
         let io_result = if result == 0 {
             Ok(0u32)
         } else {
@@ -2424,8 +2447,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         if result < 0 {
             self.release_recv_forward(slab_idx);
-            self.driver.submit_next_queued(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.end_after_send_error(conn_index);
             self.executor
                 .wake_send(conn_index, Err(io::Error::from_raw_os_error(-result)));
             return;
@@ -2785,9 +2807,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .user_data(new_ud.raw());
 
                 if unsafe { self.driver.ring.push_sqe(&entry) }.is_err() {
-                    // SQ full — replenish and give up.
+                    // SQ full — replenish and give up. The rest of this
+                    // send is missing, so end the connection rather than
+                    // send what is queued behind it.
                     self.driver.pending_replenish.push(bid);
-                    self.driver.submit_next_queued(conn_index);
+                    self.end_after_send_error(conn_index);
+                    self.executor.wake_send(
+                        conn_index,
+                        Err(io::Error::other("SQ full during recv-buffer send resubmit")),
+                    );
                 }
                 return;
             }
@@ -2800,9 +2828,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
-        // Error or zero-length send.
+        // Error or zero-length send. An error ends the connection: a send
+        // queued behind this one would follow the gap.
         self.driver.pending_replenish.push(bid);
-        self.driver.submit_next_queued(conn_index);
+        if result < 0 {
+            self.end_after_send_error(conn_index);
+        } else {
+            self.driver.submit_next_queued(conn_index);
+        }
 
         let io_result = if result == 0 {
             Ok(0u32)
@@ -2810,6 +2843,25 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             Err(io::Error::from_raw_os_error(-result))
         };
         self.executor.wake_send(conn_index, io_result);
+    }
+
+    /// (Re)submit the unsent part of a `SendMsgZc` slab entry: zero-copy, or
+    /// a plain `sendmsg` once a `SendMsgZc` of the entry got `-ENOMEM`.
+    fn submit_zc_entry(
+        &mut self,
+        conn_index: u32,
+        msg_ptr: *const libc::msghdr,
+        slab_idx: u16,
+    ) -> io::Result<()> {
+        if self.driver.send_slab.plain_send(slab_idx) {
+            self.driver
+                .ring
+                .submit_send_msg_zc_plain(conn_index, msg_ptr, slab_idx)
+        } else {
+            self.driver
+                .ring
+                .submit_send_msg_zc(conn_index, msg_ptr, slab_idx)
+        }
     }
 
     fn handle_send_msg_zc(&mut self, ud: UserData, result: i32, flags: u32) {
@@ -2907,6 +2959,41 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.send_slab.inc_pending_notifs(slab_idx);
         }
 
+        // A `SendMsgZc` that sent nothing and left the connection healthy:
+        // - ENOMEM: the pages the send would pin do not fit under
+        //   `RLIMIT_MEMLOCK` (charged from Linux 6.15) (#642);
+        // - EOPNOTSUPP: the socket does not do zero-copy, as a Unix-domain
+        //   one does not (#829). On 0.6.12 the caller got the error and the
+        //   connection stayed usable; closing it now would break that.
+        // The entry's memory (pool slot and guards) stays valid until the
+        // entry is released, so send the rest of it with plain `sendmsg`s,
+        // which pin nothing, rather than drop it and every send queued behind
+        // it. Either error once the entry is already plain is a real send
+        // error.
+        if (result == -libc::ENOMEM || result == -libc::EOPNOTSUPP)
+            && !self.driver.send_slab.plain_send(slab_idx)
+            && !self.close_submitted(conn_index)
+        {
+            if result == -libc::ENOMEM {
+                metrics::POOL.increment(metrics::pool::SEND_ZC_ENOMEM);
+            }
+            self.driver.send_slab.set_plain_send(slab_idx);
+            let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
+            if self
+                .driver
+                .ring
+                .submit_send_msg_zc_plain(conn_index, msg_ptr, slab_idx)
+                .is_err()
+            {
+                // SQ full: `drain_zc_retries` resubmits it, plain.
+                let generation = self.driver.connections.generation(conn_index);
+                self.driver
+                    .pending_zc_retries
+                    .push((conn_index, generation, slab_idx, 0));
+            }
+            return;
+        }
+
         #[allow(clippy::collapsible_if)]
         if result > 0 {
             if let Some(msg_ptr) = self.driver.send_slab.try_advance(slab_idx, result as u32) {
@@ -2928,13 +3015,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     );
                     return;
                 }
-                // Partial send — resubmit the remainder.
-                if self
-                    .driver
-                    .ring
-                    .submit_send_msg_zc(conn_index, msg_ptr, slab_idx)
-                    .is_ok()
-                {
+                // Partial send — resubmit the remainder, with a plain
+                // `sendmsg` if a `SendMsgZc` of this entry got ENOMEM.
+                if self.submit_zc_entry(conn_index, msg_ptr, slab_idx).is_ok() {
                     return;
                 }
                 // Resubmission failed (SQ full) — queue for retry on the
@@ -2965,7 +3048,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             metrics::BYTES.add(metrics::bytes::SENT, total_len as u64);
             self.driver.submit_next_queued(conn_index);
         } else {
-            self.driver.drain_conn_send_queue(conn_index);
+            self.end_after_send_error(conn_index);
         }
 
         let io_result = if result >= 0 {
@@ -3341,7 +3424,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if chain.first_error.is_none() {
             self.driver.submit_next_queued(conn_index);
         } else {
-            self.driver.drain_conn_send_queue(conn_index);
+            // A failed link cancels the links after it, so bytes are missing.
+            self.end_after_send_error(conn_index);
         }
 
         self.executor.wake_send(conn_index, io_result);
@@ -3932,12 +4016,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 continue;
             }
             let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
-            if self
-                .driver
-                .ring
-                .submit_send_msg_zc(conn_index, msg_ptr, slab_idx)
-                .is_err()
-            {
+            if self.submit_zc_entry(conn_index, msg_ptr, slab_idx).is_err() {
                 self.driver.pending_zc_retries.push((
                     conn_index,
                     generation,
@@ -6170,6 +6249,314 @@ mod tests {
             el.driver.send_slab.should_release(slab_idx) || !el.driver.send_slab.in_use(slab_idx),
             "slab entry leaked after ZC send error"
         );
+    }
+
+    /// A `SendMsgZc` that gets `-ENOMEM` (its pages do not fit under
+    /// `RLIMIT_MEMLOCK`) keeps its entry and the send queue, and sends the
+    /// rest of the entry with plain `sendmsg`s, partial writes included. The
+    /// entry waits for the ENOMEM's notification before it is released
+    /// (#642).
+    #[test]
+    fn zc_enomem_sends_the_rest_of_the_entry_plain() {
+        const F_MORE: u32 = 2; // IORING_CQE_F_MORE
+        const F_NOTIF: u32 = 8; // IORING_CQE_F_NOTIF
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        el.executor.send_waiters[conn_index as usize] = true;
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+
+        el.test_dispatch_cqe(ud.raw(), -libc::ENOMEM, F_MORE);
+        assert!(el.driver.send_slab.in_use(slab_idx), "entry kept");
+        assert!(
+            el.driver.send_slab.plain_send(slab_idx),
+            "the rest is sent plain"
+        );
+        assert!(
+            el.driver.send_queues[conn_index as usize].in_flight,
+            "the send is still in flight"
+        );
+        assert!(
+            el.executor.send_waiters[conn_index as usize],
+            "the sender is not woken"
+        );
+
+        // A short plain write, then the rest. Plain CQEs carry no F_MORE.
+        el.test_dispatch_cqe(ud.raw(), 40, 0);
+        assert!(el.executor.send_waiters[conn_index as usize]);
+        el.test_dispatch_cqe(ud.raw(), 60, 0);
+        assert!(
+            !el.executor.send_waiters[conn_index as usize],
+            "woken when the whole entry is sent"
+        );
+        assert!(
+            el.driver.send_slab.in_use(slab_idx),
+            "the entry must wait for the ENOMEM's notification"
+        );
+        el.test_dispatch_cqe(ud.raw(), 0, F_NOTIF);
+        assert!(
+            !el.driver.send_slab.in_use(slab_idx),
+            "released after the notification"
+        );
+    }
+
+    /// `-ENOMEM` from the plain fallback is a send error: each send takes at
+    /// most one zero-copy `-ENOMEM`.
+    #[test]
+    fn zc_enomem_on_the_plain_fallback_fails_the_send() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        el.executor.send_waiters[conn_index as usize] = true;
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+
+        el.test_dispatch_cqe(ud.raw(), -libc::ENOMEM, 0);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        el.test_dispatch_cqe(ud.raw(), -libc::ENOMEM, 0);
+        assert!(
+            !el.driver.send_slab.in_use(slab_idx),
+            "the entry is released"
+        );
+        assert!(
+            !el.executor.send_waiters[conn_index as usize],
+            "the sender is woken with the error"
+        );
+    }
+
+    /// A send that fails leaves bytes missing from the stream, so every send
+    /// completion's error path ends the connection: the send queued behind
+    /// the failed one is released without being sent, the connection is
+    /// closing, and the sender is woken. Before, the plain, coalesced,
+    /// recv-forward and zero-copy paths drained the queue (or sent the next
+    /// queued send) and left the connection open, so a later send reached
+    /// the peer after the gap. A failed `send_chain` (its link's error
+    /// cancels the links after it) is one of the cases. The reader is woken
+    /// too, so a task parked on a read sees the end.
+    #[test]
+    fn every_send_error_ends_the_connection() {
+        type Setup = fn(&mut AsyncEventLoop<NoopHandler>, u32) -> UserData;
+        let cases: [(&str, Setup); 9] = [
+            ("Send", |el, ci| {
+                let g = el.driver.connections.generation(ci);
+                let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g))
+            }),
+            ("SendPollOut", |el, ci| {
+                let g = el.driver.connections.generation(ci);
+                let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                UserData::encode(
+                    OpTag::SendPollOut,
+                    ci,
+                    UserData::send_pollout_payload(slot, false, g),
+                )
+            }),
+            ("SendMsgCoalesced", |el, ci| {
+                let idx = alloc_coalesced_entry(el, ci);
+                UserData::encode(OpTag::SendMsgCoalesced, ci, idx as u32)
+            }),
+            ("SendMsgCoalescedPollOut", |el, ci| {
+                let idx = alloc_coalesced_entry(el, ci);
+                UserData::encode(OpTag::SendMsgCoalescedPollOut, ci, idx as u32)
+            }),
+            ("SendRecvBufsCoalesced", |el, ci| {
+                let idx = alloc_recv_forward_entry(el, ci);
+                UserData::encode(OpTag::SendRecvBufsCoalesced, ci, idx as u32)
+            }),
+            ("SendRecvBufsCoalescedPollOut", |el, ci| {
+                let idx = alloc_recv_forward_entry(el, ci);
+                UserData::encode(OpTag::SendRecvBufsCoalescedPollOut, ci, idx as u32)
+            }),
+            ("SendRecvBuf", |el, ci| {
+                el.driver.send_recv_buf_remaining[ci as usize] = 5;
+                el.driver.send_recv_buf_original_lens[ci as usize] = 5;
+                UserData::encode(OpTag::SendRecvBuf, ci, 0)
+            }),
+            ("SendMsgZc", |el, ci| {
+                let idx = alloc_zc_entry(el, ci);
+                UserData::encode(OpTag::SendMsgZc, ci, idx as u32)
+            }),
+            ("send_chain", |el, ci| {
+                el.driver.chain_table.start(ci, 1, 5);
+                let g = el.driver.connections.generation(ci);
+                let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g))
+            }),
+        ];
+        for (name, setup) in cases {
+            let mut el = make_test_loop();
+            let conn_index = accept_connection(&mut el);
+            let ud = setup(&mut el, conn_index);
+            let queued = built_copy_send(&mut el, conn_index, b"after the gap");
+            let queued_slot = queued.pool_slot;
+            let state = &mut el.driver.send_queues[conn_index as usize];
+            state.queue.push_back(queued);
+            state.in_flight = true;
+            el.executor.send_waiters[conn_index as usize] = true;
+            el.executor.recv_waiters[conn_index as usize] = true;
+
+            el.test_dispatch_cqe(ud.raw(), -libc::ECONNRESET, 0);
+
+            assert!(
+                !el.driver.send_copy_pool.in_use(queued_slot),
+                "{name}: the queued send is released, not sent"
+            );
+            assert!(
+                el.driver.send_queues[conn_index as usize].queue.is_empty(),
+                "{name}: queue emptied"
+            );
+            let conn = el.driver.connections.get(conn_index);
+            assert!(
+                conn.is_none_or(|c| matches!(c.recv_mode, RecvMode::Closed)),
+                "{name}: the connection must close after a send error"
+            );
+            assert!(
+                !el.executor.send_waiters[conn_index as usize],
+                "{name}: the sender is woken"
+            );
+            assert!(
+                !el.executor.recv_waiters[conn_index as usize],
+                "{name}: the reader is woken"
+            );
+        }
+    }
+
+    /// A recv-forward send whose remainder cannot be resubmitted (the SQ is
+    /// still full after a submit) gives up, and the rest of it is missing
+    /// from the stream, so the connection ends: the queued send behind it is
+    /// released without being sent and the sender gets the error.
+    #[test]
+    fn a_recv_forward_send_that_gives_up_on_a_full_sq_ends_the_connection() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        el.driver.send_recv_buf_remaining[conn_index as usize] = 10;
+        el.driver.send_recv_buf_original_lens[conn_index as usize] = 10;
+        let ud = UserData::encode(OpTag::SendRecvBuf, conn_index, 0);
+        let queued = built_copy_send(&mut el, conn_index, b"after the gap");
+        let queued_slot = queued.pool_slot;
+        let state = &mut el.driver.send_queues[conn_index as usize];
+        state.queue.push_back(queued);
+        state.in_flight = true;
+        el.executor.send_waiters[conn_index as usize] = true;
+
+        el.driver.ring.force_push_failures(1);
+        el.test_dispatch_cqe(ud.raw(), 4, 0);
+
+        assert!(
+            !el.driver.send_copy_pool.in_use(queued_slot),
+            "the queued send is released, not sent"
+        );
+        assert!(el.driver.send_queues[conn_index as usize].queue.is_empty());
+        let conn = el.driver.connections.get(conn_index);
+        assert!(
+            conn.is_none_or(|c| matches!(c.recv_mode, RecvMode::Closed)),
+            "the connection must close when the remainder is given up"
+        );
+        assert!(
+            !el.executor.send_waiters[conn_index as usize],
+            "the sender is woken"
+        );
+    }
+
+    /// Once a `SendMsgZc` entry got `-ENOMEM` and went plain, every
+    /// resubmission of its remainder is a plain `sendmsg` too: after a
+    /// partial write, and on a retry from `pending_zc_retries` after the SQ
+    /// was full. A `SendMsgZc` there would take a second `-ENOMEM`, which
+    /// fails the send.
+    #[test]
+    fn a_zc_entry_that_went_plain_is_resubmitted_plain() {
+        use io_uring::opcode;
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let buf = vec![0u8; 100];
+        let iovecs = [libc::iovec {
+            iov_base: buf.as_ptr() as *mut _,
+            iov_len: buf.len(),
+        }];
+        let guards = [const { None }; crate::buffer::send_slab::MAX_GUARDS];
+        let (slab_idx, _ptr) = el
+            .driver
+            .send_slab
+            .allocate(
+                conn_index,
+                el.driver.connections.generation(conn_index),
+                &iovecs,
+                u16::MAX,
+                guards,
+                0,
+                100,
+            )
+            .unwrap();
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        el.executor.send_waiters[conn_index as usize] = true;
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+
+        el.test_dispatch_cqe(ud.raw(), -libc::ENOMEM, 0);
+        assert!(el.driver.send_slab.plain_send(slab_idx));
+        assert_eq!(
+            el.driver.ring.last_pushed_opcode(),
+            Some(opcode::SendMsg::CODE),
+            "the fallback is a plain sendmsg"
+        );
+
+        // A partial write: the remainder is resubmitted at once.
+        el.driver.ring.last_pushed_opcode = None;
+        el.test_dispatch_cqe(ud.raw(), 40, 0);
+        assert_eq!(
+            el.driver.ring.last_pushed_opcode(),
+            Some(opcode::SendMsg::CODE),
+            "after a partial write"
+        );
+
+        // A partial write whose resubmit finds the SQ full: it is retried
+        // from `pending_zc_retries`.
+        el.driver.ring.last_pushed_opcode = None;
+        el.driver.ring.force_push_failures(1);
+        el.test_dispatch_cqe(ud.raw(), 20, 0);
+        assert_eq!(el.driver.pending_zc_retries.len(), 1);
+        assert_eq!(el.driver.ring.last_pushed_opcode(), None);
+        el.drain_zc_retries();
+        assert!(el.driver.pending_zc_retries.is_empty());
+        assert_eq!(
+            el.driver.ring.last_pushed_opcode(),
+            Some(opcode::SendMsg::CODE),
+            "after a retry from pending_zc_retries"
+        );
+
+        el.test_dispatch_cqe(ud.raw(), 40, 0);
+        assert!(!el.driver.send_slab.in_use(slab_idx), "the send completes");
+        drop(buf);
+    }
+
+    /// Allocate a one-iovec coalesced (plain `sendmsg`) entry backed by a
+    /// pool slot.
+    fn alloc_coalesced_entry(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) -> u16 {
+        let (slot, ptr, len) = el.driver.send_copy_pool.copy_in(b"coalesced").unwrap();
+        let iov = [libc::iovec {
+            iov_base: ptr as *mut _,
+            iov_len: len as usize,
+        }];
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver
+            .send_slab
+            .allocate_coalesced(conn_index, generation, &iov, &[slot], len, true)
+            .unwrap()
+            .0
+    }
+
+    /// Allocate a one-iovec recv-forward entry holding provided buffer 0.
+    fn alloc_recv_forward_entry(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) -> u16 {
+        let iov = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 5,
+        }];
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver
+            .send_slab
+            .allocate_recv_forward(conn_index, generation, &iov, &[0], 5)
+            .unwrap()
+            .0
     }
 
     /// Allocate a one-iovec ZC send entry for `conn_index`.

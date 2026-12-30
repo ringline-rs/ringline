@@ -43,6 +43,10 @@ pub struct Ring {
     /// [`Ring::pushed_sqes`].
     #[cfg(test)]
     pushed_sqes: usize,
+    /// Test-only: opcode of the last SQE `push_sqe`/`push_sqe128` pushed.
+    /// See [`Ring::last_pushed_opcode`].
+    #[cfg(test)]
+    pub(crate) last_pushed_opcode: Option<u8>,
 }
 
 impl Ring {
@@ -85,6 +89,8 @@ impl Ring {
             forced_push_failures: 0,
             #[cfg(test)]
             pushed_sqes: 0,
+            #[cfg(test)]
+            last_pushed_opcode: None,
         })
     }
 
@@ -323,6 +329,27 @@ impl Ring {
     ) -> io::Result<()> {
         let user_data = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
         let entry = opcode::SendMsgZc::new(Fixed(conn_index), msg)
+            .build()
+            .user_data(user_data.raw());
+        unsafe {
+            self.push_sqe(&entry)?;
+        }
+        Ok(())
+    }
+
+    /// Send the rest of a `SendMsgZc` slab entry with a plain `sendmsg`, after
+    /// a `SendMsgZc` of it returned `-ENOMEM` (#642). It carries the
+    /// `SendMsgZc` tag so its CQE takes the same path; a plain `sendmsg` CQE
+    /// never has `IORING_CQE_F_MORE`, so no notification is counted for it.
+    pub fn submit_send_msg_zc_plain(
+        &mut self,
+        conn_index: u32,
+        msg: *const libc::msghdr,
+        slab_idx: u16,
+    ) -> io::Result<()> {
+        let user_data = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        let entry = opcode::SendMsg::new(Fixed(conn_index), msg)
+            .flags(crate::completion::STREAM_SEND_FLAGS as u32)
             .build()
             .user_data(user_data.raw());
         unsafe {
@@ -941,8 +968,19 @@ impl Ring {
         #[cfg(test)]
         {
             self.pushed_sqes += 1;
+            // SAFETY: `Entry128` is `repr(C)`, starting with the 64-byte
+            // `io_uring_sqe`, whose first field is the `u8` opcode.
+            self.last_pushed_opcode = Some(unsafe { *(&raw const entry).cast::<u8>() });
         }
         Ok(())
+    }
+
+    /// Test-only: the opcode of the last single SQE pushed to the SQ (for
+    /// example `opcode::SendMsg::CODE`), or `None` before the first.
+    /// `push_sqe_chain`'s multi-entry path is not recorded.
+    #[cfg(test)]
+    pub(crate) fn last_pushed_opcode(&self) -> Option<u8> {
+        self.last_pushed_opcode
     }
 
     /// Test-only: how many single SQEs have been pushed to the SQ.

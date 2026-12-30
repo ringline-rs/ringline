@@ -51,6 +51,9 @@ struct InFlightSendEntry {
     /// send waiter is woken only when the entry that carries the final chunk
     /// completes. Single (non-coalesced) sends are always end-of-send.
     end_of_send: bool,
+    /// A `SendMsgZc` of this entry returned `-ENOMEM`: the rest of the entry
+    /// is sent with plain `sendmsg`s, which pin no pages.
+    plain_send: bool,
     pending_notifs: u8,
     awaiting_notifications: bool,
     in_use: bool,
@@ -81,6 +84,7 @@ impl InFlightSendSlab {
                 total_len: 0,
                 end_of_send: true,
                 pending_notifs: 0,
+                plain_send: false,
                 awaiting_notifications: false,
                 in_use: false,
             });
@@ -125,6 +129,7 @@ impl InFlightSendSlab {
         entry.total_len = total_len;
         entry.end_of_send = true;
         entry.pending_notifs = 0;
+        entry.plain_send = false;
         entry.awaiting_notifications = false;
         entry.in_use = true;
 
@@ -170,6 +175,7 @@ impl InFlightSendSlab {
         entry.total_len = total_len;
         entry.end_of_send = end_of_send;
         entry.pending_notifs = 0;
+        entry.plain_send = false;
         entry.awaiting_notifications = false;
         entry.in_use = true;
 
@@ -221,6 +227,7 @@ impl InFlightSendSlab {
         entry.total_len = total_len;
         entry.end_of_send = true;
         entry.pending_notifs = 0;
+        entry.plain_send = false;
         entry.awaiting_notifications = false;
         entry.in_use = true;
 
@@ -277,6 +284,18 @@ impl InFlightSendSlab {
         Some(&entry.msghdr as *const libc::msghdr)
     }
 
+    /// Send the rest of entry `idx` with plain `sendmsg`s instead of
+    /// `SendMsgZc`.
+    pub fn set_plain_send(&mut self, idx: u16) {
+        self.entries[idx as usize].plain_send = true;
+    }
+
+    /// Whether the rest of entry `idx` is sent with plain `sendmsg`s
+    /// ([`set_plain_send`](Self::set_plain_send)).
+    pub fn plain_send(&self, idx: u16) -> bool {
+        self.entries[idx as usize].plain_send
+    }
+
     /// Get the msghdr pointer for a slab entry (for resubmission retries).
     pub fn msghdr_ptr(&self, idx: u16) -> *const libc::msghdr {
         &self.entries[idx as usize].msghdr as *const libc::msghdr
@@ -325,6 +344,7 @@ impl InFlightSendSlab {
         entry.pool_slot_count = 0;
         entry.bid_count = 0;
         entry.in_use = false;
+        entry.plain_send = false;
         entry.awaiting_notifications = false;
         entry.pending_notifs = 0;
 
@@ -376,6 +396,40 @@ mod tests {
     use crate::guard::SendGuard;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A recycled entry is sent zero-copy again: every allocate clears the
+    /// `plain_send` an earlier occupant's `-ENOMEM` set.
+    #[test]
+    fn every_allocate_clears_plain_send() {
+        let iov = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 4,
+        }];
+        let mut slab = InFlightSendSlab::new(1);
+        let mark_and_release = |slab: &mut InFlightSendSlab, idx: u16| {
+            slab.set_plain_send(idx);
+            slab.release(idx);
+        };
+
+        let (idx, _) = slab
+            .allocate(0, 0, &iov, u16::MAX, [const { None }; MAX_GUARDS], 0, 4)
+            .unwrap();
+        assert!(!slab.plain_send(idx));
+        mark_and_release(&mut slab, idx);
+
+        let (idx, _) = slab
+            .allocate(0, 0, &iov, u16::MAX, [const { None }; MAX_GUARDS], 0, 4)
+            .unwrap();
+        assert!(!slab.plain_send(idx), "allocate");
+        mark_and_release(&mut slab, idx);
+
+        let (idx, _) = slab.allocate_coalesced(0, 0, &iov, &[0], 4, false).unwrap();
+        assert!(!slab.plain_send(idx), "allocate_coalesced");
+        mark_and_release(&mut slab, idx);
+
+        let (idx, _) = slab.allocate_recv_forward(0, 0, &iov, &[0], 4).unwrap();
+        assert!(!slab.plain_send(idx), "allocate_recv_forward");
+    }
 
     struct TestGuard {
         ptr: *const u8,
