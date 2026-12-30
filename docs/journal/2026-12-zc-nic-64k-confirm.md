@@ -14,13 +14,14 @@
 
 ## Question
 
-RINGLINE-163 found, post hoc, that at 64 KiB `zero_copy_copied_fallback(false)`
-(`off`, zero-copy kept) used about 20% less process CPU per GB than the
-default `true` (`on`), with every run held by the link at about 2.35 GB/s,
-one run above that ceiling inflating the floor, and `off` refused about
-2 million sends per run at the hold cap. With the send rate held below the
-link's limit and a send slab large enough that no zero-copy send is refused,
-does `off` use less CPU per byte than `on` at 64 KiB, and at 32 KiB?
+RINGLINE-163 found, post hoc, that at 64 KiB
+`zero_copy_copied_fallback(false)` (`off`, zero-copy kept) used about 20% less
+process CPU per GB than the default `true` (`on`), with 23 of the 24 runs at
+64 KiB held by the link at about 2.35 GB/s, one run above that ceiling
+inflating the floor, and `off` refused about 2 million sends per run at the
+hold cap. With the send rate held below the link's limit and a send slab large
+enough that no zero-copy send is refused, does `off` use less CPU per byte
+than `on` at 64 KiB, and at 32 KiB?
 
 All of this concerns a 66560-byte send-pool slot. The fallback acts on a
 plaintext guard send only when one slot can take it, so at the default
@@ -57,8 +58,8 @@ Sink guest on hv02, sending guest on hv01, image `debian-13-6.12`, data over
 
 - Loopback control in the sending guest: 16 KiB, unpaced, 4 rounds.
 - Preflight: one 6 s paced NIC run per arm and size; a size passes if both
-  arms hold the rate and `off` has no refusals and its peak held guards stay
-  under half the slab.
+  arms hold the rate and `off` has no refusals and its peak held guards are at
+  most a quarter of the slab.
 - NIC: 8 rounds per passed size, positions alternating `on_a off off on_b`
   and `off on_a on_b off`.
 - Statistic: per-round mean(on_a, on_b) − mean(off1, off2), median and range.
@@ -71,12 +72,12 @@ time stopped the whole experiment. The second (the spare) raised the slab to
 
 ## Result
 
-Experiment `01a2c4e5-ea52-7119-b269-b11b38c35952`, state `failure` (the
-sender job reports failure because one size was skipped). Every remaining
-run is present: `ALLDONE`, `PREFLIGHT PASSED sizes= 65536`, the control's 16
-runs and the 32 runs at 64 KiB, 52 runs in all.
-`python3 -I experiments/zc-nic-64k-confirm-report.py run.log` exits 1, only
-for `INCOMPLETE: nic size=32768: no runs`.
+Experiment `01a2c4e5-ea52-7119-b269-b11b38c35952`, state `failure` (the sender
+job reports failure because one size was skipped). Every remaining run is
+present: `ALLDONE`, `PREFLIGHT PASSED sizes= 65536`, the 4 preflight runs, the
+control's 16 runs and the 32 runs at 64 KiB, 52 runs in all. `python3 -I
+experiments/zc-nic-64k-confirm-report.py run.log` exits 1, only for
+`INCOMPLETE: nic size=32768: no runs`.
 
 **32 KiB: not measured.** Its preflight failed:
 
@@ -85,10 +86,11 @@ PREFLIGHT size=32768 label=on rc=0 ratio=1.00011 refused=0 peak_held_guards=109 
 PREFLIGHT size=32768 label=off rc=0 ratio=0.99786 refused=2261 peak_held_guards=32846 wpace_lost_ms=9 send_zc_copied=8 gathered=0
 ```
 
-That `off` run (rate 0.99786 of target, inside the band) was rejected for
-its 2,261 refusals; its peak of 32,846 held guards passed half the 65535-entry
-slab. At 32 KiB, `off` holds more zero-copy entries awaiting notification
-than this slab can carry at 1.8 GB/s.
+That `off` run (rate 0.99786 of target, inside the band) was rejected for its
+2,261 refusals; its peak of 32,846 held guards passed half the 65535-entry
+slab. At 32 KiB and 1.8 GB/s, `off` filled more than half of this slab with
+zero-copy entries awaiting notification, which is where `zero_copy_hold_cap`
+(16) starts to refuse sends.
 
 **Control: passed.** `on` was faster over loopback by +0.733 GB/s median
 (+37% of `on`; range +0.649 to +0.849), floor 0.296 GB/s, 4 rounds.
@@ -120,18 +122,24 @@ there, 17.6% here). The absolute CPU per GB is higher here in both arms, at
 the lower rate; the settings differ, so only direction and rough size
 compare.
 
-**Recommendation to the owner:** keep the default. With a send-pool slot
-large enough to hold a 64 KiB guard send (66560 B here), a size-dependent
-rule (keep zero-copy for guard sends of 64 KiB and up) would save about 18%
-of process CPU per byte on this NIC rig at 1.8 GB/s, at the cost of
-holding up to about 3,000 slab entries (this probe's 8 connections on one
-worker) against at most 108 with the fallback on. At the default
-16448-byte slot nothing changes: 64 KiB guard sends already stay zero-copy.
-The rule must not apply over loopback, where `on` was faster by 37%: ringline
-would need to tell a NIC connection from a loopback one, which it does not
-do today (inferred: the peer address at connect or accept time is one
-source; not tried). 32 KiB
-is open.
+**Recommendation to the owner:** keep the default. With a send-pool slot large
+enough to hold a 64 KiB guard send (66560 B here), a size-dependent rule (keep
+zero-copy for guard sends of 64 KiB and up) would save about 18% of process
+CPU per byte on this NIC rig at 1.8 GB/s, at the cost of holding up to about
+3,000 slab entries (this probe's 8 connections on one worker) against at most
+108 with the fallback on. The default `send_slab_slots` is 512. To keep a peak
+of 2,991 entries within half the slab, so that `zero_copy_hold_cap` refuses
+nothing, takes about 6,000 entries; with 512, RINGLINE-163's `off` runs at 64
+KiB were refused about 1.9 million sends each. Only 64 KiB was measured: "and
+up" is an extrapolation, and where between 16 and 64 KiB the saving starts is
+not known. A runtime that serves only NIC connections with such slots can
+already set `zero_copy_copied_fallback(false)`. At the default 16448-byte slot
+nothing changes: 64 KiB guard sends already stay zero-copy. The rule must not
+apply over loopback, where `on` ran at 1.63 times `off` in this control (arm
+medians, 16 KiB) and #842 measured 1.7–1.8 times at 64 KiB: ringline would
+need to tell a NIC connection from a loopback one, which it does not do today
+(inferred: the peer address at connect or accept time is one source; not
+tried). 32 KiB is open.
 
 Scope: 66560-byte slot, 65535-entry slab, hold cap 16, 1.8 GB/s, 1 worker,
 8 connections, guests on hv01/hv02 with kernel 6.12.
@@ -139,6 +147,6 @@ Scope: 66560-byte slot, 65535-entry slab, hold cap 16, 1.8 GB/s, 1 worker,
 ## Reopen if
 
 The owner wants a size-dependent rule: 32 KiB needs a run with a smaller
-in-flight depth or a lower rate, since a 65535-entry slab is the most
-`send_slab_slots` allows. Also if the rig, kernel or NIC changes the
-copied-report rate RINGLINE-156 measured.
+in-flight depth, a lower rate or a larger `zero_copy_hold_cap`, since a
+65535-entry slab is the most `send_slab_slots` allows. Also if the rig, kernel
+or NIC changes the copied-report rate RINGLINE-156 measured.

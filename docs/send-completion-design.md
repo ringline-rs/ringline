@@ -148,14 +148,16 @@ mechanism for either was established. These figures are from that rig,
 kernel and size only; there, a connection that pipelined zero-copy sends
 fell back to copy sends early. The owner kept one report as the rule (RINGLINE-144);
 `zero_copy_copied_fallback(false)` keeps such a connection sending
-zero-copy. On that rig, with a 66560-byte send-pool slot (the fallback acts
-only on a guard send one slot can take, so at the default 16448-byte slot
-32 KiB and 64 KiB guard sends stay zero-copy anyway), throughput did not
-differ at 16 KiB or 64 KiB, held by the link at about 2.35 GB/s
-([RINGLINE-163](journal/2026-12-zc-nic-fallback-ab.md)). Paced at 1.8 GB/s
-with a 65535-entry send slab, keeping zero-copy at 64 KiB used 17.6% less
-process CPU per GB than the fallback (median of 8 paired rounds, floor
-7.7% of `on`); 32 KiB was not measured
+zero-copy. The fallback acts only on a guard send that one send-pool slot can
+take, so at the default 16448-byte slot 32 KiB and 64 KiB guard sends stay
+zero-copy with it on. On that rig, with a 66560-byte slot, no difference above
+the noise floor was measured at 16 KiB or 64 KiB, in throughput or in CPU per
+GB; the link held 40 of 48 runs at about 2.35 GB/s, and the floors were wide
+([RINGLINE-163](journal/2026-12-zc-nic-fallback-ab.md)). With the same
+66560-byte slot, a 65535-entry send slab, 8 connections on one worker and
+sends paced at 1.8 GB/s, keeping zero-copy at 64 KiB used 17.6% less process
+CPU per GB than the fallback (median of 8 paired rounds, floor 7.7%, both as a
+share of the fallback's); 32 KiB was not measured
 ([RINGLINE-169](journal/2026-12-zc-nic-64k-confirm.md)).
 
 A submission that sent nothing also reports the bit: on Linux 6.12 a
