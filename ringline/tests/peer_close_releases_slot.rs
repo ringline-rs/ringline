@@ -254,9 +254,7 @@ fn queued_reply_survives_the_task_returning() {
         .max_connections(MAX_CONNECTIONS);
     #[cfg(has_io_uring)]
     let builder = builder.send_pool((LARGE_REPLY / 16384 + 64) as u16, 16384);
-    let config = builder
-        .build()
-        .expect("valid config");
+    let config = builder.build().expect("valid config");
     let (runtime, handles) = RinglineBuilder::new(config)
         .bind("127.0.0.1:0".parse().unwrap())
         .launch::<LargeReplyAfterEof>()

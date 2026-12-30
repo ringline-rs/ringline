@@ -50,6 +50,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring: a reply sent after the peer's end of stream is delivered. A
+  close the runtime requested on a connection with nothing queued (the
+  peer's FIN or close_notify, a read error, the task returning) committed
+  the Close at once, before the task woken by the end was polled, so a
+  task that read to the end and then replied had its `send` refused: a
+  5-byte echo followed by a FIN lost 100 of 100 replies, and a TLS request
+  with close_notify got none. The Close is now committed at the end of the
+  event-loop pass, after the task's poll, and what the task sends in that
+  poll goes out first, as on mio. Also on io_uring, a close_notify read
+  together with the end of the TLS handshake closes the connection after
+  the new task's first poll; it used to be ignored, so a task reading to
+  the end and a peer waiting for the reply waited for each other.
+  Backport of #372 (issue #371). Still lost on io_uring: a reply the task
+  first sends in a later poll than the one the end woke it for (after a
+  `sleep` or another await), and every send after the first awaited one
+  (`send(a)?.await` then `send(b)`), because the first send's completion
+  commits the Close. Send everything in the poll that sees the end, with
+  `send_nowait`, several sends before the first await, `send_parts` or
+  `send_chain`.
 - A connection the acceptor had handed to a worker that had not yet taken it
   is closed when the runtime stops. On io_uring, 100 shutdowns during bursts
   of connects left hundreds of descriptors open until the process exited, and

@@ -8680,6 +8680,37 @@ mod tests {
         assert!(el.driver.pending_finalize_closes.is_empty());
     }
 
+    /// A registered close whose slot was released and taken by a new
+    /// connection before the drain does not close the new connection: the
+    /// drain finalizes only a close that is pending.
+    #[test]
+    fn the_drain_leaves_a_reused_slot_alone() {
+        let mut el = make_test_loop();
+        let old = accept_connection(&mut el);
+        el.driver.close_connection(old);
+        assert!(el.driver.pending_finalize_closes.contains(&old));
+        // Committed and completed before the drain (as a force-finalize could).
+        el.driver.try_finalize_close(old);
+        let generation = el.driver.connections.generation(old);
+        el.test_dispatch_cqe(UserData::encode(OpTag::Close, old, generation).raw(), 0, 0);
+        assert!(el.driver.connections.get(old).is_none(), "slot released");
+        let new = accept_connection(&mut el);
+        assert_eq!(new, old, "the slot is reused");
+        let pushed = el.driver.ring.pushed_sqes();
+
+        el.finalize_pending_closes();
+
+        let state = &el.driver.send_queues[new as usize];
+        assert!(!state.close_submitted && !state.close_pending);
+        assert_eq!(el.driver.ring.pushed_sqes(), pushed, "nothing submitted");
+        assert!(
+            el.driver
+                .connections
+                .get(new)
+                .is_some_and(|c| !matches!(c.recv_mode, RecvMode::Closed))
+        );
+    }
+
     /// With nothing outstanding, the end-of-iteration drain commits a close
     /// `close_connection` registered.
     #[test]
