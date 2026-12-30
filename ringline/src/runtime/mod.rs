@@ -409,6 +409,45 @@ impl TimerSlotPool {
     }
 }
 
+/// A `SleepFuture`'s timer slot, queued when the future is dropped outside a
+/// task poll (a connection's task dropped at connection teardown), where the
+/// driver is not reachable. Released by [`release_orphans`].
+pub(crate) struct OrphanTimer {
+    /// The pool that holds the slot (`io::timer_pool_id`).
+    pub(crate) owner: usize,
+    pub(crate) slot: u32,
+    pub(crate) generation: u16,
+}
+
+thread_local! {
+    static ORPHAN_TIMERS: std::cell::RefCell<Vec<OrphanTimer>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Queue `orphan` for [`release_orphans`], which the event loop calls at the
+/// start of every task-poll pass and before it waits for I/O. Entries queued
+/// after the worker's last loop iteration are never released; the worker's
+/// pool goes with it.
+pub(crate) fn defer_timer_release(orphan: OrphanTimer) {
+    let _ = ORPHAN_TIMERS.try_with(|orphans| orphans.borrow_mut().push(orphan));
+}
+
+/// Release the timer slots queued with [`defer_timer_release`]. Must not be
+/// called while `CURRENT_DRIVER` aliases `driver`/`executor`.
+pub(crate) fn release_orphans(driver: &mut crate::backend::Driver, executor: &mut Executor) {
+    let orphans = ORPHAN_TIMERS.with(|orphans| {
+        let mut orphans = orphans.borrow_mut();
+        if orphans.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *orphans)
+        }
+    });
+    for o in orphans {
+        io::release_timer_slot(driver, executor, o.owner, o.slot, o.generation);
+    }
+}
+
 /// Per-worker async executor. Owns the task slab and coordinates
 /// CQE-driven wakeups with future polling.
 pub(crate) struct Executor {
@@ -845,6 +884,26 @@ mod tests {
             exec.task_slab.take_ready(3).is_some(),
             "cross-index owner task must be re-woken on teardown"
         );
+    }
+
+    /// On mio, a released slot's old expiry-heap entry does not fire the
+    /// timer that reuses the slot (what a dropped sleep's late timeout would
+    /// be on io_uring).
+    #[cfg(not(has_io_uring))]
+    #[test]
+    fn mio_released_slot_old_deadline_does_not_fire_reuse() {
+        let mut pool = TimerSlotPool::new(1);
+        let (slot, _gen) = pool.allocate(1).unwrap();
+        pool.set_relative(slot, std::time::Duration::ZERO);
+        pool.release(slot);
+        let (slot2, gen2) = pool.allocate(2).unwrap();
+        assert_eq!(slot2, slot);
+        pool.set_relative(slot2, std::time::Duration::from_secs(60));
+        let now = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        assert_eq!(pool.pop_expired(now), None);
+        assert!(!pool.is_fired(slot2));
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(61);
+        assert_eq!(pool.pop_expired(later), Some((slot2, gen2)));
     }
 
     #[cfg(not(has_io_uring))]

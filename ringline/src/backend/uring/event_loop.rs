@@ -213,6 +213,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // on_tick): submit SQEs but return immediately so the ready
             // queue is polled now instead of after the next CQE or tick
             // timeout (indefinitely, with tick_timeout_us = 0).
+            // First release the timer slots of sleeps dropped with a closed
+            // connection's task, so an idle worker does not hold them until
+            // its next event (and, on mio, a released timer no longer sets
+            // the poll timeout).
+            crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
             self.executor.collect_wakeups();
             // Commit buffer returns from the poll pass and revive
             // ENOBUFS-parked receivers before we block.
@@ -474,6 +479,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Poll all tasks in the ready queue (both connection and standalone tasks).
     fn poll_ready_tasks(&mut self) {
+        // First release the timer slots of sleeps dropped outside a task
+        // poll (a closed connection's task), so tasks polled in this pass can
+        // reuse them. Before the driver state is installed below: the release
+        // takes `&mut` driver and executor.
+        crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
         // Form raw pointers once and access driver/executor exclusively through
         // them for the duration of this method. This avoids Stacked Borrows
         // violations: accessing self.driver or self.executor directly after
@@ -9779,6 +9789,56 @@ mod tests {
             !el.executor.timer_pool.is_fired(slot),
             "stale timer should not be fired"
         );
+    }
+
+    /// A sleep dropped outside a task poll (a closed connection's task) is
+    /// released by the event loop, and a late completion of its old timeout
+    /// does not fire the timer that reuses its slot.
+    #[test]
+    fn orphaned_sleep_slot_reuse_ignores_the_old_timeout() {
+        let mut el = make_test_loop();
+        let sleep = with_driver_state(&mut el, || {
+            crate::runtime::io::try_sleep(std::time::Duration::from_secs(60))
+                .expect("a free timer slot")
+        });
+        let before = el.executor.timer_pool.generations.clone();
+
+        // Dropped with no driver installed: queued, not released yet.
+        drop(sleep);
+        assert_eq!(el.executor.timer_pool.generations, before);
+
+        crate::runtime::release_orphans(&mut el.driver, &mut el.executor);
+        let changed: Vec<usize> = (0..before.len())
+            .filter(|&i| el.executor.timer_pool.generations[i] != before[i])
+            .collect();
+        assert_eq!(changed.len(), 1, "exactly the sleep's slot is released");
+        let slot = changed[0] as u32;
+        let old_generation = before[changed[0]];
+        // Releasing again releases nothing (the queue was drained).
+        crate::runtime::release_orphans(&mut el.driver, &mut el.executor);
+        assert_eq!(
+            el.executor.timer_pool.generations[slot as usize],
+            old_generation.wrapping_add(1)
+        );
+
+        // The next sleep reuses the slot with a new generation.
+        let (slot2, gen2) = el.executor.timer_pool.allocate(7).unwrap();
+        assert_eq!(slot2, slot);
+        assert_ne!(gen2, old_generation);
+
+        // The old timeout expires late: it must not fire the new timer.
+        let old_ud = UserData::encode(
+            OpTag::Timer,
+            0,
+            TimerSlotPool::encode_payload(slot, old_generation),
+        );
+        el.test_dispatch_cqe(old_ud.raw(), -libc::ETIME, 0);
+        assert!(!el.executor.timer_pool.is_fired(slot));
+
+        // The new timer's own expiry fires it.
+        let new_ud = UserData::encode(OpTag::Timer, 0, TimerSlotPool::encode_payload(slot, gen2));
+        el.test_dispatch_cqe(new_ud.raw(), -libc::ETIME, 0);
+        assert!(el.executor.timer_pool.is_fired(slot));
     }
 
     // ── TLS send tests ─────────────────────────────────────────────

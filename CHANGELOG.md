@@ -16,6 +16,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   and `CompletedOp`. Such a client now reads the clock when an operation is
   sent (once per batch when batching) and again when its response is
   parsed, as the sequential API already did. Backport of #667 (#668).
+- `ringline`: a `sleep` or `timeout` held by a connection's task gives its
+  timer slot back when the connection closes. The task is dropped at
+  connection teardown, outside any task poll, where the sleep could neither
+  cancel its timer nor release its slot; after `timer_slots` connections
+  closed while their tasks waited, `try_sleep` and `try_timeout` failed and
+  `sleep` and `timeout` panicked on every worker that saw them. The slot is
+  now queued and released by the event loop before its next task-poll pass,
+  with the timer cancelled on io_uring; a late completion of the old timer is
+  rejected by its generation. Backport of the timer-slot part of #578.
 
 ## [0.6.12] - 2026-10-21
 
