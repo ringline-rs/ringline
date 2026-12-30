@@ -57,9 +57,14 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
-/// When the zero-copy send's guard was dropped: its slab entry was released.
+/// When the last guard to be dropped was: its slab entry was released.
 #[cfg(any(has_io_uring, uring_engine_only))]
 static GUARD_DROPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Guards made and not yet dropped. A fill guard the kernel took whole can
+/// be released before the abort, so the release that counts is the last.
+#[cfg(any(has_io_uring, uring_engine_only))]
+static LIVE_GUARDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 const SLOT: usize = 32768;
 const SLOTS: u16 = 8;
@@ -77,6 +82,14 @@ const GUARD_LEN: usize = 4 << 20;
 struct VecGuard(Vec<u8>);
 
 #[cfg(any(has_io_uring, uring_engine_only))]
+impl VecGuard {
+    fn new(byte: u8, len: usize) -> Self {
+        LIVE_GUARDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        VecGuard(vec![byte; len])
+    }
+}
+
+#[cfg(any(has_io_uring, uring_engine_only))]
 impl ringline::SendGuard for VecGuard {
     fn as_bytes(&self) -> &[u8] {
         &self.0
@@ -90,6 +103,7 @@ impl ringline::SendGuard for VecGuard {
 impl Drop for VecGuard {
     fn drop(&mut self) {
         *GUARD_DROPPED_AT.lock().unwrap() = Some(Instant::now());
+        LIVE_GUARDS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -173,7 +187,7 @@ async fn fill_and_abort(conn: &mut Connection, seen: &mut Seen) {
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
     for _ in 0..common::stalled_send_len().div_ceil(GUARD_LEN) {
-        let guard = ringline::GuardBox::new(VecGuard(vec![7; GUARD_LEN]));
+        let guard = ringline::GuardBox::new(VecGuard::new(7, GUARD_LEN));
         conn.send_parts()
             .build(|b| b.guard(guard).submit())
             .expect("guard send accepted");
@@ -189,7 +203,7 @@ fn fill(conn: &mut Connection) {
 /// the full socket all the same.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
-    let guard = ringline::GuardBox::new(VecGuard(vec![7; common::stalled_send_len()]));
+    let guard = ringline::GuardBox::new(VecGuard::new(7, common::stalled_send_len()));
     conn.send_parts()
         .build(|b| b.guard(guard).submit())
         .expect("guard send accepted")
@@ -264,6 +278,10 @@ fn abort_releases_a_stalled_connection_at_once() {
     {
         *GUARD_DROPPED_AT.lock().unwrap() = None;
     }
+    // Guards an earlier test in this process left alive, which this one
+    // does not wait for.
+    #[cfg(any(has_io_uring, uring_engine_only))]
+    let live_before = LIVE_GUARDS.load(std::sync::atomic::Ordering::SeqCst);
     let (runtime, handles) = launch::<Aborter>(None);
     let addr = runtime.bound_addr().expect("bound");
     let mut idle = TcpStream::connect(addr).expect("connect idle");
@@ -293,7 +311,9 @@ fn abort_releases_a_stalled_connection_at_once() {
         if enomem == 0 {
             let deadline = aborted_at + Duration::from_secs(2);
             let dropped = loop {
-                if let Some(at) = *GUARD_DROPPED_AT.lock().unwrap() {
+                if LIVE_GUARDS.load(std::sync::atomic::Ordering::SeqCst) == live_before
+                    && let Some(at) = *GUARD_DROPPED_AT.lock().unwrap()
+                {
                     break Some(at);
                 }
                 if Instant::now() > deadline {
@@ -462,7 +482,7 @@ fn abort_closes_a_unix_connection() {
                     .await;
                 // More than a Unix socket's buffer takes, so the next send
                 // queues behind it.
-                let guard = ringline::GuardBox::new(VecGuard(vec![1; common::stalled_send_len()]));
+                let guard = ringline::GuardBox::new(VecGuard::new(1, common::stalled_send_len()));
                 conn.send_parts()
                     .build(|b| b.guard(guard).submit())
                     .expect("guard send accepted");
