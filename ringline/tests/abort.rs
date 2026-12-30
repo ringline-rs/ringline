@@ -119,12 +119,14 @@ fn kind(result: io::Result<impl Sized>) -> String {
     }
 }
 
-/// [`kind`] of a send that the test's premise holds back behind the fill
-/// until the abort: one that succeeded means the fill did not stall.
+/// [`kind`] of a send queued behind the fill, read after the abort. One that
+/// succeeded means that the fill did not stall, or that the abort did not
+/// fail the send.
 fn stalled_kind(result: io::Result<impl Sized>) -> String {
     assert!(
         result.is_err(),
-        "a send behind the fill succeeded before the abort: the fill did not stall"
+        "a send behind the fill succeeded: the fill did not stall, or the \
+         abort did not fail the send"
     );
     kind(result)
 }
