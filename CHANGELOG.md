@@ -70,16 +70,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   zero-copy send's does: about 30 in the same pause.
 - io_uring: `ConnCtx::forward_held` and `ConnCtx::forward_to` forward
   everything the peer sent before its FIN. The FIN closed the connection at
-  once, and the close gave back to the receive ring the buffers held for the
-  next forward, unsent: an echo whose client sent its FIN right after its
-  data came back short in most runs (usually empty for 5 bytes), and the
-  task saw a normal end. Now the FIN stops receiving and leaves the held
-  buffers; the close starts when `forward_held` takes the last of them (and
-  runs once that forward completes), when the `forward_to` future resolves,
-  or when the task returns. A task that does none of these after the FIN
-  keeps its connection slot and the held receive buffers until it does;
-  before, the FIN freed them. A reset, or a failed send, still closes at
-  once and returns the buffers.
+  once and dropped the received bytes not yet forwarded, and the task saw a
+  normal end: an echo whose client sent its FIN right after its data came
+  back short in most runs. The close now waits until the last of those bytes
+  has been forwarded, or the task returns. A task that does neither keeps
+  its connection slot and the receive buffers, where the FIN used to free
+  them. A reset or a failed send still closes at once.
 - io_uring: `send_chain` and `send_chain_nowait` on a `ConnCtx` whose
   connection has closed return `NotConnected`. They did not check for it, so
   once another connection held the slot the chain was submitted on that
