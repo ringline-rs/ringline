@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   now queued and released by the event loop before its next task-poll pass,
   with the timer cancelled on io_uring; a late completion of the old timer is
   rejected by its generation. Backport of the timer-slot part of #578.
+- `ringline`: a `sleep` (the future is `Send`) dropped or polled on a worker
+  other than the one that armed it, such as a later runtime's worker, no
+  longer touches that worker's timer slot of the same index. Polled there,
+  it could resolve early on that worker's timer; it now stays pending.
 
 ## [0.6.12] - 2026-10-21
 
