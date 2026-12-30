@@ -7,6 +7,9 @@
 //! - A `ForwardToFuture` dropped by a timeout after the peer's FIN, on a
 //!   connection from `connect()`: the close the FIN waited with must start,
 //!   or the slot is never freed.
+//! - The same when the future is dropped before the FIN, and when a forward
+//!   from a `connect()`ed connection is dropped with its task, whose own
+//!   client left.
 //! - An outbound `forward_held` given up and then `close()`d frees its slot.
 //! - A `forward_to` started once the connection's `Close` was submitted, with
 //!   a slow sink: at the `Close` CQE its write was still in the kernel, and the
@@ -134,6 +137,29 @@ impl AsyncEventHandler for H {
                     }
                     let _ = conn.send_nowait(&v);
                 },
+                // Forward from a `connect()`ed connection until the client
+                // leaves, which drops this task.
+                mode @ (20 | 21) => {
+                    let Some(source) = connect_peer().await else {
+                        return;
+                    };
+                    DONE.fetch_add(1, SeqCst);
+                    if mode == 20 {
+                        let s = small_sink(SINK.lock().unwrap().unwrap());
+                        let k = SinkFd::socket(s.as_fd());
+                        let _ = source.forward_to(&k, 1 << 30).await;
+                    } else {
+                        source.enable_recv_forward();
+                        loop {
+                            source.recv_ready().await;
+                            let Ok(f) = source.forward_held() else { break };
+                            if f.await.unwrap_or(0) == 0 {
+                                break;
+                            }
+                        }
+                    }
+                    source.close();
+                }
                 _ => {}
             }
         }
@@ -141,7 +167,7 @@ impl AsyncEventHandler for H {
 
     fn on_start(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + 'static>>> {
         match MODE.load(SeqCst) {
-            10 | 11 => Some(Box::pin(outbound(MODE.load(SeqCst)))),
+            10..=12 => Some(Box::pin(outbound(MODE.load(SeqCst)))),
             _ => None,
         }
     }
@@ -151,23 +177,30 @@ impl AsyncEventHandler for H {
     }
 }
 
-/// Twelve connections to a peer that sends and then its FIN, one after the
-/// other, each given up: 10 drops a `forward_to` by a timeout, 11 stops
-/// `forward_held` with buffers held and calls `close()`.
-async fn outbound(mode: usize) {
+/// `None` when no connection slot is free.
+async fn connect_peer() -> Option<ConnCtx> {
     let peer = PEER.lock().unwrap().unwrap();
+    ringline::connect(peer).ok()?.await.ok()
+}
+
+/// Twelve connections to a peer that sends and then its FIN, one after the
+/// other, each given up: 10 drops a `forward_to` by a timeout after the FIN,
+/// 12 before it, and 11 stops `forward_held` with buffers held and calls
+/// `close()`.
+async fn outbound(mode: usize) {
     for _ in 0..12 {
-        let conn = match ringline::connect(peer) {
-            Ok(f) => match f.await {
-                Ok(c) => c,
-                Err(_) => return,
-            },
-            Err(_) => return,
+        let Some(conn) = connect_peer().await else {
+            return;
         };
-        if mode == 10 {
+        if mode != 11 {
             let s = small_sink(SINK.lock().unwrap().unwrap());
             let k = SinkFd::socket(s.as_fd());
-            let _ = ringline::timeout(ms(100), conn.forward_to(&k, 1 << 30)).await;
+            let wait = if mode == 10 { ms(100) } else { ms(20) };
+            let _ = ringline::timeout(wait, conn.forward_to(&k, 1 << 30)).await;
+            if mode == 12 {
+                // Let the rest and the FIN in.
+                ringline::sleep(ms(200)).await;
+            }
         } else {
             conn.enable_recv_forward();
             conn.recv_ready().await;
@@ -190,6 +223,11 @@ fn outbound_case(mode: usize) -> usize {
         for s in peer.incoming() {
             let Ok(mut s) = s else { break };
             let _ = s.write_all(&body(1, 100_000));
+            if mode >= 12 {
+                // More data and the FIN once the forward is gone.
+                std::thread::sleep(ms(100));
+                let _ = s.write_all(&body(1, 1000));
+            }
             let _ = s.shutdown(Shutdown::Write);
             keep.push(s);
         }
@@ -197,8 +235,18 @@ fn outbound_case(mode: usize) -> usize {
     MODE.store(mode, SeqCst);
     DONE.store(0, SeqCst);
     let (rt, handles) = RinglineBuilder::new(config(4).build().unwrap())
+        .bind("127.0.0.1:0".parse().unwrap())
         .launch::<H>()
         .unwrap();
+    if mode >= 20 {
+        for _ in 0..12 {
+            // A client that leaves while its task forwards.
+            let client = TcpStream::connect(rt.bound_addr().unwrap()).unwrap();
+            std::thread::sleep(ms(50));
+            drop(client);
+            std::thread::sleep(ms(200));
+        }
+    }
     let t = Instant::now();
     while DONE.load(SeqCst) < 12 && t.elapsed() < Duration::from_secs(8) {
         std::thread::sleep(ms(20));
@@ -217,6 +265,28 @@ fn outbound_case(mode: usize) -> usize {
 fn outbound_forward_to_dropped_after_a_fin_frees_its_slot() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(outbound_case(10), 12, "connections completed with 4 slots");
+}
+
+#[test]
+fn outbound_forward_to_dropped_before_the_fin_frees_its_slot() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(outbound_case(12), 12, "connections completed with 4 slots");
+}
+
+/// The client's close drops the task, so the task cannot call `close()`.
+#[test]
+fn outbound_forwards_dropped_with_their_task_free_their_slots() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(
+        outbound_case(20),
+        12,
+        "forward_to: connections with 4 slots"
+    );
+    assert_eq!(
+        outbound_case(21),
+        12,
+        "forward_held: connections with 4 slots"
+    );
 }
 
 #[test]
@@ -261,7 +331,16 @@ fn forward_to_after_the_close_never_sends_another_connections_bytes() {
             s.shutdown(Shutdown::Write).unwrap();
             if !fin_first {
                 // The first sink: let the FIN in, then read it all.
-                let (mut k1, _) = l.accept().unwrap();
+                l.set_nonblocking(true).unwrap();
+                let t = Instant::now();
+                let mut k1 = loop {
+                    match l.accept() {
+                        Ok((k, _)) => break k,
+                        Err(e) => assert!(t.elapsed() < Duration::from_secs(30), "no sink: {e}"),
+                    }
+                    std::thread::sleep(ms(1));
+                };
+                k1.set_nonblocking(false).unwrap();
                 std::thread::sleep(ms(80));
                 k1.set_read_timeout(Some(ms(3000))).unwrap();
                 let mut v = Vec::new();

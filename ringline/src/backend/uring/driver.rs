@@ -243,6 +243,14 @@ pub(crate) struct Driver {
     /// the end of the task in any case. Closing at the FIN gave the held bytes
     /// back to the ring unsent (RINGLINE-189).
     pub(crate) recv_fin_deferred: Vec<bool>,
+    /// The connections from `connect` whose close waits (`recv_fin_deferred`;
+    /// entries can be stale). No task's end closes these, so the event loop
+    /// closes one once the task that owns it is gone (`close_ownerless_fins`).
+    pub(crate) fin_deferred_outbound: Vec<u32>,
+    /// A `ForwardToFuture` was dropped before it resolved and no other has
+    /// been polled since: nothing will forward what is held, so a FIN closes
+    /// at once.
+    pub(crate) forward_dropped: Vec<bool>,
     /// Per-connection recv delivery domain (segmented-recv). `CopyOrConsume`
     /// (default) uses the accumulator / single-buffer zero-copy path;
     /// `Segmented` holds arriving provided buffers in `segment_hold` instead.
@@ -636,6 +644,8 @@ impl Driver {
                 .collect(),
             recv_forward: vec![false; config.max_connections as usize],
             recv_fin_deferred: vec![false; config.max_connections as usize],
+            fin_deferred_outbound: Vec::new(),
+            forward_dropped: vec![false; config.max_connections as usize],
             recv_domain: vec![
                 crate::recv::domain::RecvDomain::default();
                 config.max_connections as usize
@@ -906,6 +916,7 @@ impl Driver {
         self.forward_done[conn_index as usize] = None;
         self.forward_recv_active[conn_index as usize] = false;
         self.forward_hold_throttled[conn_index as usize] = false;
+        self.forward_dropped[conn_index as usize] = false;
     }
 
     /// Settle a connection when a Mode A `forward_to` finishes: any provided

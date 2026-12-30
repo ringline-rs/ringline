@@ -272,27 +272,51 @@ mod forward_to {
         }
     }
 
-    fn case(len: usize, runs: usize) {
+    /// The next connection to `listener`, or a panic after 30 s.
+    fn accept(listener: &TcpListener, run: usize) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match listener.accept() {
+                Ok((sink, _)) => {
+                    sink.set_nonblocking(false).unwrap();
+                    return sink;
+                }
+                Err(e) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "run {run}: the source's task never connected to the sink: {e}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// One runtime for every length: a runtime launched after another one in
+    /// the same process has shut down can lose its first connection to the
+    /// first one's acceptor thread.
+    fn case(lens: &[usize], runs: usize) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         *SINK.lock().unwrap() = Some(listener.local_addr().unwrap());
-        LEN.store(len, Ordering::SeqCst);
         let (runtime, handles) = RinglineBuilder::new(config(16).build().expect("config"))
             .bind("127.0.0.1:0".parse().unwrap())
             .launch::<ForwardToSocket>()
             .expect("launch");
         let addr = runtime.bound_addr().expect("bound address");
-        let data = body(len);
-        for run in 0..runs {
-            let mut source = TcpStream::connect(addr).expect("connect");
-            source.write_all(&data).expect("write");
-            source.shutdown(Shutdown::Write).expect("shutdown");
-            let (mut sink, _) = listener.accept().unwrap();
-            sink.set_read_timeout(Some(Duration::from_secs(30)))
-                .unwrap();
-            let mut got = Vec::new();
-            let _ = sink.read_to_end(&mut got);
-            check(&got, &data, run);
-            drop(source);
+        for &len in lens {
+            LEN.store(len, Ordering::SeqCst);
+            let data = body(len);
+            for run in 0..runs {
+                let mut source = TcpStream::connect(addr).expect("connect");
+                source.write_all(&data).expect("write");
+                source.shutdown(Shutdown::Write).expect("shutdown");
+                let mut sink = accept(&listener, run);
+                sink.set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                let mut got = Vec::new();
+                let _ = sink.read_to_end(&mut got);
+                check(&got, &data, run);
+                drop(source);
+            }
         }
         runtime.shutdown();
         for h in handles {
@@ -302,7 +326,6 @@ mod forward_to {
 
     #[test]
     fn forward_to_forwards_everything_before_a_fin() {
-        case(5, runs(20));
-        case(100_000, runs(20));
+        case(&[5, 100_000], runs(20));
     }
 }

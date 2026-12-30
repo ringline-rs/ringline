@@ -217,6 +217,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // connection's task, so an idle worker does not hold them until
             // its next event.
             crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
+            self.close_ownerless_fins();
             self.executor.collect_wakeups();
             // Commit buffer returns from the poll pass and revive
             // ENOBUFS-parked receivers before we block.
@@ -1155,6 +1156,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 let forward_held_pending =
                     self.driver.recv_forward[ci] && !self.driver.recv_hold[ci].is_empty();
                 let forward_to_pending = self.driver.forward_recv_active[ci]
+                    && !self.driver.forward_dropped[ci]
                     && (!self.driver.segment_hold[ci].is_empty()
                         || self.driver.forward_write[ci].is_some()
                         || self.driver.forward_done[ci].is_some());
@@ -1163,6 +1165,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     && !matches!(cs.recv_mode, RecvMode::Closed)
                 {
                     cs.recv_mode = RecvMode::Closed;
+                    if cs.outbound {
+                        self.driver.fin_deferred_outbound.push(conn_index);
+                    }
                     self.driver.recv_fin_deferred[ci] = true;
                     self.executor.wake_recv(conn_index);
                     return;
@@ -2560,6 +2565,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
+    /// Start the close that a peer's FIN left waiting for a forward on a
+    /// connection from `connect` whose owning task has ended, or was dropped
+    /// when its own connection closed. Nothing else would free its slot.
+    fn close_ownerless_fins(&mut self) {
+        let mut i = 0;
+        while let Some(&conn_index) = self.driver.fin_deferred_outbound.get(i) {
+            let deferred = self.driver.recv_fin_deferred[conn_index as usize];
+            if deferred && self.executor.has_owner(conn_index) {
+                i += 1;
+                continue;
+            }
+            self.driver.fin_deferred_outbound.swap_remove(i);
+            if deferred {
+                self.driver.close_connection(conn_index);
+            }
+        }
+    }
+
     /// Release the backing of the in-flight forward write, record an error for
     /// the `ForwardToFuture`, and wake it. A pinned bid returns to the ring.
     fn fail_forward_write(&mut self, conn_index: u32, errno: i32) {
@@ -3534,6 +3557,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // Remove the async task (drops the future).
         self.executor.remove_connection(conn_index);
+        // A forward the task was running from another connection stops now: its
+        // sink may have been closed with the task.
+        crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
         self.driver.connections.release(conn_index);
         // An outbound connection takes the slot without `reset_send_state`
         // until its connect completes; a flag left set would make a close
@@ -10610,6 +10636,278 @@ mod tests {
             state.close_pending || state.close_submitted,
             "the close started"
         );
+    }
+
+    /// Start a `forward_to` of `data` (held in `bid`) to a socketpair sink and
+    /// poll it once, so its write is in flight. Returns the future, boxed so a
+    /// test can drop it, and the sink pair.
+    fn start_forward_on<'a>(
+        el: &mut AsyncEventLoop<NoopHandler>,
+        conn_index: u32,
+        bid: u16,
+        data: &[u8],
+        sinkfd: &'a crate::runtime::io::SinkFd<'a>,
+    ) -> std::pin::Pin<Box<crate::runtime::io::ForwardToFuture<'a>>> {
+        el.driver.recv_domain[conn_index as usize] = crate::recv::domain::RecvDomain::Segmented;
+        deliver_segment(el, conn_index, bid, data);
+        let generation = el.driver.connections.generation(conn_index);
+        let conn = ConnCtx::new(conn_index, generation);
+        let mut fut = with_driver_state(el, || Box::pin(conn.forward_to(sinkfd, 1 << 20)));
+        let waker = noop_waker();
+        let p = with_driver_state(el, || {
+            let mut cx = std::task::Context::from_waker(&waker);
+            fut.as_mut().poll(&mut cx)
+        });
+        assert!(p.is_pending(), "the write is in flight");
+        assert!(el.driver.forward_write[conn_index as usize].is_some());
+        fut
+    }
+
+    /// A `ForwardToFuture` dropped with its write in flight: the caller may
+    /// close the sink as soon as the drop returns, and its number may then
+    /// name another file. A short write's CQE must not resubmit the rest, and
+    /// an `EAGAIN` must not arm a poll: both would use that number
+    /// (RINGLINE-189). The backing stays until the CQE.
+    #[test]
+    fn a_dropped_forward_to_never_resubmits_to_its_sink() {
+        use std::os::fd::AsFd;
+        for result in [2, -libc::EAGAIN, -libc::ECANCELED, 5] {
+            let mut el = make_test_loop();
+            let conn_index = accept_connection(&mut el);
+            let ci = conn_index as usize;
+            let generation = el.driver.connections.generation(conn_index);
+            let (sink, _peer) = make_socketpair();
+            let sinkfd = crate::runtime::io::SinkFd::socket(sink.as_fd());
+            let fut = start_forward_on(&mut el, conn_index, 0, b"hello", &sinkfd);
+
+            with_driver_state(&mut el, || drop(fut));
+            let state = el.driver.forward_write[ci]
+                .as_ref()
+                .expect("still in the kernel");
+            assert!(state.abandoned);
+            assert!(
+                !el.driver.pending_replenish.contains(&0),
+                "the kernel may still read the backing"
+            );
+
+            let ud = UserData::encode(OpTag::ForwardWrite, conn_index, generation);
+            el.test_dispatch_cqe(ud.raw(), result, 0);
+            assert!(
+                el.driver.forward_write[ci].is_none(),
+                "result {result}: nothing resubmitted or polled"
+            );
+            assert_eq!(
+                el.driver
+                    .pending_replenish
+                    .iter()
+                    .filter(|&&b| b == 0)
+                    .count(),
+                1,
+                "result {result}: the bid goes back once"
+            );
+            assert!(
+                el.driver.forward_done[ci].is_none(),
+                "result {result}: no result for a future that is gone"
+            );
+        }
+    }
+
+    /// The same when the write was waiting for room: the POLLOUT's CQE, or the
+    /// retry timeout's, must not resubmit.
+    #[test]
+    fn a_dropped_forward_to_waiting_for_room_never_resubmits() {
+        use std::os::fd::AsFd;
+        for tag in [OpTag::ForwardWritePollOut, OpTag::ForwardWriteRetry] {
+            let mut el = make_test_loop();
+            let conn_index = accept_connection(&mut el);
+            let ci = conn_index as usize;
+            let generation = el.driver.connections.generation(conn_index);
+            let (sink, _peer) = make_socketpair();
+            let sinkfd = crate::runtime::io::SinkFd::socket(sink.as_fd());
+            let fut = start_forward_on(&mut el, conn_index, 0, b"hello", &sinkfd);
+            with_driver_state(&mut el, || drop(fut));
+
+            let ud = UserData::encode(tag, conn_index, generation);
+            let room = if tag == OpTag::ForwardWritePollOut {
+                libc::POLLOUT as i32
+            } else {
+                -libc::ETIME
+            };
+            el.test_dispatch_cqe(ud.raw(), room, 0);
+            assert!(
+                el.driver.forward_write[ci].is_none(),
+                "{tag:?}: no resubmit"
+            );
+            assert_eq!(
+                el.driver
+                    .pending_replenish
+                    .iter()
+                    .filter(|&&b| b == 0)
+                    .count(),
+                1,
+                "{tag:?}: the bid goes back once"
+            );
+        }
+    }
+
+    /// A next `forward_to` on the same connection (same generation) waits for
+    /// the dropped one's CQE and does not count its bytes as its own.
+    #[test]
+    fn a_forward_after_a_dropped_one_waits_and_counts_only_its_own() {
+        use std::os::fd::AsFd;
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let ci = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        let (sink, _peer) = make_socketpair();
+        let sinkfd = crate::runtime::io::SinkFd::socket(sink.as_fd());
+        let fut = start_forward_on(&mut el, conn_index, 0, b"hello", &sinkfd);
+        with_driver_state(&mut el, || drop(fut));
+        deliver_segment(&mut el, conn_index, 1, b"world!");
+
+        let conn = ConnCtx::new(conn_index, generation);
+        let waker = noop_waker();
+        let mut next = with_driver_state(&mut el, || Box::pin(conn.forward_to(&sinkfd, 6)));
+        let mut poll = |el: &mut AsyncEventLoop<NoopHandler>| {
+            with_driver_state(el, || {
+                let mut cx = std::task::Context::from_waker(&waker);
+                next.as_mut().poll(&mut cx)
+            })
+        };
+        assert!(poll(&mut el).is_pending(), "waits behind the dropped write");
+        assert!(el.driver.forward_write[ci].as_ref().unwrap().abandoned);
+        assert_eq!(el.driver.segment_hold[ci].len(), 1, "its bytes still held");
+
+        let ud = UserData::encode(OpTag::ForwardWrite, conn_index, generation);
+        el.test_dispatch_cqe(ud.raw(), 5, 0);
+        assert!(poll(&mut el).is_pending(), "its own write goes out");
+        let state = el.driver.forward_write[ci].as_ref().expect("its own write");
+        assert!(!state.abandoned);
+        assert_eq!(state.total, 6);
+        el.test_dispatch_cqe(ud.raw(), 6, 0);
+        assert!(
+            matches!(poll(&mut el), std::task::Poll::Ready(Ok(6))),
+            "only its own 6 bytes"
+        );
+    }
+
+    /// A close that waits for the write of a future that is then dropped
+    /// still goes out at that write's CQE.
+    #[test]
+    fn a_close_behind_a_dropped_forward_goes_out_at_its_cqe() {
+        use std::os::fd::AsFd;
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let ci = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        let (sink, _peer) = make_socketpair();
+        let sinkfd = crate::runtime::io::SinkFd::socket(sink.as_fd());
+        let fut = start_forward_on(&mut el, conn_index, 0, b"hello", &sinkfd);
+        el.driver.close_connection(conn_index);
+        assert!(
+            el.driver.send_queues[ci].close_pending,
+            "waits for the write"
+        );
+        with_driver_state(&mut el, || drop(fut));
+
+        let ud = UserData::encode(OpTag::ForwardWrite, conn_index, generation);
+        el.test_dispatch_cqe(ud.raw(), -libc::ECANCELED, 0);
+        assert!(el.driver.forward_write[ci].is_none());
+        assert!(el.driver.pending_replenish.contains(&0));
+        assert!(
+            el.driver.send_queues[ci].close_submitted,
+            "the close went out"
+        );
+    }
+
+    /// At the `Close` CQE a forward write still in the kernel keeps its
+    /// backing until its own CQE, which releases it once; another
+    /// generation's CQE, or a second one, releases nothing.
+    #[test]
+    fn a_retired_forward_write_is_released_once_by_its_own_cqe() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let ci = conn_index as usize;
+        let make = |bid: u16, generation: u32| crate::backend::uring::driver::ForwardWriteState {
+            backing: crate::backend::HeldRecvBuf::Pinned { bid, len: 5 },
+            total: 5,
+            written: 0,
+            wait_backoff: 0,
+            abandoned: false,
+            base_offset: 0,
+            sink_fd: -1,
+            is_file: false,
+            generation,
+        };
+        // Two occupants of the slot, each retired with its write in the kernel.
+        el.driver.forward_write[ci] = Some(make(3, 7));
+        el.driver.retire_forward_write(conn_index);
+        el.driver.forward_write[ci] = Some(make(4, 8));
+        el.driver.retire_forward_write(conn_index);
+        assert!(el.driver.forward_write[ci].is_none());
+        assert_eq!(el.driver.closed_forward_writes.len(), 2);
+        assert!(
+            el.driver.pending_replenish.is_empty(),
+            "both still in the kernel"
+        );
+        // Nothing to retire: no-op.
+        el.driver.retire_forward_write(conn_index);
+        assert_eq!(el.driver.closed_forward_writes.len(), 2);
+
+        el.driver.release_closed_forward_write(conn_index, 9);
+        el.driver.release_closed_forward_write(conn_index + 1, 7);
+        assert!(el.driver.pending_replenish.is_empty(), "not theirs");
+
+        el.driver.release_closed_forward_write(conn_index, 8);
+        assert_eq!(el.driver.pending_replenish, vec![4]);
+        el.driver.release_closed_forward_write(conn_index, 8);
+        assert_eq!(el.driver.pending_replenish, vec![4], "once");
+        el.driver.release_closed_forward_write(conn_index, 7);
+        assert_eq!(el.driver.pending_replenish, vec![4, 3]);
+        assert!(el.driver.closed_forward_writes.is_empty());
+    }
+
+    /// The CQE of a retired write lands while a new occupant of the slot has
+    /// its own write in flight: it releases the retired backing and leaves the
+    /// new write alone.
+    #[test]
+    fn a_retired_write_cqe_leaves_the_new_occupants_write_alone() {
+        use std::os::fd::AsFd;
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let ci = conn_index as usize;
+        let old_gen = el.driver.connections.generation(conn_index) + 100;
+        el.driver.closed_forward_writes.push((
+            conn_index,
+            crate::backend::uring::driver::ForwardWriteState {
+                backing: crate::backend::HeldRecvBuf::Pinned { bid: 9, len: 5 },
+                total: 5,
+                written: 0,
+                wait_backoff: 0,
+                abandoned: false,
+                base_offset: 0,
+                sink_fd: -1,
+                is_file: false,
+                generation: old_gen,
+            },
+        ));
+        let (sink, _peer) = make_socketpair();
+        let sinkfd = crate::runtime::io::SinkFd::socket(sink.as_fd());
+        let _fut = start_forward_on(&mut el, conn_index, 0, b"hello", &sinkfd);
+
+        // A short write (a cancel that hit mid-way), then the poll's CQE.
+        for (tag, result) in [(OpTag::ForwardWrite, 2), (OpTag::ForwardWritePollOut, 4)] {
+            let ud = UserData::encode(tag, conn_index, old_gen);
+            el.test_dispatch_cqe(ud.raw(), result, 0);
+        }
+        assert_eq!(
+            el.driver.pending_replenish,
+            vec![9],
+            "the retired bid, once"
+        );
+        let live = el.driver.forward_write[ci].as_ref().expect("untouched");
+        assert_eq!((live.written, live.total), (0, 5));
+        assert!(el.driver.forward_done[ci].is_none());
     }
 
     #[test]

@@ -101,8 +101,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   been forwarded, the `forward_to` future is dropped, or the `on_accept`
   task returns. Until then the connection keeps its slot and the receive
   buffers, where the FIN used to free them, and does not notice a reset. On
-  a connection from `connect`, call `close()` if you stop calling
-  `forward_held` before it has sent everything. A FIN that arrives before
+  a connection from `connect` the task is the one that last waited on it;
+  call `close()` if it stops calling `forward_held` before that has sent
+  everything and goes on to other work. A FIN that arrives before
   `forward_to` is called, and a TLS peer's `close_notify`, still close at
   once.
 - io_uring: a `ConnCtx::forward_to` started after the peer's FIN had closed
