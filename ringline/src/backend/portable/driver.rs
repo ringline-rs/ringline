@@ -7593,10 +7593,17 @@ pub(crate) mod tests {
             .build()
             .expect("valid test config");
         let (mut driver, _wake) = test_driver(&config);
-        let (conn_index, _client) = attach_conn(&mut driver);
+        let (conn_index, client) = attach_conn(&mut driver);
         let idx = conn_index as usize;
         let conn = token(&driver, conn_index);
         let id = bounded_ids(1)[0];
+        // Size both buffers, which also stops their autotuning: left alone,
+        // the send buffer can grow to `tcp_wmem`'s maximum (4 MiB by
+        // default) and take the whole 4 MiB send, which then completes
+        // before the close (RINGLINE-183).
+        let fd = driver.stream_fd(idx).expect("attached stream");
+        set_socket_buf(fd, libc::SO_SNDBUF, 4096);
+        set_socket_buf(client.as_raw_fd(), libc::SO_RCVBUF, 64 * 1024);
         driver
             .make_ctx()
             .send_bounded(conn, &vec![b'f'; ROOM_FILL / 4], id)
@@ -9398,10 +9405,15 @@ pub(crate) mod tests {
                 .build()
                 .expect("valid test config");
             let (mut driver, _wake) = test_driver(&config);
-            let (conn_index, _client) = attach_conn(&mut driver);
+            let (conn_index, client) = attach_conn(&mut driver);
             let idx = conn_index as usize;
             let conn = token(&driver, conn_index);
             let id = bounded_ids(1)[0];
+            // Sized so that autotuning cannot grow them to take the whole
+            // send (RINGLINE-183).
+            let fd = driver.stream_fd(idx).expect("attached stream");
+            set_socket_buf(fd, libc::SO_SNDBUF, 4096);
+            set_socket_buf(client.as_raw_fd(), libc::SO_RCVBUF, 64 * 1024);
             driver
                 .make_ctx()
                 .send_awaited(conn, &vec![b'f'; ROOM_FILL / 4], id)
