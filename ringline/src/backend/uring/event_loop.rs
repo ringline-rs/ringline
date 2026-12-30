@@ -2803,6 +2803,25 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.executor.wake_send(conn_index, io_result);
     }
 
+    /// (Re)submit the unsent part of a `SendMsgZc` slab entry: zero-copy, or
+    /// a plain `sendmsg` once a `SendMsgZc` of the entry got `-ENOMEM`.
+    fn submit_zc_entry(
+        &mut self,
+        conn_index: u32,
+        msg_ptr: *const libc::msghdr,
+        slab_idx: u16,
+    ) -> io::Result<()> {
+        if self.driver.send_slab.plain_send(slab_idx) {
+            self.driver
+                .ring
+                .submit_send_msg_zc_plain(conn_index, msg_ptr, slab_idx)
+        } else {
+            self.driver
+                .ring
+                .submit_send_msg_zc(conn_index, msg_ptr, slab_idx)
+        }
+    }
+
     fn handle_send_msg_zc(&mut self, ud: UserData, result: i32, flags: u32) {
         let conn_index = ud.conn_index();
         let slab_idx = ud.payload() as u16;
@@ -2898,6 +2917,35 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.send_slab.inc_pending_notifs(slab_idx);
         }
 
+        // ENOMEM from a `SendMsgZc`: the pages the send would pin do not fit
+        // under `RLIMIT_MEMLOCK` (charged from Linux 6.15). Nothing was sent
+        // and the connection is healthy. The entry's memory (pool slot and
+        // guards) stays valid until the entry is released, so send the rest
+        // of it with plain `sendmsg`s, which pin nothing, rather than drop it
+        // and every send queued behind it (#642). An ENOMEM once the entry is
+        // already plain is a real send error.
+        if result == -libc::ENOMEM
+            && !self.driver.send_slab.plain_send(slab_idx)
+            && !self.close_submitted(conn_index)
+        {
+            metrics::POOL.increment(metrics::pool::SEND_ZC_ENOMEM);
+            self.driver.send_slab.set_plain_send(slab_idx);
+            let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
+            if self
+                .driver
+                .ring
+                .submit_send_msg_zc_plain(conn_index, msg_ptr, slab_idx)
+                .is_err()
+            {
+                // SQ full: `drain_zc_retries` resubmits it, plain.
+                let generation = self.driver.connections.generation(conn_index);
+                self.driver
+                    .pending_zc_retries
+                    .push((conn_index, generation, slab_idx, 0));
+            }
+            return;
+        }
+
         #[allow(clippy::collapsible_if)]
         if result > 0 {
             if let Some(msg_ptr) = self.driver.send_slab.try_advance(slab_idx, result as u32) {
@@ -2919,13 +2967,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     );
                     return;
                 }
-                // Partial send — resubmit the remainder.
-                if self
-                    .driver
-                    .ring
-                    .submit_send_msg_zc(conn_index, msg_ptr, slab_idx)
-                    .is_ok()
-                {
+                // Partial send — resubmit the remainder, with a plain
+                // `sendmsg` if a `SendMsgZc` of this entry got ENOMEM.
+                if self.submit_zc_entry(conn_index, msg_ptr, slab_idx).is_ok() {
                     return;
                 }
                 // Resubmission failed (SQ full) — queue for retry on the
@@ -3923,12 +3967,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 continue;
             }
             let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
-            if self
-                .driver
-                .ring
-                .submit_send_msg_zc(conn_index, msg_ptr, slab_idx)
-                .is_err()
-            {
+            if self.submit_zc_entry(conn_index, msg_ptr, slab_idx).is_err() {
                 self.driver.pending_zc_retries.push((
                     conn_index,
                     generation,
@@ -6160,6 +6199,80 @@ mod tests {
         assert!(
             el.driver.send_slab.should_release(slab_idx) || !el.driver.send_slab.in_use(slab_idx),
             "slab entry leaked after ZC send error"
+        );
+    }
+
+    /// A `SendMsgZc` that gets `-ENOMEM` (its pages do not fit under
+    /// `RLIMIT_MEMLOCK`) keeps its entry and the send queue, and sends the
+    /// rest of the entry with plain `sendmsg`s, partial writes included. The
+    /// entry waits for the ENOMEM's notification before it is released
+    /// (#642).
+    #[test]
+    fn zc_enomem_sends_the_rest_of_the_entry_plain() {
+        const F_MORE: u32 = 2; // IORING_CQE_F_MORE
+        const F_NOTIF: u32 = 8; // IORING_CQE_F_NOTIF
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        el.executor.send_waiters[conn_index as usize] = true;
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+
+        el.test_dispatch_cqe(ud.raw(), -libc::ENOMEM, F_MORE);
+        assert!(el.driver.send_slab.in_use(slab_idx), "entry kept");
+        assert!(
+            el.driver.send_slab.plain_send(slab_idx),
+            "the rest is sent plain"
+        );
+        assert!(
+            el.driver.send_queues[conn_index as usize].in_flight,
+            "the send is still in flight"
+        );
+        assert!(
+            el.executor.send_waiters[conn_index as usize],
+            "the sender is not woken"
+        );
+
+        // A short plain write, then the rest. Plain CQEs carry no F_MORE.
+        el.test_dispatch_cqe(ud.raw(), 40, 0);
+        assert!(el.executor.send_waiters[conn_index as usize]);
+        el.test_dispatch_cqe(ud.raw(), 60, 0);
+        assert!(
+            !el.executor.send_waiters[conn_index as usize],
+            "woken when the whole entry is sent"
+        );
+        assert!(
+            el.driver.send_slab.in_use(slab_idx),
+            "the entry must wait for the ENOMEM's notification"
+        );
+        el.test_dispatch_cqe(ud.raw(), 0, F_NOTIF);
+        assert!(
+            !el.driver.send_slab.in_use(slab_idx),
+            "released after the notification"
+        );
+    }
+
+    /// `-ENOMEM` from the plain fallback is a send error: each send takes at
+    /// most one zero-copy `-ENOMEM`.
+    #[test]
+    fn zc_enomem_on_the_plain_fallback_fails_the_send() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let slab_idx = alloc_zc_entry(&mut el, conn_index);
+        el.driver.send_queues[conn_index as usize].in_flight = true;
+        el.executor.send_waiters[conn_index as usize] = true;
+        let ud = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+
+        el.test_dispatch_cqe(ud.raw(), -libc::ENOMEM, 0);
+        assert!(el.driver.send_slab.in_use(slab_idx));
+        el.test_dispatch_cqe(ud.raw(), -libc::ENOMEM, 0);
+        assert!(
+            !el.driver.send_slab.in_use(slab_idx),
+            "the entry is released"
+        );
+        assert!(
+            !el.executor.send_waiters[conn_index as usize],
+            "the sender is woken with the error"
         );
     }
 

@@ -331,6 +331,27 @@ impl Ring {
         Ok(())
     }
 
+    /// Send the rest of a `SendMsgZc` slab entry with a plain `sendmsg`, after
+    /// a `SendMsgZc` of it returned `-ENOMEM` (#642). It carries the
+    /// `SendMsgZc` tag so its CQE takes the same path; a plain `sendmsg` CQE
+    /// never has `IORING_CQE_F_MORE`, so no notification is counted for it.
+    pub fn submit_send_msg_zc_plain(
+        &mut self,
+        conn_index: u32,
+        msg: *const libc::msghdr,
+        slab_idx: u16,
+    ) -> io::Result<()> {
+        let user_data = UserData::encode(OpTag::SendMsgZc, conn_index, slab_idx as u32);
+        let entry = opcode::SendMsg::new(Fixed(conn_index), msg)
+            .flags(crate::completion::STREAM_SEND_FLAGS as u32)
+            .build()
+            .user_data(user_data.raw());
+        unsafe {
+            self.push_sqe(&entry)?;
+        }
+        Ok(())
+    }
+
     /// Submit a coalesced plaintext send: one plain (non-ZC) `sendmsg` whose
     /// iovecs gather several queued sends. The slab index is in the payload.
     pub fn submit_send_msg_coalesced(

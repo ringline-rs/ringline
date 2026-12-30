@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring: a zero-copy send that fails with `-ENOMEM` is sent with plain
+  `sendmsg`s. From Linux 6.15 a `SendMsgZc` from unregistered memory is
+  charged to `RLIMIT_MEMLOCK` while it is in flight, and fails with
+  `-ENOMEM`, sending nothing, when its pages do not fit. The runtime treated
+  that as a send error: it dropped the send and every send queued behind it
+  after `send_parts` had returned `Ok`, and left the connection open, so later
+  bytes reached the peer after a gap. Now the rest of that send goes out as
+  plain `sendmsg`s from the same memory, which stays pinned until the send
+  ends; each send takes at most one `-ENOMEM`. The new `ringline/pool`
+  counter `send_zc_enomem` counts them. `-ENOMEM` inside a `send_chain`
+  still fails the chain. Backport of #642.
+
 - `ringline-memcache`: a client built with `with_metrics()` and no
   `on_result` callback records the latency of `fire_*`/`recv` operations.
   Without the `timestamps` feature it read the clock only when a callback
