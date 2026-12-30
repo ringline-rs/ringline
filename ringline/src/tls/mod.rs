@@ -29,9 +29,11 @@
 //! `ReadTraffic` itself); it is not an engine-agnostic helper despite living
 //! here.
 
+use std::collections::BTreeMap;
 #[allow(unused_imports)]
 use std::io::{self, Read as _, Write as _};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
 // Only the buffered engine constructs these directly; the unbuffered build
@@ -57,6 +59,9 @@ pub(crate) mod buffered;
 mod ciphertext;
 #[cfg(feature = "tls-unbuffered")]
 pub(crate) mod unbuffered;
+
+#[cfg(test)]
+mod handshake_deadline_tests;
 
 // Glob re-export keeps call sites at `crate::tls::*`. Both backends' shared
 // names now live in their dispatcher module; nothing is re-exported from
@@ -238,10 +243,53 @@ pub struct TlsConn {
     pub close_notify_sent: bool,
 }
 
+/// How long a TLS handshake may take, from the moment the connection's TLS
+/// state is created (accept, or `connect_tls`) to the handshake completing.
+/// A connection still handshaking when it passes is closed; an outbound one
+/// fails its connect with `ErrorKind::TimedOut`. Fixed, not configurable on
+/// this release line; 60 s is the longest limit later releases allow.
+pub(crate) const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Test-only override of [`TLS_HANDSHAKE_TIMEOUT`], in milliseconds (0 = use
+/// the constant). Read when a `TlsTable` is built, i.e. when a worker starts,
+/// so a test sets it before launching the runtime it measures. It exists only
+/// in this crate's own unit-test build: integration tests link the normal
+/// library and always see the real 60 s.
+#[cfg(test)]
+pub(crate) static HANDSHAKE_TIMEOUT_OVERRIDE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn handshake_timeout() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = HANDSHAKE_TIMEOUT_OVERRIDE_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    TLS_HANDSHAKE_TIMEOUT
+}
+
+/// Key of one armed handshake deadline: the instant, then a sequence number
+/// unique within the table so two deadlines at the same instant are distinct.
+type DeadlineKey = (Instant, u64);
+
 /// Table of TLS connections, indexed by connection slot.
 /// Stored as a separate EventLoop field for borrow splitting.
 pub struct TlsTable {
     conns: Vec<Option<TlsConn>>,
+    /// Armed handshake deadlines, ordered by instant, each naming its slot.
+    /// An entry exists only while that slot's handshake is pending: it is
+    /// removed when the handshake completes, when the slot's TLS state is
+    /// removed (close, failed connect, shutdown) or replaced (slot reuse), and
+    /// when it expires. So the map holds at most one entry per slot, an old
+    /// occupant's deadline can never reach a new one, and the event loops
+    /// only ever look at its first entry.
+    handshake_deadlines: BTreeMap<DeadlineKey, u32>,
+    /// Per slot, the key of its entry in `handshake_deadlines`, if armed.
+    handshake_deadline_of: Vec<Option<DeadlineKey>>,
+    next_deadline_seq: u64,
+    handshake_timeout: Duration,
     server_config: Option<Arc<rustls::ServerConfig>>,
     client_config: Option<Arc<rustls::ClientConfig>>,
     /// Single shared ciphertext scratch buffer (one per worker thread).
@@ -263,6 +311,10 @@ impl TlsTable {
         conns.resize_with(max_connections as usize, || None);
         TlsTable {
             conns,
+            handshake_deadlines: BTreeMap::new(),
+            handshake_deadline_of: vec![None; max_connections as usize],
+            next_deadline_seq: 0,
+            handshake_timeout: handshake_timeout(),
             server_config,
             client_config,
             #[cfg(not(has_io_uring))]
@@ -304,6 +356,7 @@ impl TlsTable {
             peer_sent_close_notify: false,
             close_notify_sent: false,
         });
+        self.arm_handshake_deadline(conn_index, Instant::now() + self.handshake_timeout);
         Ok(())
     }
 
@@ -335,6 +388,7 @@ impl TlsTable {
             peer_sent_close_notify: false,
             close_notify_sent: false,
         });
+        self.arm_handshake_deadline(conn_index, Instant::now() + self.handshake_timeout);
         Ok(())
     }
 
@@ -357,6 +411,72 @@ impl TlsTable {
     /// Remove TLS state for a connection.
     pub fn remove(&mut self, conn_index: u32) {
         self.conns[conn_index as usize] = None;
+        self.disarm_handshake_deadline(conn_index);
+    }
+
+    /// Arm (or re-arm) the handshake deadline of `conn_index` at `at`,
+    /// replacing any deadline the slot had.
+    fn arm_handshake_deadline(&mut self, conn_index: u32, at: Instant) {
+        self.disarm_handshake_deadline(conn_index);
+        let key = (at, self.next_deadline_seq);
+        self.next_deadline_seq += 1;
+        self.handshake_deadlines.insert(key, conn_index);
+        self.handshake_deadline_of[conn_index as usize] = Some(key);
+    }
+
+    /// Drop the handshake deadline of `conn_index`, if it has one.
+    fn disarm_handshake_deadline(&mut self, conn_index: u32) {
+        if let Some(key) = self.handshake_deadline_of[conn_index as usize].take() {
+            self.handshake_deadlines.remove(&key);
+        }
+    }
+
+    /// The handshake of `conn_index` completed: it no longer has a deadline.
+    pub(crate) fn handshake_completed(&mut self, conn_index: u32) {
+        self.disarm_handshake_deadline(conn_index);
+    }
+
+    /// Bring the handshake deadline of `conn_index` forward to `at`, if that
+    /// is earlier than the one it has: an outbound connect's own timeout
+    /// bounds its handshake too, not only the TCP connect. No effect on a slot
+    /// with no pending handshake.
+    pub(crate) fn shorten_handshake_deadline(&mut self, conn_index: u32, at: Instant) {
+        if let Some((current, _)) = self.handshake_deadline_of[conn_index as usize]
+            && at < current
+        {
+            self.arm_handshake_deadline(conn_index, at);
+        }
+    }
+
+    /// The earliest armed handshake deadline, for the event loop's wait.
+    pub(crate) fn next_handshake_deadline(&self) -> Option<Instant> {
+        self.handshake_deadlines
+            .first_key_value()
+            .map(|(&(at, _), _)| at)
+    }
+
+    /// Remove and return one slot whose handshake deadline is at or before
+    /// `now` and whose handshake is still pending. The caller closes it (and
+    /// fails its connect, if outbound). Returns `None` when nothing has
+    /// expired; costs one map lookup then.
+    pub(crate) fn pop_expired_handshake(&mut self, now: Instant) -> Option<u32> {
+        loop {
+            let (&key, &conn_index) = self.handshake_deadlines.first_key_value()?;
+            if key.0 > now {
+                return None;
+            }
+            self.handshake_deadlines.remove(&key);
+            self.handshake_deadline_of[conn_index as usize] = None;
+            // Entries are removed eagerly, so this always holds; checked so a
+            // missed removal can only skip a close, never close the wrong
+            // connection.
+            if self.conns[conn_index as usize]
+                .as_ref()
+                .is_some_and(|c| !c.handshake_complete)
+            {
+                return Some(conn_index);
+            }
+        }
     }
 
     /// Get TLS session information for a connection.
@@ -587,6 +707,83 @@ mod tests {
                 .with_single_cert(vec![cert_der], key.into())
                 .unwrap(),
         )
+    }
+
+    fn table_with_limit(limit: Duration) -> TlsTable {
+        let mut table = TlsTable::new(4, Some(server_config()), None);
+        table.handshake_timeout = limit;
+        table
+    }
+
+    #[test]
+    fn a_pending_handshake_expires_at_its_deadline_and_only_then() {
+        let limit = Duration::from_secs(60);
+        let mut table = table_with_limit(limit);
+        let before = Instant::now();
+        table.create(2).unwrap();
+        let deadline = table
+            .next_handshake_deadline()
+            .expect("create arms a deadline");
+        assert!(deadline >= before + limit);
+        assert_eq!(table.pop_expired_handshake(Instant::now()), None);
+        assert_eq!(table.pop_expired_handshake(deadline), Some(2));
+        // Popped once: it is not reported again.
+        assert_eq!(table.pop_expired_handshake(deadline), None);
+        assert_eq!(table.next_handshake_deadline(), None);
+    }
+
+    #[test]
+    fn completion_and_removal_disarm_the_deadline() {
+        let mut table = table_with_limit(Duration::from_secs(60));
+        table.create(0).unwrap();
+        table.create(1).unwrap();
+        table.handshake_completed(0);
+        table.remove(1);
+        assert_eq!(table.next_handshake_deadline(), None);
+        let far = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(table.pop_expired_handshake(far), None);
+    }
+
+    #[test]
+    fn a_reused_slot_carries_only_its_new_deadline() {
+        let mut table = table_with_limit(Duration::from_millis(100));
+        table.create(3).unwrap();
+        let old = table.next_handshake_deadline().unwrap();
+        table.remove(3);
+        std::thread::sleep(Duration::from_millis(5));
+        table.create(3).unwrap();
+        let new = table.next_handshake_deadline().unwrap();
+        assert!(new > old);
+        assert_eq!(table.pop_expired_handshake(old), None);
+        assert_eq!(table.pop_expired_handshake(new), Some(3));
+    }
+
+    #[test]
+    fn a_connect_timeout_only_shortens_the_deadline() {
+        let mut table = table_with_limit(Duration::from_secs(60));
+        table.create(0).unwrap();
+        let limit = table.next_handshake_deadline().unwrap();
+        table.shorten_handshake_deadline(0, limit + Duration::from_secs(10));
+        assert_eq!(table.next_handshake_deadline(), Some(limit));
+        let sooner = Instant::now() + Duration::from_secs(1);
+        table.shorten_handshake_deadline(0, sooner);
+        assert_eq!(table.next_handshake_deadline(), Some(sooner));
+        assert_eq!(table.pop_expired_handshake(sooner), Some(0));
+        // No pending handshake: nothing to shorten.
+        table.shorten_handshake_deadline(1, sooner);
+        assert_eq!(table.next_handshake_deadline(), None);
+    }
+
+    #[test]
+    fn deadlines_expire_in_order() {
+        let mut table = table_with_limit(Duration::from_secs(60));
+        table.create(1).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        table.create(0).unwrap();
+        let far = Instant::now() + Duration::from_secs(3600);
+        assert_eq!(table.pop_expired_handshake(far), Some(1));
+        assert_eq!(table.pop_expired_handshake(far), Some(0));
+        assert_eq!(table.pop_expired_handshake(far), None);
     }
 
     // Engine selection happens once, in `create`, and follows the cargo
