@@ -586,6 +586,68 @@ pub fn run_bench(
     tls: bool,
     tls_handshake_timeout: Option<Duration>,
 ) -> BenchResult {
+    run_bench_with_hooks(
+        addr,
+        num_clients,
+        msg_size,
+        depth,
+        warmup,
+        duration,
+        workers,
+        open,
+        conn_chunk_size,
+        tls,
+        tls_handshake_timeout,
+        WindowHooks::NONE,
+    )
+}
+
+/// Calls made around the opening and closing of the measured window, so that
+/// a test's server can order its answers against them instead of against
+/// the clock.
+#[derive(Clone, Copy)]
+pub struct WindowHooks<'a> {
+    /// Called when the warmup has elapsed. The window opens when it returns,
+    /// so it can hold the window shut until the warmup's operations have
+    /// completed.
+    pub before_open: &'a dyn Fn(),
+    /// Called once the window is open: an operation completed after this
+    /// call starts is counted.
+    pub opened: &'a dyn Fn(),
+    /// Called when the window's duration has elapsed. The window closes
+    /// when it returns, so it can hold the window open until operations
+    /// the window started have completed.
+    pub before_close: &'a dyn Fn(),
+}
+
+impl WindowHooks<'static> {
+    /// No calls: the window opens when the warmup has elapsed and closes
+    /// when the duration has.
+    pub const NONE: Self = WindowHooks {
+        before_open: &|| {},
+        opened: &|| {},
+        before_close: &|| {},
+    };
+}
+
+/// [`run_bench`] with [`WindowHooks`] called around the opening and closing
+/// of the measured window. A client runtime that fails to start calls none
+/// of them.
+#[allow(clippy::too_many_arguments)]
+pub fn run_bench_with_hooks(
+    addr: &str,
+    num_clients: usize,
+    msg_size: usize,
+    depth: usize,
+    warmup: Duration,
+    duration: Duration,
+    workers: usize,
+    open: Option<OpenLoop>,
+    conn_chunk_size: usize,
+    tls: bool,
+    tls_handshake_timeout: Option<Duration>,
+    hooks: WindowHooks<'_>,
+) -> BenchResult {
     let stop = Arc::new(AtomicBool::new(false));
     let ops = Arc::new(AtomicU64::new(0));
 
@@ -605,6 +667,7 @@ pub fn run_bench(
         conn_chunk_size,
         tls,
         tls_handshake_timeout,
+        hooks,
     )
 }
 
@@ -643,6 +706,7 @@ fn run_bench_ringline(
     conn_chunk_size: usize,
     tls: bool,
     tls_handshake_timeout: Option<Duration>,
+    hooks: WindowHooks<'_>,
 ) -> BenchResult {
     let histograms = Arc::new(Mutex::new(Vec::new()));
     let svc = Arc::new(Mutex::new(Vec::new()));
@@ -688,11 +752,14 @@ fn run_bench_ringline(
     // the runtime drops every task still waiting, so the counts are complete
     // once `stop` has joined the workers.
     std::thread::sleep(warmup);
+    (hooks.before_open)();
     measure.store(true, Ordering::Relaxed);
+    (hooks.opened)();
 
     let cpu_before = process_cpu_time_ns();
     let start = Instant::now();
     std::thread::sleep(duration);
+    (hooks.before_close)();
     measure.store(false, Ordering::Relaxed);
     let elapsed = start.elapsed();
     let cpu_after = process_cpu_time_ns();
