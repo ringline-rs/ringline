@@ -137,7 +137,11 @@ fn reset(stream: TcpStream) {
             std::mem::size_of::<libc::linger>() as libc::socklen_t,
         )
     };
-    assert_eq!(rc, 0, "SO_LINGER");
+    // macOS refuses the option once the server has closed the connection, as
+    // it does when it has no slot free.
+    if cfg!(target_os = "linux") {
+        assert_eq!(rc, 0, "SO_LINGER");
+    }
     drop(stream);
 }
 
