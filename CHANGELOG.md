@@ -77,6 +77,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   error. A `send_chain` with a guard part on a Unix-domain connection fails,
   as before (with `Unsupported`, or `OutOfMemory` when the pages do not fit
   under `RLIMIT_MEMLOCK`), and now also closes the connection.
+- `ringline-http`: with the decompressed-size cap turned off
+  (`set_max_decompressed_size(usize::MAX)` on `H1Conn` or `H2AsyncConn`), a
+  gzip, zstd or brotli response body decoded as empty in release builds and
+  panicked in debug builds on 64-bit targets: the decoder's limit,
+  `max_size as u64 + 1`, overflowed. The limit now saturates, as in
+  `ringline-grpc`. CI also runs the `ringline-http` and `ringline-grpc`
+  tests with the `compression` feature. Backport of #727.
 - `ringline-memcache`: a client built with `with_metrics()` and no
   `on_result` callback records the latency of `fire_*`/`recv` operations.
   Without the `timestamps` feature it read the clock only when a callback
