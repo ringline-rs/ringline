@@ -1099,6 +1099,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             {
                 let err = io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out");
                 self.executor.wake_connect(conn_index, Err(err));
+                // Drop handshake output the peer has not made room for: the
+                // close waits for unsent bytes, so a peer that never reads
+                // would otherwise hold the slot. The TLS state goes with it, or
+                // the close would send a close_notify after the gap.
+                self.driver.pending_sends[conn_index as usize].clear();
+                if let Some(ref mut tls_table) = self.driver.tls_table {
+                    tls_table.remove(conn_index);
+                }
                 self.driver.close_connection(conn_index);
             }
         }

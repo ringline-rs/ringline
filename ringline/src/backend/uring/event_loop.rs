@@ -4683,24 +4683,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.drain_completions();
     }
 
-    /// Check close_notify deadlines on the armed set. If a connection
-    /// has `close_pending` and the `close_notify_deadline` has elapsed,
-    /// force-close it by calling `try_finalize_close`.
-    ///
-    /// Iterates only the indices in `driver.close_notify_armed`, not
-    /// every entry in `driver.send_queues`. For non-TLS workloads the
-    /// armed set is permanently empty and this method is a single
-    /// `Vec::is_empty()` check; for TLS workloads the set is bounded
-    /// by the number of concurrent in-flight TLS graceful shutdowns
-    /// (typically 0 or single digits).
-    ///
-    /// Profiling the redis bench at 1 client × 64 B (i.e. plain TCP)
-    /// showed the previous O(N over all slots) walk at ~25 % of
-    /// worker CPU because it ran on every event-loop iteration; the
-    /// armed-set version drops that to noise.
     /// Make sure a `HandshakeTimeout` is in flight that fires no later than
     /// the earliest TLS handshake deadline, so a worker blocked in
-    /// `submit_and_wait` wakes for it (and, with no other work, only for it).
+    /// `submit_and_wait` wakes for it (a timer whose handshake has completed
+    /// since still wakes it once).
     /// One map lookup when a suitable timer is already armed.
     fn arm_handshake_timer(&mut self) {
         let Some(next) = self
@@ -4773,10 +4759,36 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             let err = io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out");
             self.executor.wake_connect(conn_index, Err(err));
+            // Bytes that arrive before the Close completes must not complete
+            // the handshake and run `on_accept` on a closing connection.
+            if let Some(ref mut tls_table) = self.driver.tls_table {
+                tls_table.remove(conn_index);
+            }
             self.driver.close_connection(conn_index);
+            if !self.close_submitted(conn_index) {
+                // Handshake output the peer has not made room for. Drop it: a
+                // peer that never reads would otherwise hold the slot.
+                let _ = self.driver.ring.submit_cancel_all(conn_index);
+                self.driver.force_finalize_close(conn_index);
+            }
         }
     }
 
+    /// Check close_notify deadlines on the armed set. If a connection
+    /// has `close_pending` and the `close_notify_deadline` has elapsed,
+    /// force-close it by calling `try_finalize_close`.
+    ///
+    /// Iterates only the indices in `driver.close_notify_armed`, not
+    /// every entry in `driver.send_queues`. For non-TLS workloads the
+    /// armed set is permanently empty and this method is a single
+    /// `Vec::is_empty()` check; for TLS workloads the set is bounded
+    /// by the number of concurrent in-flight TLS graceful shutdowns
+    /// (typically 0 or single digits).
+    ///
+    /// Profiling the redis bench at 1 client × 64 B (i.e. plain TCP)
+    /// showed the previous O(N over all slots) walk at ~25 % of
+    /// worker CPU because it ran on every event-loop iteration; the
+    /// armed-set version drops that to noise.
     fn check_close_notify_deadlines(&mut self) {
         if self.driver.close_notify_armed.is_empty() {
             return;

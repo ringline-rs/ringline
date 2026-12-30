@@ -63,6 +63,8 @@ fn base_config() -> ConfigBuilder {
     ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
+        // No tick: only the deadline's own timer wakes an idle worker.
+        .tick_timeout_us(0)
         .sq_entries(64)
         .recv_buffer(64, 4096)
         .send_pool(64, 16384)
@@ -122,6 +124,14 @@ fn start_server(
     Workers,
 ) {
     let (cfg, certs) = server_config();
+    let (addr, shutdown, handles) = start_server_with(max_connections, cfg);
+    (addr, certs, shutdown, handles)
+}
+
+fn start_server_with(
+    max_connections: u32,
+    cfg: Arc<rustls::ServerConfig>,
+) -> (SocketAddr, crate::ShutdownHandle, Workers) {
     let addr = free_addr();
     let config = base_config()
         .max_connections(max_connections)
@@ -132,7 +142,7 @@ fn start_server(
         .bind(addr)
         .launch::<Echo>()
         .unwrap();
-    (addr, certs, shutdown, handles)
+    (addr, shutdown, handles)
 }
 
 fn stop(shutdown: crate::ShutdownHandle, handles: Workers) {
@@ -248,6 +258,72 @@ fn a_trickling_client_is_cut_off_at_the_limit() {
         after >= LIMIT - Duration::from_millis(100) && after < LIMIT * 2,
         "cut off after {after:?}, expected about {LIMIT:?}"
     );
+    stop(shutdown, handles);
+}
+
+/// Connect to `addr` with a small receive buffer and small segments, so that
+/// the peer's send buffer holds little.
+fn connect_with_little_room(addr: SocketAddr) -> TcpStream {
+    use std::os::fd::FromRawFd;
+    let SocketAddr::V4(v4) = addr else {
+        panic!("IPv4 address expected")
+    };
+    // Safety: plain socket calls on a descriptor this function owns.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0);
+        let stream = TcpStream::from_raw_fd(fd);
+        for (level, name, value) in [
+            (libc::SOL_SOCKET, libc::SO_RCVBUF, 1i32),
+            (libc::IPPROTO_TCP, libc::TCP_MAXSEG, 88),
+        ] {
+            libc::setsockopt(fd, level, name, (&raw const value).cast(), 4);
+        }
+        let mut sa: libc::sockaddr_in = std::mem::zeroed();
+        sa.sin_family = libc::AF_INET as libc::sa_family_t;
+        sa.sin_port = v4.port().to_be();
+        sa.sin_addr.s_addr = u32::from_ne_bytes(v4.ip().octets());
+        let len = std::mem::size_of_val(&sa) as libc::socklen_t;
+        assert_eq!(libc::connect(fd, (&raw const sa).cast(), len), 0);
+        stream
+    }
+}
+
+/// A client that asks for a handshake and never reads leaves most of a large
+/// server flight unsent. The close at the limit does not wait for it.
+#[test]
+fn a_client_that_never_reads_gives_its_slot_back_at_the_limit() {
+    let _g = setup();
+    // One certificate of about 50 kB, sent four times over.
+    let names = std::iter::once("localhost".to_string())
+        .chain((0..2000).map(|i| format!("host{i:08}.example.com")))
+        .collect::<Vec<_>>();
+    let cert = rcgen::generate_simple_self_signed(names).unwrap();
+    let key = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let chain = vec![CertificateDer::from(cert.cert); 4];
+    let cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(chain.clone(), key.into())
+        .unwrap();
+    let (addr, shutdown, handles) = start_server_with(1, Arc::new(cfg));
+
+    let mut stuck = connect_with_little_room(addr);
+    let mut hello = rustls::ClientConnection::new(
+        client_config(&chain[..1]),
+        ServerName::try_from("localhost").unwrap(),
+    )
+    .unwrap();
+    while hello.wants_write() {
+        hello.write_tls(&mut stuck).unwrap();
+    }
+
+    std::thread::sleep(LIMIT + LIMIT / 5);
+    let mut next = TcpStream::connect(addr).unwrap();
+    assert!(
+        !closed_by_server(&mut next, LIMIT / 5),
+        "a client that never read still held the only slot after the limit"
+    );
+    drop(stuck);
     stop(shutdown, handles);
 }
 

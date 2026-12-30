@@ -59,7 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `TimedOut` at 60 s, where it waited for as long as the server kept the
   connection open. A `connect_tls_with_timeout` timeout now bounds the
   handshake as well as the TCP connect; it stopped counting once TCP
-  connected. The limit is fixed, with no setting, and 60 s is the longest
+  connected. The `connect_timeout_ms` of the redis, memcache and ping pools
+  and of the HTTP/2 pool is passed to it, so over TLS it now covers the
+  handshake too; it is off (`0`) by default. The limit is fixed, with no setting, and 60 s is the longest
   later releases allow, so a healthy client should not reach it.
 - A connection the acceptor had handed to a worker that had not yet taken it
   is closed when the runtime stops. On io_uring, 100 shutdowns during bursts
