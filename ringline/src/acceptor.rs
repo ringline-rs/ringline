@@ -14,8 +14,10 @@ pub struct AcceptorConfig {
     pub listener: Arc<OwnedFd>,
     /// Per-worker channels to send accepted (fd, peer_addr) pairs.
     pub worker_channels: Vec<Sender<(RawFd, SocketAddr)>>,
-    /// Per-worker wake handles to wake the event loop after sending a connection.
-    pub worker_wake_handles: Vec<crate::wakeup::WakeFd>,
+    /// Per-worker wake handles to wake the event loop after sending a
+    /// connection. Owning, so an acceptor that outlives the wait in
+    /// `ShutdownHandle::shutdown` cannot write to a reused descriptor.
+    pub worker_wake_handles: Vec<crate::wakeup::WakeHandle>,
     /// Shared flag set by ShutdownHandle to signal the acceptor to stop.
     /// Checked before and after each accept.
     pub shutdown_flag: Arc<AtomicBool>,
@@ -33,14 +35,24 @@ pub struct AcceptorConfig {
 /// listening socket fails, or when all channels disconnect. Returning drops
 /// the acceptor's reference to the listening socket.
 ///
-/// Accepts connections via blocking `accept4` and distributes raw fds
-/// to workers round-robin, waking each worker via eventfd.
+/// Accepts connections via blocking `accept4` (off Linux, `poll` and a
+/// non-blocking `accept`) and distributes raw fds to workers round-robin,
+/// waking each worker through its wake fd.
 pub fn run_acceptor(config: AcceptorConfig) {
     let listen_fd = config.listener.as_raw_fd();
     let stopping = || config.shutdown_flag.load(Ordering::Acquire);
     let num_workers = config.worker_channels.len();
     if num_workers == 0 {
         return;
+    }
+
+    // `accept` must not block where `wait_readable` does the waiting: a
+    // connection `poll` reported can be gone when `accept` runs, and nothing
+    // would then wake the thread at shutdown.
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        let flags = libc::fcntl(listen_fd, libc::F_GETFL);
+        libc::fcntl(listen_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
 
     let chunk_size = config.conn_chunk_size.max(1);
@@ -77,6 +89,9 @@ pub fn run_acceptor(config: AcceptorConfig) {
             }
             match err.raw_os_error() {
                 Some(libc::EINTR) => continue,
+                // The connection `wait_readable` saw is gone.
+                #[cfg(not(target_os = "linux"))]
+                Some(libc::EAGAIN) => continue,
                 Some(libc::EMFILE) | Some(libc::ENFILE) => {
                     // Too many open files — back off briefly.
                     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -183,14 +198,14 @@ pub fn run_acceptor(config: AcceptorConfig) {
 }
 
 /// Accept a connection and set the **returned** fd to non-blocking +
-/// close-on-exec. The call itself blocks on the listen socket until a
-/// connection arrives — only the resulting accepted fd is non-blocking.
+/// close-on-exec. On Linux the call blocks on the listen socket until a
+/// connection arrives; elsewhere the listen socket is non-blocking.
 ///
 /// On Linux, uses `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)` for a single
 /// syscall. On other platforms, falls back to `accept()` + `fcntl()`.
 ///
-/// Because this blocks, the acceptor thread is unblocked at shutdown on Linux
-/// by `shutdown(fd, SHUT_RD)` on the listen socket, which makes a blocked
+/// At shutdown, a blocked acceptor thread is woken on Linux by
+/// `shutdown(fd, SHUT_RD)` on the listen socket, which makes a blocked
 /// (or subsequent) `accept4` fail with `EINVAL`. Elsewhere the acceptor
 /// waits in [`wait_readable`] first, which checks the shutdown flag.
 fn accept_nonblock(
@@ -226,7 +241,8 @@ fn accept_nonblock(
 }
 
 /// How often an acceptor waiting for a connection checks the shutdown flag
-/// where `shutdown(SHUT_RD)` does not wake a blocked `accept`.
+/// where `shutdown(SHUT_RD)` is not relied on to wake a blocked
+/// `accept`.
 #[cfg(not(target_os = "linux"))]
 const STOP_CHECK_INTERVAL_MS: libc::c_int = 20;
 

@@ -921,7 +921,7 @@ impl RinglineBuilder {
             let acceptor_config = AcceptorConfig {
                 listener: Arc::clone(&listener),
                 worker_channels: pending_worker_txs.expect("worker senders must exist"),
-                worker_wake_handles: worker_wake_fds.clone(),
+                worker_wake_handles: worker_wake_handles.clone(),
                 shutdown_flag: shutdown_flag.clone(),
                 tcp_nodelay: if is_unix {
                     false
