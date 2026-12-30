@@ -715,9 +715,11 @@ impl ConfigBuilder {
     /// Measured on Linux 7.2 over loopback, a 1 s timeout ended a connection
     /// whose peer did not read 1.3 to 1.5 s after the send that filled its
     /// receive window, on both backends (`tests/tcp_user_timeout.rs`). On
-    /// io_uring a send in progress fails with `ETIMEDOUT`. On mio it can fail
-    /// with `EPIPE` instead, when the connection's read took the socket's
-    /// error first; 0.6 reads report the end, not the error.
+    /// io_uring a zero-copy send in progress fails with `ETIMEDOUT`. A copied
+    /// send on io_uring, including a guarded send that fell back to a plain
+    /// one, and any send on mio, can fail with `EPIPE` instead, when the
+    /// connection's read took the socket's error first; 0.6 reads report the
+    /// end, not the error.
     ///
     /// **The cost:** the kernel does not know why the peer is not taking
     /// data, so the option also drops a peer that reads, but slowly, or that

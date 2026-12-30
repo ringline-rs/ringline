@@ -89,3 +89,16 @@ send error, so each send takes at most one, counted by the `ringline/pool`
 counter `send_zc_enomem`. A process with `CAP_IPC_LOCK` in the initial user
 namespace is not charged. Inside a `send_chain`, `-ENOMEM` fails the chain
 (#642).
+
+## `-EOPNOTSUPP` from a zero-copy send
+
+A socket that does not do zero-copy, such as a Unix-domain one, fails a
+`SendMsgZc` with `-EOPNOTSUPP`, having sent nothing. `handle_send_msg_zc`
+takes it the way it takes `-ENOMEM`: the entry is marked `plain_send` and the
+rest goes out as plain `sendmsg`s, so a guarded send on a Unix-domain
+connection arrives whole and the connection stays usable (as on main, #829).
+It is not counted in `send_zc_enomem`. Since a failed send ends the
+connection, treating it as a send error would close every Unix-domain
+connection that sends a guard above `send_zc_threshold`, where 0.6.12 only
+returned the error. Inside a `send_chain` it still fails the chain, which
+ends the connection.

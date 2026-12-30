@@ -2950,18 +2950,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.send_slab.inc_pending_notifs(slab_idx);
         }
 
-        // ENOMEM from a `SendMsgZc`: the pages the send would pin do not fit
-        // under `RLIMIT_MEMLOCK` (charged from Linux 6.15). Nothing was sent
-        // and the connection is healthy. The entry's memory (pool slot and
-        // guards) stays valid until the entry is released, so send the rest
-        // of it with plain `sendmsg`s, which pin nothing, rather than drop it
-        // and every send queued behind it (#642). An ENOMEM once the entry is
-        // already plain is a real send error.
-        if result == -libc::ENOMEM
+        // A `SendMsgZc` that sent nothing and left the connection healthy:
+        // - ENOMEM: the pages the send would pin do not fit under
+        //   `RLIMIT_MEMLOCK` (charged from Linux 6.15) (#642);
+        // - EOPNOTSUPP: the socket does not do zero-copy, as a Unix-domain
+        //   one does not (#829). On 0.6.12 the caller got the error and the
+        //   connection stayed usable; closing it now would break that.
+        // The entry's memory (pool slot and guards) stays valid until the
+        // entry is released, so send the rest of it with plain `sendmsg`s,
+        // which pin nothing, rather than drop it and every send queued behind
+        // it. Either error once the entry is already plain is a real send
+        // error.
+        if (result == -libc::ENOMEM || result == -libc::EOPNOTSUPP)
             && !self.driver.send_slab.plain_send(slab_idx)
             && !self.close_submitted(conn_index)
         {
-            metrics::POOL.increment(metrics::pool::SEND_ZC_ENOMEM);
+            if result == -libc::ENOMEM {
+                metrics::POOL.increment(metrics::pool::SEND_ZC_ENOMEM);
+            }
             self.driver.send_slab.set_plain_send(slab_idx);
             let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
             if self

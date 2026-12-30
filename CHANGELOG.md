@@ -17,9 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for `bind`, and accepted sockets take it from there. It also drops a peer
   that reads slowly, or pauses for longer than the timeout, while data
   waits for it. Unix-domain listeners and outbound connections are not
-  affected. Linux-only, a no-op elsewhere. On mio a send in progress can
-  fail with `EPIPE` rather than `ETIMEDOUT`. Backport of #1184, an agreed
-  exception to this line taking only fixes.
+  affected. Linux-only, a no-op elsewhere. A zero-copy send in progress on
+  io_uring fails with `ETIMEDOUT`; a copied send on io_uring (including a
+  guarded send that fell back to a plain one) and any send on mio can fail
+  with `EPIPE` instead, when the connection's read took the socket's error
+  first. Backport of #1184, an agreed exception to this line taking only
+  fixes.
 
 ### Security
 
@@ -57,16 +60,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   plain `sendmsg`s from the same memory, which stays pinned until the send
   ends; each send takes at most one `-ENOMEM`. The new `ringline/pool`
   counter `send_zc_enomem` counts them. `-ENOMEM` inside a `send_chain`
-  still fails the chain. Backport of #642.
+  still fails the chain. Backport of #642. A zero-copy send that fails with
+  `-EOPNOTSUPP`, as every one on a Unix-domain socket does, takes the same
+  fallback (not counted), so a guarded send on a Unix-domain connection now
+  arrives whole and the connection stays usable; it used to fail with
+  `Unsupported`, sending nothing. As on main (#829).
 - io_uring: a send that fails ends the connection. The plain, coalesced,
   recv-forward and zero-copy send paths, their `POLLOUT` waits and a failed
   `send_chain` dropped the failed send and the sends queued behind it, or
   went on to send the next queued one, and left the connection open, so a
   later send reached the peer after a gap. They now close the connection,
   as a TLS send error and the retry give-up paths already did, and as the
-  `send` documentation states; the reader sees the end. The mio backend
-  already closed the connection on a write error.
-
+  `send` documentation states; the reader sees the end, and bytes the peer
+  sent that the runtime has not yet read from the kernel are lost with the
+  connection. The mio backend already closed the connection on a write
+  error. A `send_chain` with a guard part on a Unix-domain connection fails
+  with `Unsupported`, as before, and now also closes the connection.
 - `ringline-memcache`: a client built with `with_metrics()` and no
   `on_result` callback records the latency of `fire_*`/`recv` operations.
   Without the `timestamps` feature it read the clock only when a callback

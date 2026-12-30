@@ -12,11 +12,18 @@
 //! `every_send_error_ends_the_connection` is the one that checks each send
 //! completion's error path closes it. This one checks the behaviour a task
 //! sees, end to end.
+//!
+//! On mio, after a write error the runtime can remove the connection's task
+//! before it is polled again, so the task never records what it saw. The
+//! task holds a guard whose `Drop` sets `ENDED`; on mio the test accepts the
+//! task ending without a record, since the connection ended either way. On
+//! io_uring the task is always polled again and must record.
 
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ringline::{AsyncEventHandler, ConfigBuilder, ConnCtx, ParseResult, RinglineBuilder};
@@ -33,11 +40,23 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
+/// Set when the connection's task ends, run to completion or removed.
+static ENDED: AtomicBool = AtomicBool::new(false);
+
+struct EndGuard;
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        ENDED.store(true, Ordering::SeqCst);
+    }
+}
+
 struct Sender;
 
 impl AsyncEventHandler for Sender {
     fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
         async move {
+            let _ended = EndGuard;
             if conn.with_data(|d| ParseResult::Consumed(d.len())).await == 0 {
                 return;
             }
@@ -121,11 +140,31 @@ fn a_failed_send_ends_the_connection() {
 
     let deadline = Instant::now() + Duration::from_secs(20);
     let seen = loop {
+        // `ENDED` first: the task records `SEEN` before its guard drops, so
+        // a record made at all is visible once `ENDED` is.
+        let ended = ENDED.load(Ordering::SeqCst);
         if let Some(seen) = SEEN.lock().unwrap().clone() {
-            break seen;
+            break Some(seen);
+        }
+        if ended {
+            break None;
         }
         assert!(Instant::now() < deadline, "the task did not finish");
         std::thread::sleep(Duration::from_millis(10));
+    };
+    let Some(seen) = seen else {
+        // mio removed the task after the write error, before it was polled
+        // again: the connection ended.
+        assert!(
+            cfg!(not(has_io_uring)),
+            "the task ended without recording what it saw"
+        );
+        eprintln!("the task was removed before it recorded");
+        runtime.shutdown();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        return;
     };
     eprintln!("{seen:?}");
     assert!(seen.first_error.is_some(), "no send failed: {seen:?}");

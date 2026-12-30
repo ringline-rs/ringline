@@ -207,8 +207,10 @@ fn an_accepted_connection_ends_at_the_timeout() {
     // copied one (mio, or io_uring's plain fallback) completes first when
     // the socket buffers take all of it, and otherwise fails; which of the
     // two depends on the host's `tcp_wmem` and `tcp_rmem`. The error is the
-    // socket's (`ETIMEDOUT`), or `EPIPE` on mio when its read took that
-    // error first.
+    // socket's (`ETIMEDOUT`), or `EPIPE` when the connection's read took
+    // that error first, which a copied send sees on either backend (measured
+    // on io_uring: a plain `send`, and a guarded send after the fallback, got
+    // `BrokenPipe`; a zero-copy send in progress got `TimedOut`).
     if stayed_zero_copy() {
         assert_eq!(seen.send, "Err(TimedOut)");
     } else {
