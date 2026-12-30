@@ -159,3 +159,47 @@ pub fn join_workers_progressing(
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// Bytes of a send that the kernel cannot take whole from a socket whose
+/// peer reads nothing, so the send stalls with bytes left in ringline.
+///
+/// tcp(7) gives the maximum in `net.ipv4.tcp_wmem` as the largest send
+/// buffer of a socket that has not set `SO_SNDBUF`, and the default in
+/// `net.ipv4.tcp_rmem` as the initial receive buffer of one that has not
+/// set `SO_RCVBUF`, so the sum covers the sender's buffer and the receive
+/// buffer of a peer that reads nothing (1 MiB stands in for the default
+/// where that file cannot be read). A host with larger buffers gets a
+/// larger payload. 12 MiB is above the default maxima of Linux and macOS
+/// (4 MiB), and is used where the sum is smaller or `tcp_wmem` cannot be
+/// read. A multiple of 16 KiB.
+///
+/// `RINGLINE_TEST_STALLED_SEND_LEN` replaces the result, so that a run can
+/// check that a test whose premise is a stalled send fails when the send
+/// does not stall (at 65536, say); a value that is not a byte count panics.
+/// A fill with a larger floor of its own (the mio fills in `abort.rs` and
+/// `ticket_order.rs`) does not go below that floor.
+/// Size the send pool with [`send_pool_slots_for`] when one send takes the
+/// whole payload.
+pub fn stalled_send_len() -> usize {
+    if let Ok(s) = std::env::var("RINGLINE_TEST_STALLED_SEND_LEN") {
+        return s.parse().expect("RINGLINE_TEST_STALLED_SEND_LEN: bytes");
+    }
+    let sysctl = |name: &str, field: usize| {
+        std::fs::read_to_string(format!("/proc/sys/net/ipv4/{name}"))
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(field)?.parse::<usize>().ok())
+    };
+    let largest_send_buffer = sysctl("tcp_wmem", 2).unwrap_or(0);
+    let peer_receive_buffer = sysctl("tcp_rmem", 1).unwrap_or(1 << 20);
+    (largest_send_buffer + peer_receive_buffer)
+        .max(12 << 20)
+        .next_multiple_of(16384)
+}
+
+/// Slots of 16 KiB for a send pool that holds a copy send of `len` bytes
+/// whole, with 64 to spare: on io_uring `send` takes a slot per 16 KiB at
+/// once, and fails when the pool runs out.
+pub fn send_pool_slots_for(len: usize) -> u16 {
+    u16::try_from(len.div_ceil(16384) + 64)
+        .expect("tcp_wmem's maximum is too large for a 16 KiB-slot send pool")
+}

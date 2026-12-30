@@ -1669,19 +1669,32 @@ fn forward_completes_in_futures_unordered() {
 /// polls it, which it has to register for again.
 #[test]
 fn a_submitted_backpressured_send_survives_a_sibling_wake() {
-    const LEN: usize = 4 << 20;
     static DONE: AtomicU32 = AtomicU32::new(0);
+    /// 1 when the send was still in flight as the sibling woke, 2 when it
+    /// had already completed.
+    static IN_FLIGHT_AT_WAKE: AtomicU32 = AtomicU32::new(0);
 
     struct Handler;
     impl AsyncEventHandler for Handler {
         fn on_accept(&self, conn: Connection) -> impl Future<Output = ()> + 'static {
             async move {
+                let len = common::stalled_send_len();
                 let (mut send, _recv) = conn.split();
-                let body = vec![b'B'; LEN];
+                let body = vec![b'B'; len];
                 let sent = send.send_backpressured(&body);
+                let send_done = Cell::new(false);
                 let children: Vec<LocalBoxFuture<'_, ()>> = vec![
-                    async { assert_eq!(sent.await.unwrap() as usize, LEN) }.boxed_local(),
-                    ringline::sleep(Duration::from_millis(10)).boxed_local(),
+                    async {
+                        assert_eq!(sent.await.unwrap() as usize, len);
+                        send_done.set(true);
+                    }
+                    .boxed_local(),
+                    async {
+                        ringline::sleep(Duration::from_millis(10)).await;
+                        let at_wake = if send_done.get() { 2 } else { 1 };
+                        IN_FLIGHT_AT_WAKE.store(at_wake, Ordering::SeqCst);
+                    }
+                    .boxed_local(),
                 ];
                 DONE.store(completed(children).await as u32, Ordering::SeqCst);
                 let _ = ringline::request_shutdown();
@@ -1697,7 +1710,10 @@ fn a_submitted_backpressured_send_survives_a_sibling_wake() {
         .pin_to_core(false)
         .sq_entries(64)
         .max_connections(64)
-        .send_pool(512, 16384)
+        .send_pool(
+            common::send_pool_slots_for(common::stalled_send_len()),
+            16384,
+        )
         .resolver_threads(0)
         .build()
         .expect("valid config");
@@ -1706,12 +1722,25 @@ fn a_submitted_backpressured_send_survives_a_sibling_wake() {
         .launch::<Handler>()
         .expect("launch");
     let mut client = TcpStream::connect(runtime.bound_addr().expect("bound")).unwrap();
-    // Not reading keeps the send in flight past the sibling's wake.
-    std::thread::sleep(Duration::from_millis(100));
-    let mut received = vec![0u8; LEN];
+    // Not reading keeps the send in flight past the sibling's wake, so read
+    // only once the sibling has woken.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while IN_FLIGHT_AT_WAKE.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sibling never woke"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut received = vec![0u8; common::stalled_send_len()];
     client.read_exact(&mut received).unwrap();
     common::join_workers(&runtime, handles);
     assert_eq!(DONE.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        IN_FLIGHT_AT_WAKE.load(Ordering::SeqCst),
+        1,
+        "the send completed before the sibling woke: nothing was in flight"
+    );
 }
 
 /// `send_ready` after the send pool runs out. On `MioBackend` a UDP send does
