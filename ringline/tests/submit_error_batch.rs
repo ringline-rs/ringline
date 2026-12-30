@@ -31,8 +31,11 @@ const ROUNDS: usize = 2;
 static PEER: OnceLock<SocketAddr> = OnceLock::new();
 /// When the task had pushed the current round's requests.
 static PUSHED: Mutex<Option<Instant>> = Mutex::new(None);
-/// What the task saw: per round, the reply's and the write's latency.
-static RESULT: Mutex<Option<Result<Vec<(Duration, Duration)>, String>>> = Mutex::new(None);
+/// Per round, how long after the push the reply arrived and the write
+/// completed.
+type Latencies = Vec<(Duration, Duration)>;
+/// What the task saw, or the first thing that went wrong.
+static RESULT: Mutex<Option<Result<Latencies, String>>> = Mutex::new(None);
 
 fn file_path(round: usize) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -65,7 +68,7 @@ async fn round(round: usize) -> Result<(Duration, Duration), String> {
             ringline::fs::remove(path).map_err(|e| format!("remove {i}: {e}"))?,
         ));
     }
-    let _ = conn.send(b"x").map_err(|e| format!("send: {e}"))?;
+    drop(conn.send(b"x").map_err(|e| format!("send: {e}"))?);
     drop(closer);
     let write = ringline::fs::write_from(file, 0, vec![7u8; 4096]);
     let pushed = Instant::now();
@@ -105,7 +108,7 @@ async fn round(round: usize) -> Result<(Duration, Duration), String> {
     Ok((reply, written))
 }
 
-async fn run() -> Result<Vec<(Duration, Duration)>, String> {
+async fn run() -> Result<Latencies, String> {
     let mut out = Vec::new();
     for r in 0..ROUNDS {
         out.push(round(r).await.map_err(|e| format!("round {r}: {e}"))?);
