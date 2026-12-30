@@ -5,7 +5,7 @@
 //!
 //! Usage:
 //!   zc_capture_probe sink ADDR
-//!   zc_capture_probe send TARGET CONNS SECS SIZE WINDOW
+//!   zc_capture_probe send TARGET CONNS SECS SIZE WINDOW [FALLBACK] [WARMUP] [SLOT]
 //!   zc_capture_probe raw TARGET SECS SIZE
 //!
 //! `sink`: accepts TCP connections on ADDR and reads and discards
@@ -23,6 +23,21 @@
 //! flagged, process-wide) and the bytes sent; at the end each connection
 //! prints a CONN line with its zero-copy and gathered send counts and when
 //! its first gathered send happened.
+//!
+//! Three optional trailing arguments (RINGLINE-163), each defaulting to the
+//! probe's old behaviour:
+//!   FALLBACK  `on` (default) or `off`: `ConfigBuilder::zero_copy_copied_fallback`.
+//!   WARMUP    seconds at the start of the run to leave out of the measured
+//!             window. When 0 < WARMUP < SECS, the ticker snapshots the bytes
+//!             sent, the process's CPU time (`CLOCK_PROCESS_CPUTIME_ID`) and
+//!             the whole guest's `/proc/stat` cpu line at t=WARMUP and
+//!             t=SECS, and prints one WINDOW line with the deltas
+//!             (jiffies; `clk_tck` converts to seconds). Default 0: no
+//!             WINDOW line.
+//!   SLOT      send-pool slot size in bytes (`ConfigBuilder::send_pool`,
+//!             1024 slots). Default 0: ringline's default pool. The flagged
+//!             fallback gathers a guard send into one slot only when the
+//!             slot can take the whole message.
 //!
 //! `raw`: no ringline. One blocking TCP connection to TARGET; SIZE-byte
 //! `SEND_ZC` with `IORING_SEND_ZC_REPORT_USAGE`, one at a time, each waited
@@ -93,6 +108,67 @@ fn enomem_counter() -> u64 {
 
 fn ms() -> u128 {
     START.get().unwrap().elapsed().as_millis()
+}
+
+/// One measured-window boundary: the bytes-sent counter, the process's CPU
+/// time, and the guest-wide `/proc/stat` aggregate cpu line.
+struct Snapshot {
+    at: Instant,
+    bytes: u64,
+    proc_cpu_ns: u64,
+    /// `/proc/stat` first line: user nice system idle iowait irq softirq
+    /// steal guest guest_nice, in jiffies.
+    stat: Vec<u64>,
+}
+
+fn proc_cpu_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)");
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+fn stat_cpu_line() -> Vec<u64> {
+    let stat = std::fs::read_to_string("/proc/stat").expect("/proc/stat");
+    let line = stat.lines().next().expect("/proc/stat empty");
+    assert!(line.starts_with("cpu "), "/proc/stat first line: {line}");
+    line.split_whitespace()
+        .skip(1)
+        .map(|f| f.parse().expect("/proc/stat field"))
+        .collect()
+}
+
+fn snapshot() -> Snapshot {
+    Snapshot {
+        at: Instant::now(),
+        bytes: BYTES.load(Ordering::Relaxed),
+        proc_cpu_ns: proc_cpu_ns(),
+        stat: stat_cpu_line(),
+    }
+}
+
+fn window_line(warmup: u64, secs: u64, s0: &Snapshot, s1: &Snapshot) -> String {
+    let d = |i: usize| s1.stat.get(i).unwrap_or(&0) - s0.stat.get(i).unwrap_or(&0);
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    format!(
+        "WINDOW warmup={warmup} secs={secs} span_ms={} bytes={} proc_cpu_ns={} \
+         stat_user={} stat_nice={} stat_system={} stat_idle={} stat_iowait={} \
+         stat_irq={} stat_softirq={} stat_steal={} clk_tck={clk_tck}",
+        (s1.at - s0.at).as_millis(),
+        s1.bytes - s0.bytes,
+        s1.proc_cpu_ns - s0.proc_cpu_ns,
+        d(0),
+        d(1),
+        d(2),
+        d(3),
+        d(4),
+        d(5),
+        d(6),
+        d(7),
+    )
 }
 
 async fn drive(idx: usize, mut conn: Connection) -> Result<String, String> {
@@ -183,7 +259,20 @@ impl AsyncEventHandler for Sender {
     }
 }
 
-fn send(target: SocketAddr, conns: usize, secs: u64, size: usize, window: usize) {
+fn send(
+    target: SocketAddr,
+    conns: usize,
+    secs: u64,
+    size: usize,
+    window: usize,
+    fallback: bool,
+    warmup: u64,
+    slot: u32,
+) {
+    assert!(
+        warmup < secs,
+        "WARMUP ({warmup}) must be below SECS ({secs})"
+    );
     ARGS.set(Args {
         target,
         conns,
@@ -194,29 +283,46 @@ fn send(target: SocketAddr, conns: usize, secs: u64, size: usize, window: usize)
     .ok()
     .unwrap();
     START.set(Instant::now()).unwrap();
-    let config = ConfigBuilder::new()
+    let mut builder = ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
-        .build()
-        .expect("config");
+        .zero_copy_copied_fallback(fallback);
+    if slot > 0 {
+        builder = builder.send_pool(1024, slot);
+    }
+    let config = builder.build().expect("config");
     let (rt, handles) = RinglineBuilder::new(config)
         .launch::<Sender>()
         .expect("launch");
     println!(
-        "START epoch_ms={} conns={conns} secs={secs} size={size} window={window} target={target}",
+        "START epoch_ms={} conns={conns} secs={secs} size={size} window={window} \
+         fallback={} warmup={warmup} slot={slot} target={target}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_millis()
+            .as_millis(),
+        if fallback { "on" } else { "off" },
     );
     let ticker = std::thread::spawn(move || {
         let t0 = *START.get().unwrap();
+        let mut warm: Option<Snapshot> = None;
         let mut n = 1u64;
-        while DONE.load(Ordering::Acquire) < conns {
+        // Tick through t=secs even if the connections finish early (an
+        // error path), so the window's end snapshot is taken at t=secs
+        // whenever its start was; then keep ticking until they are done.
+        while n <= secs || DONE.load(Ordering::Acquire) < conns {
             let next = t0 + Duration::from_secs(n);
             let now = Instant::now();
             if next > now {
                 std::thread::sleep(next - now);
+            }
+            if warmup > 0 && n == warmup {
+                warm = Some(snapshot());
+            }
+            if n == secs {
+                if let Some(s0) = warm.take() {
+                    println!("{}", window_line(warmup, secs, &s0, &snapshot()));
+                }
             }
             println!(
                 "TICK t={n} send_zc_copied={} send_zc_enomem={} zc_sends={} gathered_sends={} bytes={}",
@@ -356,6 +462,13 @@ fn main() {
             a[4].parse().unwrap(),
             a[5].parse().unwrap(),
             a[6].parse().unwrap(),
+            match a.get(7).map(String::as_str) {
+                None | Some("on") => true,
+                Some("off") => false,
+                Some(v) => panic!("FALLBACK must be on or off, got {v}"),
+            },
+            a.get(8).map_or(0, |v| v.parse().unwrap()),
+            a.get(9).map_or(0, |v| v.parse().unwrap()),
         ),
         "raw" => raw(
             a[2].parse().unwrap(),
