@@ -19,11 +19,12 @@ use ringline::{
 
 mod common;
 
-/// The fill's length: more than the kernel takes while the peer reads
-/// nothing ([`common::stalled_send_len`]).
-fn guard_len() -> usize {
-    common::stalled_send_len()
-}
+/// One guard's length. A zero-copy send is charged whole to
+/// `RLIMIT_MEMLOCK`, so this stays under an 8 MiB limit; the handler queues
+/// guards until they add up to more than the kernel takes while the peer
+/// reads nothing ([`common::stalled_send_len`]). Sends on one connection are
+/// serial, so only the head guard is charged.
+const GUARD_LEN: usize = 4 << 20;
 
 static SENT: AtomicBool = AtomicBool::new(false);
 
@@ -38,7 +39,8 @@ impl SendGuard for VecGuard {
     }
 }
 
-/// Waits for one byte, sends a guarded body, and keeps the connection open.
+/// Waits for one byte, sends a guarded body the peer cannot take whole, and
+/// keeps the connection open.
 struct GuardSender;
 
 impl AsyncEventHandler for GuardSender {
@@ -46,10 +48,12 @@ impl AsyncEventHandler for GuardSender {
         async move {
             conn.with_data(|data| ParseResult::Consumed(data.len()))
                 .await;
-            let guard = GuardBox::new(VecGuard(vec![7; guard_len()]));
-            conn.send_parts()
-                .build(|b| b.guard(guard).submit())
-                .expect("guard send accepted");
+            for _ in 0..common::stalled_send_len().div_ceil(GUARD_LEN) {
+                let guard = GuardBox::new(VecGuard(vec![7; GUARD_LEN]));
+                conn.send_parts()
+                    .build(|b| b.guard(guard).submit())
+                    .expect("guard send accepted");
+            }
             SENT.store(true, Ordering::SeqCst);
             while conn
                 .with_data(|data| ParseResult::Consumed(data.len()))

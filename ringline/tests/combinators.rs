@@ -1722,8 +1722,16 @@ fn a_submitted_backpressured_send_survives_a_sibling_wake() {
         .launch::<Handler>()
         .expect("launch");
     let mut client = TcpStream::connect(runtime.bound_addr().expect("bound")).unwrap();
-    // Not reading keeps the send in flight past the sibling's wake.
-    std::thread::sleep(Duration::from_millis(100));
+    // Not reading keeps the send in flight past the sibling's wake, so read
+    // only once the sibling has woken.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while IN_FLIGHT_AT_WAKE.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sibling never woke"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     let mut received = vec![0u8; common::stalled_send_len()];
     client.read_exact(&mut received).unwrap();
     common::join_workers(&runtime, handles);

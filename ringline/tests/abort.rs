@@ -64,12 +64,13 @@ static GUARD_DROPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 const SLOT: usize = 32768;
 const SLOTS: u16 = 8;
 
-/// The fill's length: more than the kernel takes while the peer reads
-/// nothing ([`common::stalled_send_len`]).
+/// One fill guard's length. A zero-copy send is charged whole to
+/// `RLIMIT_MEMLOCK`, so this stays under an 8 MiB limit; [`fill`] queues
+/// guards until they add up to more than the kernel takes while the peer
+/// reads nothing ([`common::stalled_send_len`]). Sends on one connection are
+/// serial, so only the head guard is charged.
 #[cfg(any(has_io_uring, uring_engine_only))]
-fn guard_len() -> usize {
-    common::stalled_send_len()
-}
+const GUARD_LEN: usize = 4 << 20;
 
 #[cfg(any(has_io_uring, uring_engine_only))]
 struct VecGuard(Vec<u8>);
@@ -166,23 +167,28 @@ async fn fill_and_abort(conn: &mut Connection, seen: &mut Seen) {
     seen.late_admitted = Some(kind(conn.send_admitted(b"late").await));
 }
 
-/// On io_uring (including `ringline_uring_backend`): a zero-copy send the peer
+/// On io_uring (including `ringline_uring_backend`): zero-copy sends the peer
 /// will not take in full.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
-    let guard = ringline::GuardBox::new(VecGuard(vec![7; guard_len()]));
-    conn.send_parts()
-        .build(|b| b.guard(guard).submit())
-        .expect("guard send accepted");
+    for _ in 0..common::stalled_send_len().div_ceil(GUARD_LEN) {
+        let guard = ringline::GuardBox::new(VecGuard(vec![7; GUARD_LEN]));
+        conn.send_parts()
+            .build(|b| b.guard(guard).submit())
+            .expect("guard send accepted");
+    }
 }
 
 /// [`fill`], returning the completion of its last send, so that a test can
 /// await the send that met the full socket: on io_uring only a send whose
 /// own submission came back short or with `EAGAIN` counts as having waited
-/// (`SendAdmissionOrder::Budget`).
+/// (`SendAdmissionOrder::Budget`). So it is one guard of
+/// [`common::stalled_send_len`] bytes, not [`fill`]'s train of smaller ones;
+/// over an 8 MiB `RLIMIT_MEMLOCK` it falls back to a plain send, which meets
+/// the full socket all the same.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
-    let guard = ringline::GuardBox::new(VecGuard(vec![7; guard_len()]));
+    let guard = ringline::GuardBox::new(VecGuard(vec![7; common::stalled_send_len()]));
     conn.send_parts()
         .build(|b| b.guard(guard).submit())
         .expect("guard send accepted")
@@ -197,12 +203,14 @@ fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
     conn.send(&[1; 1 << 16]).expect("queued")
 }
 
-/// On `MioBackend`: 16 MiB of plain sends, which take no send-pool slot. macOS
-/// grows loopback socket buffers to 4 MiB a side, and a smaller fill let the
-/// bounded sends behind it complete before the abort.
+/// On `MioBackend`: plain sends of at least 16 MiB, and more than the kernel
+/// takes while the peer reads nothing ([`common::stalled_send_len`]), which
+/// take no send-pool slot. macOS grows loopback socket buffers to 4 MiB a
+/// side, and a smaller fill let the bounded sends behind it complete before
+/// the abort.
 #[cfg(not(any(has_io_uring, uring_engine_only)))]
 fn fill(conn: &mut Connection) {
-    for _ in 0..256 {
+    for _ in 0..common::stalled_send_len().max(16 << 20).div_ceil(1 << 16) {
         conn.send(&[1; 1 << 16]).expect("queued");
     }
 }
@@ -453,7 +461,7 @@ fn abort_closes_a_unix_connection() {
                     .await;
                 // More than a Unix socket's buffer takes, so the next send
                 // queues behind it.
-                let guard = ringline::GuardBox::new(VecGuard(vec![1; guard_len()]));
+                let guard = ringline::GuardBox::new(VecGuard(vec![1; common::stalled_send_len()]));
                 conn.send_parts()
                     .build(|b| b.guard(guard).submit())
                     .expect("guard send accepted");

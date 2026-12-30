@@ -21,12 +21,13 @@ mod common;
 const SLOT: usize = 32768;
 const SLOTS: u16 = 8;
 
-/// The fill's length: more than the kernel takes while the peer reads
-/// nothing ([`common::stalled_send_len`]).
+/// One fill guard's length. A zero-copy send is charged whole to
+/// `RLIMIT_MEMLOCK`, so this stays under an 8 MiB limit; [`fill`] queues
+/// guards until they add up to more than the kernel takes while the peer
+/// reads nothing ([`common::stalled_send_len`]). Sends on one connection are
+/// serial, so only the head guard is charged.
 #[cfg(any(has_io_uring, uring_engine_only))]
-fn guard_len() -> usize {
-    common::stalled_send_len()
-}
+const GUARD_LEN: usize = 4 << 20;
 
 /// The bytes of the fill, of the bounded sends and of the sends made after.
 const FILL: u8 = 1;
@@ -48,21 +49,25 @@ impl ringline::SendGuard for VecGuard {
     }
 }
 
-/// On io_uring (including `ringline_uring_backend`): a zero-copy send the peer
+/// On io_uring (including `ringline_uring_backend`): zero-copy sends the peer
 /// will not take in full.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
-    let guard = ringline::GuardBox::new(VecGuard(vec![FILL; guard_len()]));
-    conn.send_parts()
-        .build(|b| b.guard(guard).submit())
-        .expect("guard send accepted");
+    for _ in 0..common::stalled_send_len().div_ceil(GUARD_LEN) {
+        let guard = ringline::GuardBox::new(VecGuard(vec![FILL; GUARD_LEN]));
+        conn.send_parts()
+            .build(|b| b.guard(guard).submit())
+            .expect("guard send accepted");
+    }
 }
 
-/// On `MioBackend`: 16 MiB of plain sends, which take no send-pool slot. macOS
-/// grows loopback socket buffers to 4 MiB a side.
+/// On `MioBackend`: plain sends of at least 16 MiB, and more than the kernel
+/// takes while the peer reads nothing ([`common::stalled_send_len`]), which
+/// take no send-pool slot. macOS grows loopback socket buffers to 4 MiB a
+/// side.
 #[cfg(not(any(has_io_uring, uring_engine_only)))]
 fn fill(conn: &mut Connection) {
-    for _ in 0..256 {
+    for _ in 0..common::stalled_send_len().max(16 << 20).div_ceil(1 << 16) {
         conn.send(&[FILL; 1 << 16]).expect("queued");
     }
 }
@@ -70,6 +75,9 @@ fn fill(conn: &mut Connection) {
 /// What the sending task saw.
 #[derive(Debug)]
 struct Seen {
+    /// Whether the waiting send was still waiting 50 ms after its first poll:
+    /// the fill stalled, so no queued send had returned its slots.
+    stalled: bool,
     /// The refusal of the plain send made while the bounded send waited.
     refused: String,
     /// `tickets_waited` after the bounded send's first poll.
@@ -137,6 +145,26 @@ impl AsyncEventHandler for Sender {
             let first =
                 std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
             assert!(first.is_pending(), "the send waits for capacity");
+            // The tests' premise: the fill stalls with bytes left in ringline,
+            // so the queued sends keep their slots while the peer reads nothing.
+            ringline::sleep(Duration::from_millis(50)).await;
+            let stalled = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(waiting.as_mut().poll(cx).is_pending())
+            })
+            .await;
+            if !stalled {
+                const NOT_STALLED: &str = "the fill did not stall";
+                if first_byte == b'c' {
+                    *CLOSED.lock().unwrap() = Some(NOT_STALLED.to_string());
+                } else {
+                    *SEEN.lock().unwrap() = Some(Seen {
+                        stalled,
+                        refused: NOT_STALLED.to_string(),
+                        tickets_waited: 0,
+                    });
+                }
+                return;
+            }
             if first_byte == b'c' {
                 conn.close();
                 *CLOSED.lock().unwrap() = Some(kind(waiting.await));
@@ -145,6 +173,7 @@ impl AsyncEventHandler for Sender {
             let tickets_waited = ringline::send_admission_counters().tickets_waited;
             let refused = kind(conn.send(&[PLAIN; 100]));
             *SEEN.lock().unwrap() = Some(Seen {
+                stalled,
                 refused,
                 tickets_waited,
             });
@@ -222,6 +251,11 @@ fn a_plain_send_waits_its_turn_behind_a_waiting_bounded_send() {
         assert!(Instant::now() < deadline, "the sending task never waited");
         std::thread::sleep(Duration::from_millis(1));
     };
+    assert!(
+        seen.stalled,
+        "the fill did not stall: the queued sends returned their slots \
+         before the peer read"
+    );
     assert_eq!(
         seen.refused, "Other: a send waits on this connection",
         "the plain send made while the bounded send waited"

@@ -470,8 +470,7 @@ async fn budget_pass(conn: &mut Connection) -> BudgetSeen {
 
     // Fill the stalled connection's socket, then hold 119 of the 128 slots
     // in bounded sends queued behind it (each admitted whole, as the head).
-    let fill = GuardBox::new(VecGuard(vec![7; common::stalled_send_len()]));
-    let _fill = conn_fill(&mut stalled, fill);
+    conn_fill(&mut stalled);
     let mut held = Vec::new();
     for slots in [32, 32, 32, 23] {
         let data = &HELD[..slots * SLOT as usize];
@@ -585,14 +584,21 @@ async fn budget_pass(conn: &mut Connection) -> BudgetSeen {
     seen
 }
 
-/// Queue a guard send on `conn` that the kernel cannot take whole while the
-/// peer reads nothing (the caller sizes it with
-/// [`common::stalled_send_len`]), so that every send queued behind it holds
-/// its slot.
-fn conn_fill(conn: &mut Connection, guard: GuardBox) -> ringline::SendCompletion {
-    conn.send_parts()
-        .build(|b| b.guard(guard).submit())
-        .expect("fill accepted")
+/// One fill guard's length. A zero-copy send is charged whole to
+/// `RLIMIT_MEMLOCK`, so this stays under an 8 MiB limit. Sends on one
+/// connection are serial, so only the head guard is charged.
+const FILL_GUARD_LEN: usize = 4 << 20;
+
+/// Queue guard sends on `conn` that add up to more than the kernel takes
+/// while the peer reads nothing ([`common::stalled_send_len`]), so that every
+/// send queued behind them holds its slot.
+fn conn_fill(conn: &mut Connection) {
+    for _ in 0..common::stalled_send_len().div_ceil(FILL_GUARD_LEN) {
+        let guard = GuardBox::new(VecGuard(vec![7; FILL_GUARD_LEN]));
+        conn.send_parts()
+            .build(|b| b.guard(guard).submit())
+            .expect("fill accepted");
+    }
 }
 
 /// Under `Budget { slots: 8 }`, a short guard-only `submit_batch_admitted`

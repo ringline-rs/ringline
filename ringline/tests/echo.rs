@@ -7365,6 +7365,12 @@ impl AsyncEventHandler for RespondThenHalfClose {
             let response = vec![b'x'; common::stalled_send_len()];
             let mut sent = conn.send(&response).expect("queue response");
             conn.shutdown_write();
+            // Let the client read only once the send has met a full socket.
+            // Bounded below the client's 5 s wait for this store.
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !sent.waited_for_room() && std::time::Instant::now() < deadline {
+                ringline::sleep(Duration::from_millis(1)).await;
+            }
             HALF_CLOSE_PROGRESS.store(1, Ordering::Release);
             loop {
                 let n = conn
@@ -7445,8 +7451,7 @@ fn half_close_waits_for_queued_sends_to_drain() {
     assert_eq!(
         HALF_CLOSE_SEND_WAITED.load(Ordering::Acquire),
         1,
-        "the response's send never waited for room: the kernel took it whole, \
-         so no queued send was left behind the half-close"
+        "the response's send never waited for room in the socket"
     );
 
     shutdown.shutdown();
