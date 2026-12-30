@@ -110,6 +110,8 @@ impl AsyncEventHandler for Echo {
     }
 }
 
+type Workers = Vec<std::thread::JoinHandle<Result<(), crate::Error>>>;
+
 /// A TLS echo server with `max_connections` slots, on one worker.
 fn start_server(
     max_connections: u32,
@@ -117,7 +119,7 @@ fn start_server(
     SocketAddr,
     Vec<CertificateDer<'static>>,
     crate::ShutdownHandle,
-    Vec<std::thread::JoinHandle<Result<(), crate::Error>>>,
+    Workers,
 ) {
     let (cfg, certs) = server_config();
     let addr = free_addr();
@@ -133,10 +135,7 @@ fn start_server(
     (addr, certs, shutdown, handles)
 }
 
-fn stop(
-    shutdown: crate::ShutdownHandle,
-    handles: Vec<std::thread::JoinHandle<Result<(), crate::Error>>>,
-) {
+fn stop(shutdown: crate::ShutdownHandle, handles: Workers) {
     shutdown.shutdown();
     for h in handles {
         h.join().unwrap().unwrap();
