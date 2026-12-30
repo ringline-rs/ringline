@@ -1082,13 +1082,50 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.close_connection(conn_index);
             }
         }
+
+        // TLS handshakes past their deadline (ordered; one lookup when none
+        // has expired).
+        while let Some(conn_index) = self
+            .driver
+            .tls_table
+            .as_mut()
+            .and_then(|t| t.pop_expired_handshake(now))
+        {
+            if self
+                .driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| !c.established)
+            {
+                let err = io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out");
+                self.executor.wake_connect(conn_index, Err(err));
+                // Drop handshake output the peer has not made room for: the
+                // close waits for unsent bytes, so a peer that never reads
+                // would otherwise hold the slot. The TLS state goes with it, or
+                // the close would send a close_notify after the gap.
+                self.driver.pending_sends[conn_index as usize].clear();
+                if let Some(ref mut tls_table) = self.driver.tls_table {
+                    tls_table.remove(conn_index);
+                }
+                self.driver.close_connection(conn_index);
+            }
+        }
     }
 
     /// Compute the poll timeout from the nearest timer deadline (heap
     /// peek — no pool scan).
     fn compute_poll_timeout(&mut self) -> Duration {
         let default = Duration::from_millis(10); // default tick interval
-        match self.executor.timer_pool.next_deadline() {
+        let handshake = self
+            .driver
+            .tls_table
+            .as_ref()
+            .and_then(|t| t.next_handshake_deadline());
+        let next = match (self.executor.timer_pool.next_deadline(), handshake) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match next {
             Some(deadline) => deadline
                 .saturating_duration_since(Instant::now())
                 .min(default),

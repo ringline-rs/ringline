@@ -50,6 +50,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- TLS: a handshake that has not completed 60 s after it started is ended,
+  on both backends. A client that connected to a TLS listener and sent
+  nothing, or sent a byte every few seconds, held its slot for as long as it
+  stayed, so `max_connections` such clients locked every other client out;
+  the connection is now closed at 60 s, whatever it has sent. A
+  `connect_tls` to a server that accepts and then stays silent fails with
+  `TimedOut` at 60 s, where it waited for as long as the server kept the
+  connection open. A `connect_tls_with_timeout` timeout now bounds the
+  handshake as well as the TCP connect; it stopped counting once TCP
+  connected. The `connect_timeout_ms` of the redis, memcache and ping pools
+  and of the HTTP/2 pool is passed to it, so over TLS it now covers the
+  handshake too; it is off (`0`) by default. The limit is fixed, with no setting, and 60 s is the longest
+  later releases allow, so a healthy client should not reach it.
 - A connection the acceptor had handed to a worker that had not yet taken it
   is closed when the runtime stops. On io_uring, 100 shutdowns during bursts
   of connects left hundreds of descriptors open until the process exited, and

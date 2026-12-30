@@ -121,7 +121,33 @@ pub(super) fn ciphertext_to_sends(
 /// `sink` selects where decrypted plaintext lands: the recv accumulator (the
 /// default `with_data`/`with_bytes` path) or, for a connection in the segmented
 /// recv domain, owned segments pushed to its hold (see [`PlaintextSink`]).
+///
+/// A handshake that completes here loses its handshake deadline.
 pub fn feed_tls_recv(
+    tls_table: &mut TlsTable,
+    sink: PlaintextSink<'_>,
+    send_copy_pool: &mut SendCopyPool,
+    conn_index: u32,
+    generation: u32,
+    ciphertext: &[u8],
+    out_sends: &mut Vec<BuiltSend>,
+) -> TlsRecvResult {
+    let result = feed_engine(
+        tls_table,
+        sink,
+        send_copy_pool,
+        conn_index,
+        generation,
+        ciphertext,
+        out_sends,
+    );
+    if matches!(result, TlsRecvResult::HandshakeJustCompleted) {
+        tls_table.handshake_completed(conn_index);
+    }
+    result
+}
+
+fn feed_engine(
     tls_table: &mut TlsTable,
     sink: PlaintextSink<'_>,
     send_copy_pool: &mut SendCopyPool,

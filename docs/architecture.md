@@ -201,6 +201,16 @@ allocation but defer `on_accept` until `feed_tls_recv` reports
 the TCP connection and TLS handshake complete. Handshake messages and alerts
 use the normal per-connection send queue.
 
+A handshake has 60 s, counted from when the connection's `TlsConn` is created
+(accept, or the `connect_tls` call) and not moved by progress. Past it the
+connection is closed, and an outbound connect fails with `TimedOut`; a
+`connect_tls_with_timeout` timeout shorter than 60 s bounds the handshake
+instead. The deadlines are kept ordered in `TlsTable`, one per handshaking
+slot, and removed when the handshake completes or the slot's TLS state is
+removed, so the event loops only look at the earliest. io_uring keeps one
+`HandshakeTimeout` SQE armed for it, so an idle worker wakes for the deadline;
+mio folds it into its poll timeout. The limit is fixed on the 0.6 line.
+
 Receive ciphertext is fed to rustls, and decrypted plaintext is copied from
 rustls into the accumulator or owned segmented chunks. Send plaintext is
 encrypted into send-copy-pool storage. Guarded plaintext cannot remain
