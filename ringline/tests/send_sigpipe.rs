@@ -57,6 +57,8 @@ fn record(result: std::io::Result<u32>) {
 /// How long the handler keeps sending for the reset to arrive. A reset lost
 /// on loopback comes back only when the server retransmits the unacknowledged
 /// byte, and the peer answers it with another reset.
+/// If no reset arrives in this time, the outcome is `"ok"` and the test
+/// fails.
 const RESET_BOUND: Duration = Duration::from_secs(10);
 
 /// How long the handler waits between sends while the reset has not
@@ -67,14 +69,14 @@ const SEND_INTERVAL: Duration = Duration::from_millis(10);
 /// [`RESET_BOUND`].
 ///
 /// The first byte draws the peer's reset. It usually arrives before that
-/// send completes, so the second send is refused. A send that the socket
-/// accepts because the reset has not arrived yet is not refused and returns
-/// `Ok`; that happens when loopback drops a packet under load, as Linux's
-/// per-CPU backlog does when it is full (RINGLINE-185: with 25% loss injected
-/// on loopback, the client's RST was dropped, the kernel took the next byte,
-/// and the reset arrived 835 ms later, answering the retransmission). So the
-/// handler sends again rather than waiting a fixed time; the send the socket
-/// refuses must fail.
+/// send completes, so the second send is refused. If loopback drops the
+/// reset, the socket accepts further sends, which return `Ok`, until a
+/// retransmission draws another one. So the handler sends until a send
+/// fails rather than waiting a fixed time.
+///
+/// If ringline reported `Ok` for the refused send, the test would still
+/// fail: that send closes the connection, which drops this task before it
+/// records a result.
 struct SendToResetPeer;
 
 impl AsyncEventHandler for SendToResetPeer {
