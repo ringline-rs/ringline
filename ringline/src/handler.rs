@@ -48,7 +48,6 @@ pub(crate) struct ConnSendState {
     pub close_submitted: bool,
     /// Count of queued sends pushed during close. Each CQE decrements
     /// this; when it reaches zero, `try_finalize_close` fires.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
     #[allow(dead_code)]
     pub close_send_count: u32,
     /// Deadline for close_notify completion. Set when close_notify is
