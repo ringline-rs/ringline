@@ -579,6 +579,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
                             executor.standalone_slab.remove(task_idx);
+                            driver.disown_forwarders(executor, raw_id);
                         }
                         Ok(std::task::Poll::Pending) => {
                             executor.standalone_slab.park(task_idx, fut);
@@ -598,6 +599,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             // on it.
                             drop(fut);
                             executor.standalone_slab.remove(task_idx);
+                            driver.disown_forwarders(executor, raw_id);
                             eprintln!("ringline: standalone task panicked; dropped");
                         }
                     }
@@ -629,6 +631,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             // Task completed — connection handler is done.
                             driver.close_connection(conn_index);
                             executor.remove_connection(conn_index);
+                            driver.disown_forwarders(executor, conn_index);
                         }
                         Ok(std::task::Poll::Pending) => {
                             executor.task_slab.park(conn_index, fut);
@@ -645,6 +648,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             drop(fut);
                             driver.close_connection(conn_index);
                             executor.remove_connection(conn_index);
+                            driver.disown_forwarders(executor, conn_index);
                             eprintln!(
                                 "ringline: connection task panicked; connection {conn_index} closed"
                             );
@@ -3551,6 +3555,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // Remove the async task (drops the future).
         self.executor.remove_connection(conn_index);
+        self.driver
+            .disown_forwarders(&mut self.executor, conn_index);
         // A forward the task was running from another connection stops now: its
         // sink may have been closed with the task.
         crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
@@ -10480,6 +10486,7 @@ mod tests {
             );
         }
     }
+
     fn recv_fin(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32, result: i32) {
         let ud = UserData::encode(
             OpTag::RecvMulti,

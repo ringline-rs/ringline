@@ -247,6 +247,9 @@ pub(crate) struct Driver {
     /// entries can be stale). No task's end closes these, so the event loop
     /// closes one once the task that owns it is gone (`close_ownerless_fins`).
     pub(crate) fin_deferred_outbound: Vec<u32>,
+    /// The open connections from `connect` with `recv_forward` set. A task's
+    /// end clears its ownership of these (`disown_forwarders`).
+    pub(crate) outbound_forwarders: Vec<u32>,
     /// A `ForwardToFuture` was dropped before it resolved and no other has
     /// been polled since: nothing will forward what is held, so a FIN closes
     /// at once.
@@ -645,6 +648,7 @@ impl Driver {
             recv_forward: vec![false; config.max_connections as usize],
             recv_fin_deferred: vec![false; config.max_connections as usize],
             fin_deferred_outbound: Vec::new(),
+            outbound_forwarders: Vec::new(),
             forward_dropped: vec![false; config.max_connections as usize],
             recv_domain: vec![
                 crate::recv::domain::RecvDomain::default();
@@ -1060,6 +1064,18 @@ impl Driver {
         }
     }
 
+    /// Task `task_id` has ended: it no longer owns the connections from
+    /// `connect` that it left forwarding. A FIN can come after its id has gone
+    /// to another task, which would pass for the owner (`has_owner`).
+    pub(crate) fn disown_forwarders(&self, executor: &mut crate::runtime::Executor, task_id: u32) {
+        for &c in &self.outbound_forwarders {
+            let owner = &mut executor.owner_task[c as usize];
+            if *owner == Some(task_id) {
+                *owner = None;
+            }
+        }
+    }
+
     /// Cancel a forward write, whichever of its requests is in flight.
     pub(crate) fn cancel_forward_write(&mut self, conn_index: u32, write_gen: u32) {
         // The in-flight op is the write itself, its POLLOUT re-arm, or the
@@ -1135,6 +1151,13 @@ impl Driver {
                 self.pending_replenish.push(pending.bid);
             }
             self.recv_forward[conn_index as usize] = false;
+            if let Some(pos) = self
+                .outbound_forwarders
+                .iter()
+                .position(|&c| c == conn_index)
+            {
+                self.outbound_forwarders.swap_remove(pos);
+            }
         }
         self.recv_fin_deferred[conn_index as usize] = false;
         // Do NOT drain held segmented-recv buffers here. When a peer FIN drives

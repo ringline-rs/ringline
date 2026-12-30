@@ -160,6 +160,58 @@ impl AsyncEventHandler for H {
                     }
                     source.close();
                 }
+                // Drop a `forward_to` in the poll that pushed its write, close
+                // the sink, and open another socket under its number.
+                3 => {
+                    let s = small_sink(SINK.lock().unwrap().unwrap());
+                    let number = s.as_raw_fd();
+                    {
+                        let k = SinkFd::socket(s.as_fd());
+                        let mut f = Box::pin(conn.forward_to(&k, 1 << 20));
+                        let mut polls = 0;
+                        std::future::poll_fn(|cx| {
+                            let _ = f.as_mut().poll(cx);
+                            polls += 1;
+                            // The second poll is the data's: it starts the write.
+                            if polls == 2 {
+                                std::task::Poll::Ready(())
+                            } else {
+                                std::task::Poll::Pending
+                            }
+                        })
+                        .await;
+                    }
+                    drop(s);
+                    let other = TcpStream::connect(PEER.lock().unwrap().unwrap()).unwrap();
+                    if other.as_raw_fd() == number {
+                        DONE.fetch_add(1, SeqCst);
+                    }
+                    ringline::sleep(ms(50)).await;
+                }
+                // Leave a forwarding connection from `connect` without `close()`.
+                4 => {
+                    if let Some(u) = connect_peer().await {
+                        u.enable_recv_forward();
+                    }
+                }
+                // Hand one to a task that enables forwarding, then is busy.
+                5 => {
+                    let Some(u) = connect_peer().await else {
+                        return;
+                    };
+                    let _ = ringline::timeout(ms(5), u.recv_ready()).await;
+                    let _ = ringline::spawn(async move {
+                        u.enable_recv_forward();
+                        ringline::sleep(ms(100)).await;
+                        loop {
+                            u.recv_ready().await;
+                            let Ok(f) = u.forward_held() else { break };
+                            if f.await.unwrap_or(0) == 0 {
+                                break;
+                            }
+                        }
+                    });
+                }
                 _ => {}
             }
         }
@@ -392,5 +444,122 @@ fn forward_to_after_the_close_never_sends_another_connections_bytes() {
             wrong.is_empty(),
             "FIN first {fin_first}: the sink got bytes that are not the body's: {wrong:?}"
         );
+    }
+}
+
+/// The next connection to `l`, or a panic after 30 s.
+fn accept(l: &TcpListener) -> TcpStream {
+    l.set_nonblocking(true).unwrap();
+    let t = Instant::now();
+    loop {
+        match l.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                return s;
+            }
+            Err(e) => assert!(t.elapsed() < Duration::from_secs(30), "no connection: {e}"),
+        }
+        std::thread::sleep(ms(1));
+    }
+}
+
+fn launch(mode: usize) -> (ringline::ShutdownHandle, Vec<Worker>, SocketAddr) {
+    MODE.store(mode, SeqCst);
+    DONE.store(0, SeqCst);
+    let (rt, handles) = RinglineBuilder::new(config(16).build().unwrap())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<H>()
+        .unwrap();
+    let addr = rt.bound_addr().unwrap();
+    (rt, handles, addr)
+}
+
+type Worker = std::thread::JoinHandle<Result<(), ringline::Error>>;
+
+/// The write of a `forward_to` dropped before the worker submitted it goes to
+/// the sink, not to a later file with the sink's descriptor number.
+#[test]
+fn forward_to_dropped_before_its_write_is_submitted_never_writes_to_a_reused_number() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let sinks = TcpListener::bind("127.0.0.1:0").unwrap();
+    *SINK.lock().unwrap() = Some(sinks.local_addr().unwrap());
+    let others = TcpListener::bind("127.0.0.1:0").unwrap();
+    *PEER.lock().unwrap() = Some(others.local_addr().unwrap());
+    let (rt, handles, addr) = launch(3);
+    for _ in 0..10 {
+        let mut c = TcpStream::connect(addr).unwrap();
+        let _sink = accept(&sinks);
+        std::thread::sleep(ms(20));
+        c.write_all(&body(1, 3000)).unwrap();
+        let mut got = Vec::new();
+        let _ = accept(&others).read_to_end(&mut got);
+        assert_eq!(got.len(), 0, "the other socket got the forward's bytes");
+    }
+    assert!(DONE.load(SeqCst) > 0, "the number was never reused");
+    rt.shutdown();
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+/// The task that owned a forwarding connection has ended and another client
+/// has its slot, so its id, when the FIN arrives: the connection still closes.
+#[test]
+fn outbound_forwarder_whose_owners_id_is_reused_closes_at_the_fin() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    *PEER.lock().unwrap() = Some(peer.local_addr().unwrap());
+    let (rt, handles, addr) = launch(4);
+    let mut stay = Vec::new();
+    for _ in 0..4 {
+        MODE.store(4, SeqCst);
+        let mut c = TcpStream::connect(addr).unwrap();
+        let mut u = accept(&peer);
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let _ = c.read_to_end(&mut Vec::new());
+        std::thread::sleep(ms(30));
+        MODE.store(2, SeqCst);
+        let mut next = TcpStream::connect(addr).unwrap();
+        next.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        next.write_all(b"x").unwrap();
+        next.read_exact(&mut [0u8; 1]).unwrap();
+        stay.push(next);
+        u.write_all(&body(1, 3000)).unwrap();
+        u.shutdown(Shutdown::Write).unwrap();
+        // The end or a reset; a timeout means it stayed open.
+        if let Err(e) = u.read_to_end(&mut Vec::new()) {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "still open");
+        }
+    }
+    drop(stay);
+    rt.shutdown();
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+/// A task handed a connection from `connect` owns it once it has called
+/// `enable_recv_forward`, also when the first task gave up a wait on it.
+#[test]
+fn outbound_forwarder_handed_over_echoes_everything_before_the_fin() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    *PEER.lock().unwrap() = Some(peer.local_addr().unwrap());
+    let (rt, handles, addr) = launch(5);
+    for _ in 0..5 {
+        let _c = TcpStream::connect(addr).unwrap();
+        let mut u = accept(&peer);
+        std::thread::sleep(ms(30));
+        u.write_all(&body(1, 50_000)).unwrap();
+        u.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        let _ = u.read_to_end(&mut got);
+        assert!(got == body(1, 50_000), "{} of 50000 bytes", got.len());
+    }
+    rt.shutdown();
+    for h in handles {
+        let _ = h.join();
     }
 }

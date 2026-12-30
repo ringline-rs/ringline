@@ -115,10 +115,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   sink was slow, the close finished first and freed the buffer the write was
   still reading. The buffer is now kept until the write has completed.
 - io_uring: a `ConnCtx::forward_to` future dropped before it resolved, for
-  example by a timeout, left its write running. A short write or a full sink
-  then made the runtime write the rest to the sink's descriptor number,
-  which the caller may have closed and reused for another file. The write is
-  now cancelled and never resubmitted, and a later forward on the same
+  example by a timeout, left its write running. The rest after a short write
+  or a full sink, or a whole write the worker had not yet submitted, then
+  went to the sink's descriptor number, which the caller may have closed and
+  reused for another file. The write is now submitted before the drop
+  returns, cancelled and never resubmitted, and a later forward on the same
   connection no longer counts its bytes.
 - io_uring: `send_chain` and `send_chain_nowait` on a `ConnCtx` whose
   connection has closed return `NotConnected`. They did not check for it, so

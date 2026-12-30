@@ -1443,12 +1443,23 @@ impl ConnCtx {
             if driver.connections.generation(self.conn_index) != self.generation {
                 return;
             }
-            driver.recv_forward[self.conn_index as usize] = true;
+            let idx = self.conn_index as usize;
+            if !driver.recv_forward[idx]
+                && driver
+                    .connections
+                    .get(self.conn_index)
+                    .is_some_and(|c| c.outbound)
+            {
+                driver.outbound_forwarders.push(self.conn_index);
+            }
+            driver.recv_forward[idx] = true;
             // The task that will forward owns the connection from here, even
             // if it does other work before it first waits: a peer's FIN closes
             // a connection from `connect` whose owner has ended.
-            let idx = self.conn_index as usize;
-            if !(executor.recv_waiters[idx] || executor.send_waiters[idx]) {
+            // While a live task waits on it, that task keeps it, or its wake
+            // would go elsewhere. A wait given up leaves its flag set.
+            let waiting = executor.recv_waiters[idx] || executor.send_waiters[idx];
+            if !(waiting && executor.has_owner(self.conn_index)) {
                 executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
             }
         });
@@ -3209,6 +3220,10 @@ pub(crate) fn drop_forward(driver: &mut Driver, conn_index: u32, generation: u32
         && !state.abandoned
     {
         state.abandoned = true;
+        // The write may still be in the submission queue, when the poll that
+        // pushed it drops the future. Submit it while the sink is open: later,
+        // its descriptor number can name another file.
+        let _ = driver.ring.flush();
         driver.cancel_forward_write(conn_index, generation);
     }
     // A completed write's result that this future never took is not
