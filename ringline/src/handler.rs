@@ -35,8 +35,17 @@ pub(crate) struct ConnSendState {
     /// in-flight slot, then fires the close from
     /// `try_finalize_close`. Without the deferral, queued bytes were
     /// silently truncated when the fd closed.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    ///
+    /// mio: set by the driver's `close_connection` and the `DriverCtx`
+    /// close when teardown is requested, cleared by `finish_close` when
+    /// the slot is released. It, not `RecvMode::Closed` (which a peer's
+    /// FIN also sets), is what makes a second close a no-op.
     pub close_pending: bool,
+    /// mio only: the requested close is waiting for queued sends to drain,
+    /// and the connection takes no further sends. Set by the event loop's
+    /// `drain_pending_closes`, cleared by `finish_close`.
+    #[cfg(not(has_io_uring))]
+    pub close_deferred: bool,
     /// Whether the Close SQE for the current occupant has been submitted
     /// (deferred close finalized, or force-finalized). From this point any
     /// still-in-flight send CQE must not push new SQEs (resubmits, POLLOUT
@@ -105,6 +114,8 @@ impl ConnSendState {
             queue: VecDeque::new(),
             shutdown_pending: false,
             close_pending: false,
+            #[cfg(not(has_io_uring))]
+            close_deferred: false,
             close_submitted: false,
             close_send_count: 0,
             close_notify_deadline: None,
@@ -552,7 +563,7 @@ impl<'a> DriverCtx<'a> {
             // Already closing (e.g. a task-side close raced this one):
             // re-running would queue a duplicate close_notify and, after the
             // first finalize cleared close_pending, submit a duplicate Close
-            // SQE. Same guard as close_connection and the mio ctx close.
+            // SQE. Same guard as close_connection.
             // `cancel()` marks the receive side closed without starting a
             // close, so the mark alone does not mean a close is pending.
             let state = &self.send_queues[conn.index as usize];
@@ -2077,6 +2088,17 @@ impl<'a> DriverCtx<'a> {
                 "stale connection",
             ));
         }
+        // A close that waits for the queue to drain takes no further sends:
+        // they could keep the connection open, and the queue growing, for
+        // ever. Until the loop pass that requested the close ends, sends are
+        // taken: a TLS peer's close_notify requests the close before the task
+        // has read, and answered, the request that came with it.
+        if self.send_queues[conn.index as usize].close_deferred {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closing",
+            ));
+        }
 
         // TLS path: encrypt and push ciphertext into the pending send queue.
         if !self.tls_table.is_null() {
@@ -2136,13 +2158,17 @@ impl<'a> DriverCtx<'a> {
             if cs.generation != conn.generation {
                 return;
             }
-            if matches!(cs.recv_mode, crate::connection::RecvMode::Closed) {
+            // `close_pending`, not `RecvMode::Closed`: a peer's FIN or a
+            // read error sets `Closed` too, and the connection must still
+            // be torn down when its task closes it.
+            if self.send_queues[conn.index as usize].close_pending {
                 return;
             }
             cs.recv_mode = crate::connection::RecvMode::Closed;
         } else {
             return;
         }
+        self.send_queues[conn.index as usize].close_pending = true;
         self.pending_closes.push(conn.index);
     }
 

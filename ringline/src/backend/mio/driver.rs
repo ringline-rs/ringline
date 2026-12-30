@@ -80,8 +80,11 @@ pub(crate) struct Driver {
     pub(crate) wake_pipe_fd: RawFd,
     /// Whether to set TCP_NODELAY on accepted connections.
     pub(crate) tcp_nodelay: bool,
-    /// Connections closed this iteration, awaiting executor cleanup and
-    /// slot release by the event loop's `drain_pending_closes`. Deferring
+    /// Connections whose close was requested (`close_pending`), awaiting
+    /// executor cleanup and slot release by the event loop's
+    /// `drain_pending_closes`. An entry stays until its `pending_sends` have
+    /// drained. An index alone names the connection, because the slot is
+    /// released only when its entry is removed. Deferring
     /// the release (a) lets `Executor::remove_connection` run (stale parked
     /// futures, waiter flags, and recv sinks used to survive into the
     /// slot's next occupant — a use-after-free via the recv-sink raw
@@ -311,23 +314,27 @@ impl Driver {
         }
     }
 
-    /// Close and clean up a connection.
+    /// Request teardown of a connection.
+    ///
+    /// Teardown (socket, buffers, executor state, slot release) happens in
+    /// the event loop's `drain_pending_closes`, which has Executor access.
+    /// `close_pending` makes this idempotent until `finish_close` releases
+    /// the slot. `RecvMode::Closed` alone does not mean a close was
+    /// requested: a peer's FIN or a read error sets it too, and treating it
+    /// as "already closing" left the socket open and the slot never
+    /// released once the peer had closed first.
     pub(crate) fn close_connection(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
 
-        // Check that the connection is active and not already closing.
         if let Some(conn) = self.connections.get_mut(conn_index) {
-            if matches!(conn.recv_mode, RecvMode::Closed) {
+            if self.send_queues[idx].close_pending {
                 return; // already closing
             }
             conn.recv_mode = RecvMode::Closed;
         } else {
             return;
         }
-        let _ = idx;
-        // Teardown (socket, buffers, executor state, slot release) happens
-        // in the event loop's drain_pending_closes, which has Executor
-        // access. Marking Closed above makes this idempotent.
+        self.send_queues[idx].close_pending = true;
         self.pending_closes.push(conn_index);
     }
 
@@ -392,6 +399,8 @@ impl Driver {
 
         self.send_queues[idx].queue.clear();
         self.send_queues[idx].in_flight = false;
+        self.send_queues[idx].close_pending = false;
+        self.send_queues[idx].close_deferred = false;
 
         if self.connections.get(conn_index).is_some() {
             self.connections.release(conn_index);
@@ -407,7 +416,8 @@ impl Driver {
     }
 
     /// Record `idx` in the dirty-sends list so the event loop's flush pass
-    /// visits it. Invariant: non-empty `pending_sends[idx]` ⇒ flag set.
+    /// visits it. Invariant: non-empty `pending_sends[idx]` ⇒ flag set,
+    /// except while a close waits for them (`close_deferred`).
     /// Every push into `pending_sends` — including the TLS paths that push
     /// from the event loop — and every partial flush must uphold this, or
     /// the queue stalls until an unrelated writable event arrives.
@@ -511,8 +521,13 @@ impl Driver {
             }
         }
 
-        // All sends flushed. Switch back to read-only interest.
-        if let Some(stream) = self.tcp_streams[idx].as_mut() {
+        // All sends flushed. Switch back to read-only interest -- unless the
+        // receive side is already closed (peer FIN, read error, or a
+        // requested close): re-adding READABLE would only make mio report
+        // the EOF again. Dropping the stream deregisters it.
+        if !self.recv_closed(conn_index)
+            && let Some(stream) = self.tcp_streams[idx].as_mut()
+        {
             let _ = self.poll.registry().reregister(
                 stream,
                 mio::Token(idx + 1),
@@ -526,13 +541,32 @@ impl Driver {
     /// pending send data).
     pub(crate) fn register_writable(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
+        // Once the receive side is closed no more reads are wanted. Keeping
+        // READABLE interest on a half-closed socket makes every reregister
+        // report the EOF again, and a close deferred behind queued sends
+        // (see the event loop's `drain_pending_closes`) would spin for as
+        // long as they take to drain. WRITABLE alone still reports an error
+        // on the write side (a reset makes `flush_sends` fail), so the
+        // deferral still ends.
+        let interest = if self.recv_closed(conn_index) {
+            mio::Interest::WRITABLE
+        } else {
+            mio::Interest::READABLE | mio::Interest::WRITABLE
+        };
         if let Some(stream) = self.tcp_streams[idx].as_mut() {
-            let _ = self.poll.registry().reregister(
-                stream,
-                mio::Token(idx + 1),
-                mio::Interest::READABLE | mio::Interest::WRITABLE,
-            );
+            let _ = self
+                .poll
+                .registry()
+                .reregister(stream, mio::Token(idx + 1), interest);
         }
+    }
+
+    /// Whether the connection's receive side is finished: peer FIN, a read
+    /// error, or a requested close.
+    pub(crate) fn recv_closed(&self, conn_index: u32) -> bool {
+        self.connections
+            .get(conn_index)
+            .is_some_and(|c| matches!(c.recv_mode, RecvMode::Closed))
     }
 }
 
