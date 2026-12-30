@@ -516,8 +516,13 @@ impl Driver {
             }
         }
 
-        // All sends flushed. Switch back to read-only interest.
-        if let Some(stream) = self.tcp_streams[idx].as_mut() {
+        // All sends flushed. Switch back to read-only interest -- unless the
+        // receive side is already closed (peer FIN, read error, or a
+        // requested close): re-adding READABLE would only make mio report
+        // the EOF again. Dropping the stream deregisters it.
+        if !self.recv_closed(conn_index)
+            && let Some(stream) = self.tcp_streams[idx].as_mut()
+        {
             let _ = self.poll.registry().reregister(
                 stream,
                 mio::Token(idx + 1),
@@ -531,13 +536,32 @@ impl Driver {
     /// pending send data).
     pub(crate) fn register_writable(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
+        // Once the receive side is closed no more reads are wanted. Keeping
+        // READABLE interest on a half-closed socket makes every reregister
+        // report the EOF again, and a close deferred behind queued sends
+        // (see the event loop's `drain_pending_closes`) would spin for as
+        // long as they take to drain. WRITABLE alone still reports an error
+        // on the write side (a reset makes `flush_sends` fail), so the
+        // deferral still ends.
+        let interest = if self.recv_closed(conn_index) {
+            mio::Interest::WRITABLE
+        } else {
+            mio::Interest::READABLE | mio::Interest::WRITABLE
+        };
         if let Some(stream) = self.tcp_streams[idx].as_mut() {
-            let _ = self.poll.registry().reregister(
-                stream,
-                mio::Token(idx + 1),
-                mio::Interest::READABLE | mio::Interest::WRITABLE,
-            );
+            let _ = self
+                .poll
+                .registry()
+                .reregister(stream, mio::Token(idx + 1), interest);
         }
+    }
+
+    /// Whether the connection's receive side is finished: peer FIN, a read
+    /// error, or a requested close.
+    pub(crate) fn recv_closed(&self, conn_index: u32) -> bool {
+        self.connections
+            .get(conn_index)
+            .is_some_and(|c| matches!(c.recv_mode, RecvMode::Closed))
     }
 }
 

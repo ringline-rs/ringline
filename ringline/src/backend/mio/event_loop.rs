@@ -488,6 +488,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
+        // The receive side is finished (peer FIN, read error, or a
+        // requested close); the stream is only still registered for sends
+        // still draining. Nothing to read.
+        if self.driver.recv_closed(conn_index) {
+            return;
+        }
+
         // Check if this is a TLS connection.
         let is_tls = self
             .driver
@@ -912,12 +919,39 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Finish teardown for connections closed since the last drain.
+    /// Finish teardown for connections whose close was requested, once
+    /// their queued sends have drained.
+    ///
+    /// An entry whose `pending_sends` is still non-empty (and whose stream
+    /// is still open) stays for a later pass: `flush_all_pending_sends`
+    /// keeps writable interest registered for it, and the writable event
+    /// brings the loop back here. `finish_close` flushes only once,
+    /// without blocking, so tearing down at once cut off a response the
+    /// task had queued before returning. A write error clears
+    /// `pending_sends` (`fail_connection_on_send_error`), which ends the
+    /// deferral; a peer that stops reading holds the slot until the write
+    /// errors (or `tcp_user_timeout`, when set, expires).
+    ///
     /// Executor cleanup runs first — the slot must not be released (and
     /// reusable) while a stale parked future, waiter flags, or a recv-sink
     /// raw pointer still reference it.
     fn drain_pending_closes(&mut self) {
-        while let Some(conn_index) = self.driver.pending_closes.pop() {
+        let mut i = 0;
+        while i < self.driver.pending_closes.len() {
+            let conn_index = self.driver.pending_closes[i];
+            let idx = conn_index as usize;
+            debug_assert!(
+                self.driver.send_queues[idx].close_pending,
+                "pending_closes entry {conn_index} without close_pending"
+            );
+            let sends_drained =
+                self.driver.pending_sends[idx].is_empty() || self.driver.tcp_streams[idx].is_none();
+            if !sends_drained {
+                self.driver.mark_send_dirty(idx);
+                i += 1;
+                continue;
+            }
+            self.driver.pending_closes.swap_remove(i);
             self.executor.remove_connection(conn_index);
             self.driver.finish_close(conn_index);
         }
