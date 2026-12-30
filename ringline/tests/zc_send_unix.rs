@@ -186,8 +186,9 @@ impl AsyncEventHandler for ChainWithGuard {
 }
 
 /// A `send_chain` link is never resubmitted, so a guard part on a
-/// Unix-domain connection fails the chain with `EOPNOTSUPP`, and the failed
-/// chain ends the connection: a later send fails and the read sees the end.
+/// Unix-domain connection fails the chain with `EOPNOTSUPP` (or `ENOMEM`, see
+/// below), and the failed chain ends the connection: a later send fails and
+/// the read sees the end.
 #[test]
 fn a_chain_with_a_guard_on_a_unix_socket_fails_and_ends_the_connection() {
     let path = sock_path("zc-unix-chain");
@@ -220,7 +221,14 @@ fn a_chain_with_a_guard_on_a_unix_socket_fails_and_ends_the_connection() {
     let results = CHAIN_RESULTS.lock().unwrap().clone();
     eprintln!("{results:?}; peer read {} bytes", rest.len());
     assert_eq!(results.len(), 3, "the task did not finish: {results:?}");
-    assert_eq!(results[0], "chain: Err(Unsupported)");
+    // `EOPNOTSUPP`, or `ENOMEM` when the pages are charged to
+    // `RLIMIT_MEMLOCK` (Linux 6.15+) and do not fit: the charge is per user,
+    // so other processes' pinned pages can refuse it first. Either fails the
+    // chain.
+    assert!(
+        ["chain: Err(Unsupported)", "chain: Err(OutOfMemory)"].contains(&results[0].as_str()),
+        "{results:?}"
+    );
     assert!(results[1].starts_with("send: Err("), "{results:?}");
     assert_eq!(results[2], "read: 0");
     assert!(rest.is_empty(), "the peer got {} bytes", rest.len());

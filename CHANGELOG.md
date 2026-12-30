@@ -74,8 +74,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `send` documentation states; the reader sees the end, and bytes the peer
   sent that the runtime has not yet read from the kernel are lost with the
   connection. The mio backend already closed the connection on a write
-  error. A `send_chain` with a guard part on a Unix-domain connection fails
-  with `Unsupported`, as before, and now also closes the connection.
+  error. A `send_chain` with a guard part on a Unix-domain connection fails,
+  as before (with `Unsupported`, or `OutOfMemory` when the pages do not fit
+  under `RLIMIT_MEMLOCK`), and now also closes the connection.
 - `ringline-memcache`: a client built with `with_metrics()` and no
   `on_result` callback records the latency of `fire_*`/`recv` operations.
   Without the `timestamps` feature it read the clock only when a callback
