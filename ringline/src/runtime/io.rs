@@ -3473,10 +3473,13 @@ impl SendHalf {
     /// Queued sends drain first, then, on a TLS connection, a close_notify
     /// alert, then the FIN. A bounded send still waiting for send-pool slots
     /// fails with `NotConnected` ("connection is closing"). The drain has no
-    /// time bound: a peer that stops reading holds the connection until it reads, resets, or the worker
-    /// exits. If a close is already pending, for example after a read error,
-    /// this sends no alert. No alert follows a write shutdown
-    /// (`shutdown_write`).
+    /// time bound of its own: a peer that stops reading holds the connection
+    /// until it reads, resets, or the worker exits, or, on an accepted TCP
+    /// connection with
+    /// [`ConfigBuilder::tcp_user_timeout`](crate::ConfigBuilder::tcp_user_timeout)
+    /// set, until that timeout ends the connection. If a close is already
+    /// pending, for example after a read error, this sends no alert. No alert
+    /// follows a write shutdown (`shutdown_write`).
     ///
     /// A TLS send made after the alert is queued returns `NotConnected`,
     /// because it would follow the alert. `close()` queues the alert, so every
