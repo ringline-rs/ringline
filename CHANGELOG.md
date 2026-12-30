@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ends; each send takes at most one `-ENOMEM`. The new `ringline/pool`
   counter `send_zc_enomem` counts them. `-ENOMEM` inside a `send_chain`
   still fails the chain. Backport of #642.
+- io_uring: a send that fails ends the connection. The plain, coalesced,
+  recv-forward and zero-copy send paths, their `POLLOUT` waits and a failed
+  `send_chain` dropped the failed send and the sends queued behind it, or
+  went on to send the next queued one, and left the connection open, so a
+  later send reached the peer after a gap. They now close the connection,
+  as a TLS send error and the retry give-up paths already did, and as the
+  `send` documentation states; the reader sees the end. The mio backend
+  already closed the connection on a write error.
 
 - `ringline-memcache`: a client built with `with_metrics()` and no
   `on_result` callback records the latency of `fire_*`/`recv` operations.

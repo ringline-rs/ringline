@@ -2020,8 +2020,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         self.driver.send_copy_pool.release(pool_slot);
-        self.driver.drain_conn_send_queue(conn_index);
-        self.driver.note_send_finalized(conn_index);
+        if result < 0 {
+            self.end_after_send_error(conn_index);
+        } else {
+            self.driver.drain_conn_send_queue(conn_index);
+            self.driver.note_send_finalized(conn_index);
+        }
 
         let io_result = if result == 0 {
             Ok(0u32)
@@ -2067,8 +2071,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // this connection.
         if result < 0 {
             self.driver.send_copy_pool.release(pool_slot);
-            self.driver.drain_conn_send_queue(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.end_after_send_error(conn_index);
             self.executor
                 .wake_send(conn_index, Err(io::Error::from_raw_os_error(-result)));
             return;
@@ -2122,6 +2125,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// and fails the waiter.
     fn close_submitted(&self, conn_index: u32) -> bool {
         self.driver.send_queues[conn_index as usize].close_submitted
+    }
+
+    /// A send failed, so bytes of it, or of the sends queued behind it, will
+    /// never reach the peer. Drop the queue and close the connection, so that
+    /// no later send reaches the peer after the gap; the reader is woken to
+    /// see the close. The caller wakes the sender with the error.
+    fn end_after_send_error(&mut self, conn_index: u32) {
+        self.driver.drain_conn_send_queue(conn_index);
+        self.executor.wake_recv(conn_index);
+        self.driver.close_connection(conn_index);
     }
 
     /// Release the backing pool slots of a coalesced send, then the slab entry.
@@ -2230,10 +2243,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
-        // Real error — release everything and drain the connection's queue.
+        // Real error — release everything and end the connection: bytes of
+        // this send, and the sends queued behind it, are missing.
         self.release_coalesced(slab_idx);
-        self.driver.drain_conn_send_queue(conn_index);
-        self.driver.note_send_finalized(conn_index);
+        if result < 0 {
+            self.end_after_send_error(conn_index);
+        } else {
+            self.driver.drain_conn_send_queue(conn_index);
+            self.driver.note_send_finalized(conn_index);
+        }
         let io_result = if result == 0 {
             Ok(0u32)
         } else {
@@ -2259,8 +2277,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         if result < 0 {
             self.release_coalesced(slab_idx);
-            self.driver.drain_conn_send_queue(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.end_after_send_error(conn_index);
             self.executor
                 .wake_send(conn_index, Err(io::Error::from_raw_os_error(-result)));
             return;
@@ -2387,9 +2404,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
 
         // Real error — replenish bids, release, and unwind the connection.
+        // A send queued behind this one would follow the gap, so an error
+        // ends the connection.
         self.release_recv_forward(slab_idx);
-        self.driver.submit_next_queued(conn_index);
-        self.driver.note_send_finalized(conn_index);
+        if result < 0 {
+            self.end_after_send_error(conn_index);
+        } else {
+            self.driver.submit_next_queued(conn_index);
+            self.driver.note_send_finalized(conn_index);
+        }
         let io_result = if result == 0 {
             Ok(0u32)
         } else {
@@ -2415,8 +2438,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         if result < 0 {
             self.release_recv_forward(slab_idx);
-            self.driver.submit_next_queued(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.end_after_send_error(conn_index);
             self.executor
                 .wake_send(conn_index, Err(io::Error::from_raw_os_error(-result)));
             return;
@@ -2776,9 +2798,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .user_data(new_ud.raw());
 
                 if unsafe { self.driver.ring.push_sqe(&entry) }.is_err() {
-                    // SQ full — replenish and give up.
+                    // SQ full — replenish and give up. The rest of this
+                    // send is missing, so end the connection rather than
+                    // send what is queued behind it.
                     self.driver.pending_replenish.push(bid);
-                    self.driver.submit_next_queued(conn_index);
+                    self.end_after_send_error(conn_index);
+                    self.executor.wake_send(
+                        conn_index,
+                        Err(io::Error::other("SQ full during recv-buffer send resubmit")),
+                    );
                 }
                 return;
             }
@@ -2791,9 +2819,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
-        // Error or zero-length send.
+        // Error or zero-length send. An error ends the connection: a send
+        // queued behind this one would follow the gap.
         self.driver.pending_replenish.push(bid);
-        self.driver.submit_next_queued(conn_index);
+        if result < 0 {
+            self.end_after_send_error(conn_index);
+        } else {
+            self.driver.submit_next_queued(conn_index);
+        }
 
         let io_result = if result == 0 {
             Ok(0u32)
@@ -3000,7 +3033,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             metrics::BYTES.add(metrics::bytes::SENT, total_len as u64);
             self.driver.submit_next_queued(conn_index);
         } else {
-            self.driver.drain_conn_send_queue(conn_index);
+            self.end_after_send_error(conn_index);
         }
 
         let io_result = if result >= 0 {
@@ -3376,7 +3409,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         if chain.first_error.is_none() {
             self.driver.submit_next_queued(conn_index);
         } else {
-            self.driver.drain_conn_send_queue(conn_index);
+            // A failed link cancels the links after it, so bytes are missing.
+            self.end_after_send_error(conn_index);
         }
 
         self.executor.wake_send(conn_index, io_result);
@@ -6274,6 +6308,120 @@ mod tests {
             !el.executor.send_waiters[conn_index as usize],
             "the sender is woken with the error"
         );
+    }
+
+    /// A send that fails leaves bytes missing from the stream, so every send
+    /// completion's error path ends the connection: the send queued behind
+    /// the failed one is released without being sent, the connection is
+    /// closing, and the sender is woken. Before, the plain, coalesced,
+    /// recv-forward and zero-copy paths drained the queue (or sent the next
+    /// queued send) and left the connection open, so a later send reached
+    /// the peer after the gap.
+    #[test]
+    fn every_send_error_ends_the_connection() {
+        type Setup = fn(&mut AsyncEventLoop<NoopHandler>, u32) -> UserData;
+        let cases: [(&str, Setup); 8] = [
+            ("Send", |el, ci| {
+                let g = el.driver.connections.generation(ci);
+                let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g))
+            }),
+            ("SendPollOut", |el, ci| {
+                let g = el.driver.connections.generation(ci);
+                let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                UserData::encode(
+                    OpTag::SendPollOut,
+                    ci,
+                    UserData::send_pollout_payload(slot, false, g),
+                )
+            }),
+            ("SendMsgCoalesced", |el, ci| {
+                let idx = alloc_coalesced_entry(el, ci);
+                UserData::encode(OpTag::SendMsgCoalesced, ci, idx as u32)
+            }),
+            ("SendMsgCoalescedPollOut", |el, ci| {
+                let idx = alloc_coalesced_entry(el, ci);
+                UserData::encode(OpTag::SendMsgCoalescedPollOut, ci, idx as u32)
+            }),
+            ("SendRecvBufsCoalesced", |el, ci| {
+                let idx = alloc_recv_forward_entry(el, ci);
+                UserData::encode(OpTag::SendRecvBufsCoalesced, ci, idx as u32)
+            }),
+            ("SendRecvBufsCoalescedPollOut", |el, ci| {
+                let idx = alloc_recv_forward_entry(el, ci);
+                UserData::encode(OpTag::SendRecvBufsCoalescedPollOut, ci, idx as u32)
+            }),
+            ("SendRecvBuf", |el, ci| {
+                el.driver.send_recv_buf_remaining[ci as usize] = 5;
+                el.driver.send_recv_buf_original_lens[ci as usize] = 5;
+                UserData::encode(OpTag::SendRecvBuf, ci, 0)
+            }),
+            ("SendMsgZc", |el, ci| {
+                let idx = alloc_zc_entry(el, ci);
+                UserData::encode(OpTag::SendMsgZc, ci, idx as u32)
+            }),
+        ];
+        for (name, setup) in cases {
+            let mut el = make_test_loop();
+            let conn_index = accept_connection(&mut el);
+            let ud = setup(&mut el, conn_index);
+            let queued = built_copy_send(&mut el, conn_index, b"after the gap");
+            let queued_slot = queued.pool_slot;
+            let state = &mut el.driver.send_queues[conn_index as usize];
+            state.queue.push_back(queued);
+            state.in_flight = true;
+            el.executor.send_waiters[conn_index as usize] = true;
+
+            el.test_dispatch_cqe(ud.raw(), -libc::ECONNRESET, 0);
+
+            assert!(
+                !el.driver.send_copy_pool.in_use(queued_slot),
+                "{name}: the queued send is released, not sent"
+            );
+            assert!(
+                el.driver.send_queues[conn_index as usize].queue.is_empty(),
+                "{name}: queue emptied"
+            );
+            let conn = el.driver.connections.get(conn_index);
+            assert!(
+                conn.is_none_or(|c| matches!(c.recv_mode, RecvMode::Closed)),
+                "{name}: the connection must close after a send error"
+            );
+            assert!(
+                !el.executor.send_waiters[conn_index as usize],
+                "{name}: the sender is woken"
+            );
+        }
+    }
+
+    /// Allocate a one-iovec coalesced (plain `sendmsg`) entry backed by a
+    /// pool slot.
+    fn alloc_coalesced_entry(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) -> u16 {
+        let (slot, ptr, len) = el.driver.send_copy_pool.copy_in(b"coalesced").unwrap();
+        let iov = [libc::iovec {
+            iov_base: ptr as *mut _,
+            iov_len: len as usize,
+        }];
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver
+            .send_slab
+            .allocate_coalesced(conn_index, generation, &iov, &[slot], len, true)
+            .unwrap()
+            .0
+    }
+
+    /// Allocate a one-iovec recv-forward entry holding provided buffer 0.
+    fn alloc_recv_forward_entry(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) -> u16 {
+        let iov = [libc::iovec {
+            iov_base: std::ptr::null_mut(),
+            iov_len: 5,
+        }];
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver
+            .send_slab
+            .allocate_recv_forward(conn_index, generation, &iov, &[0], 5)
+            .unwrap()
+            .0
     }
 
     /// Allocate a one-iovec ZC send entry for `conn_index`.
