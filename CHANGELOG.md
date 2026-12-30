@@ -50,22 +50,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- mio: a connection whose peer closed first (a FIN, or a read error such as
-  a reset) is now torn down when its task returns or closes it. The close
-  read the receive side's closed state, which the peer's FIN or the read
-  error had already set, as a close already in progress and did nothing:
-  the socket stayed open, so a peer that had only shut down its write half
-  never saw the end of the stream, and the slot was never released, so once
-  `max_connections` such connections had piled up no new connection was
-  served. A close now returns early only when a close has already been
-  requested. Teardown now also waits until the sends the connection has
-  queued have reached the socket (or a write fails), instead of making one
-  nonblocking attempt and cutting off the rest, and once the receive side
-  is closed the socket is watched only for writability, so the wait does
-  not spin on a repeated end of stream. Backport of #370 (issue #368),
-  except that the FIN itself still does not close the connection on this
-  line: the task closes it by returning or calling `close`.
-
+- mio: a connection whose peer closed first (with a FIN, or an error such as
+  a reset) is torn down when its task returns or closes it. The close took
+  the closed receive side for a close already in progress and did nothing.
+  The socket stayed open, so a peer that had only shut down its write half
+  never saw the end of the stream, and the slot was never released: after
+  `max_connections` such connections, new ones were closed on accept. A TLS
+  connection whose peer went away during the handshake has no task to close
+  it, so the runtime now closes it, and a `connect_tls` waiting on it fails
+  with `UnexpectedEof` or the read's error instead of never resolving.
+  Backport of #370 (issue #368), except that on this line a FIN after the
+  connection is established does not close it: the task does, by returning
+  or calling `close`.
+- mio: a close waits until the connection's queued sends have reached the
+  socket, or a write fails, as on io_uring. It used to try once and drop the
+  rest. A peer that stops reading therefore keeps its slot, its descriptor
+  and the queued bytes after the task has returned, where the close used to
+  release them at once; `ConfigBuilder::tcp_user_timeout` bounds this on
+  Linux for accepted connections. A send after `close` fails with
+  `NotConnected`. Part of the backport of #370.
 - io_uring: a zero-copy send that fails with `-ENOMEM` is sent with plain
   `sendmsg`s. From Linux 6.15 a `SendMsgZc` from unregistered memory is
   charged to `RLIMIT_MEMLOCK` while it is in flight, and fails with

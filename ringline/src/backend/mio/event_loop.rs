@@ -532,6 +532,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             }
                         }
                         self.executor.wake_recv(conn_index);
+                        self.close_if_handshaking(
+                            conn_index,
+                            io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "peer closed the connection during the TLS handshake",
+                            ),
+                        );
                         break;
                     }
                     Ok(n) => n,
@@ -539,12 +546,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         self.driver.tcp_streams[idx] = Some(stream);
                         break;
                     }
-                    Err(_) => {
+                    Err(e) => {
                         self.driver.tcp_streams[idx] = Some(stream);
                         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                             cs.recv_mode = RecvMode::Closed;
                         }
                         self.executor.wake_recv(conn_index);
+                        self.close_if_handshaking(conn_index, e);
                         break;
                     }
                 };
@@ -692,6 +700,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     break;
                 }
             }
+        }
+    }
+
+    /// The read side of a TLS connection ended with `err`. If its handshake
+    /// has not completed, fail the connect waiting for it, if any, and close
+    /// the connection: an accepted one has no task yet, so nothing else would
+    /// close it.
+    fn close_if_handshaking(&mut self, conn_index: u32, err: io::Error) {
+        if self
+            .driver
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| !c.established)
+        {
+            self.executor.wake_connect(conn_index, Err(err));
+            self.driver.close_connection(conn_index);
         }
     }
 

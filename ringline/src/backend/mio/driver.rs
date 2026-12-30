@@ -80,8 +80,11 @@ pub(crate) struct Driver {
     pub(crate) wake_pipe_fd: RawFd,
     /// Whether to set TCP_NODELAY on accepted connections.
     pub(crate) tcp_nodelay: bool,
-    /// Connections closed this iteration, awaiting executor cleanup and
-    /// slot release by the event loop's `drain_pending_closes`. Deferring
+    /// Connections whose close was requested (`close_pending`), awaiting
+    /// executor cleanup and slot release by the event loop's
+    /// `drain_pending_closes`. An entry stays until its `pending_sends` have
+    /// drained. An index alone names the connection, because the slot is
+    /// released only when its entry is removed. Deferring
     /// the release (a) lets `Executor::remove_connection` run (stale parked
     /// futures, waiter flags, and recv sinks used to survive into the
     /// slot's next occupant — a use-after-free via the recv-sink raw

@@ -546,7 +546,7 @@ impl<'a> DriverCtx<'a> {
             // Already closing (e.g. a task-side close raced this one):
             // re-running would queue a duplicate close_notify and, after the
             // first finalize cleared close_pending, submit a duplicate Close
-            // SQE. Same guard as close_connection and the mio ctx close.
+            // SQE. Same guard as close_connection.
             if matches!(conn_state.recv_mode, crate::connection::RecvMode::Closed) {
                 return;
             }
@@ -2064,6 +2064,15 @@ impl<'a> DriverCtx<'a> {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "stale connection",
+            ));
+        }
+        // A requested close waits for the queue to drain; sends added behind
+        // it could keep the connection open, and the queue growing, for ever.
+        // io_uring refuses them too.
+        if self.send_queues[conn.index as usize].close_pending {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "connection closing",
             ));
         }
 

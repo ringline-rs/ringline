@@ -177,3 +177,108 @@ fn peer_full_close_first_releases_the_slot() {
 fn peer_write_half_close_first_gets_reply_then_end_and_releases_the_slot() {
     run(PeerClose::WriteHalf);
 }
+
+/// Peers that close before the TLS handshake completes. No task exists yet
+/// to close these connections, so the runtime must.
+#[test]
+fn peer_close_during_tls_handshake_releases_the_slot() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let tls = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.into()], key.into())
+        .unwrap();
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .sq_entries(64)
+        .recv_buffer(16, 4096)
+        .max_connections(MAX_CONNECTIONS)
+        .send_pool(16, 16384)
+        .tls(ringline::TlsConfig::new(std::sync::Arc::new(tls)))
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<ReplyAfterEof>()
+        .expect("launch");
+    let addr = runtime.bound_addr().expect("bound address");
+
+    for _ in 0..ROUNDS {
+        drop(TcpStream::connect(addr).expect("connect"));
+    }
+
+    // With no free slot the server closes a new connection at once. With
+    // one, it waits for the ClientHello, so the read times out.
+    wait_until("a free slot after the aborted handshakes", || {
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        matches!(client.read(&mut [0u8; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    });
+
+    runtime.shutdown();
+    for h in handles {
+        h.join().expect("worker panicked").expect("worker failed");
+    }
+}
+
+/// More than the kernel buffers of a loopback connection hold, so most of it
+/// is still queued in the runtime when the task returns.
+#[cfg(not(has_io_uring))]
+const LARGE_REPLY: usize = 32 * 1024 * 1024;
+
+/// Reads until the peer's end of stream, queues a large reply and returns.
+#[cfg(not(has_io_uring))]
+struct LargeReplyAfterEof;
+
+#[cfg(not(has_io_uring))]
+impl AsyncEventHandler for LargeReplyAfterEof {
+    fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async move {
+            while conn.with_data(|d| ParseResult::Consumed(d.len())).await != 0 {}
+            conn.send_nowait(&vec![7u8; LARGE_REPLY]).expect("send");
+        }
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        LargeReplyAfterEof
+    }
+}
+
+/// The close waits for the queued reply: a peer that starts reading only
+/// after the task has returned receives all of it, then the end of stream.
+/// mio only: io_uring refuses a send after the peer's FIN (#371).
+#[cfg(not(has_io_uring))]
+#[test]
+fn queued_reply_survives_the_task_returning() {
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .max_connections(MAX_CONNECTIONS)
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<LargeReplyAfterEof>()
+        .expect("launch");
+    let mut client = TcpStream::connect(runtime.bound_addr().unwrap()).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    client.shutdown(Shutdown::Write).expect("shutdown");
+    // Leave the reply unread long enough for the task to return and the
+    // kernel buffers to fill.
+    std::thread::sleep(Duration::from_millis(500));
+    let mut reply = Vec::new();
+    let end = client.read_to_end(&mut reply);
+
+    runtime.shutdown();
+    for h in handles {
+        h.join().expect("worker panicked").expect("worker failed");
+    }
+    assert!(end.is_ok(), "no end of stream: {end:?}");
+    assert_eq!(reply.len(), LARGE_REPLY);
+}
