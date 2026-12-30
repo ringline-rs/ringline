@@ -6627,6 +6627,242 @@ mod tests {
         assert!(open(&el));
     }
 
+    /// A copy send waiting for room whose POLLOUT poll reports only
+    /// `POLLRDHUP` (the peer has shut down its write half) is not resubmitted
+    /// at once, which spun the worker until the peer read (RINGLINE-187): a
+    /// timeout is armed, with a delay that grows while the poll keeps saying
+    /// so, and its expiry resubmits. A poll that reports room resubmits at
+    /// once and clears the delay, as does progress. Every copy-send path:
+    /// `Send`, `TlsSend`, coalesced, recv-forward and the forward write.
+    #[test]
+    fn copy_send_waits_back_off_while_the_poll_reports_no_room() {
+        use io_uring::opcode;
+        type El = AsyncEventLoop<NoopHandler>;
+        struct Case {
+            name: &'static str,
+            /// Sets up the waiting send: (poll, retry, progress) user data
+            /// and the opcode of its resubmit.
+            setup: fn(&mut El, u32) -> (UserData, UserData, UserData, u8),
+            /// Whether the send still holds its slot or entry.
+            live: fn(&El, u32, UserData) -> bool,
+            backoff: fn(&El, u32) -> u8,
+        }
+        fn conn_backoff(el: &El, ci: u32) -> u8 {
+            el.driver.send_queues[ci as usize].send_wait_backoff
+        }
+        fn pool_send(el: &mut El, ci: u32, tls: bool) -> (UserData, UserData, UserData, u8) {
+            let g = el.driver.connections.generation(ci);
+            let (slot, _, _) = el.driver.send_copy_pool.copy_in(&[7u8; 100]).unwrap();
+            let p = UserData::send_pollout_payload(slot, tls, g);
+            let tag = if tls { OpTag::TlsSend } else { OpTag::Send };
+            (
+                UserData::encode(OpTag::SendPollOut, ci, p),
+                UserData::encode(OpTag::SendRetry, ci, p),
+                UserData::encode(tag, ci, UserData::send_payload(slot, g)),
+                opcode::Send::CODE,
+            )
+        }
+        fn pool_live(el: &El, _ci: u32, ud: UserData) -> bool {
+            el.driver
+                .send_copy_pool
+                .in_use(UserData::send_payload_slot(ud.payload()))
+        }
+        fn slab_live(el: &El, _ci: u32, ud: UserData) -> bool {
+            el.driver.send_slab.in_use(ud.payload() as u16)
+        }
+        let cases = [
+            Case {
+                name: "Send",
+                setup: |el, ci| pool_send(el, ci, false),
+                live: pool_live,
+                backoff: conn_backoff,
+            },
+            Case {
+                name: "TlsSend",
+                setup: |el, ci| pool_send(el, ci, true),
+                live: pool_live,
+                backoff: conn_backoff,
+            },
+            Case {
+                name: "SendMsgCoalesced",
+                setup: |el, ci| {
+                    let idx = alloc_coalesced_entry(el, ci) as u32;
+                    (
+                        UserData::encode(OpTag::SendMsgCoalescedPollOut, ci, idx),
+                        UserData::encode(OpTag::SendMsgCoalescedRetry, ci, idx),
+                        UserData::encode(OpTag::SendMsgCoalesced, ci, idx),
+                        opcode::SendMsg::CODE,
+                    )
+                },
+                live: slab_live,
+                backoff: conn_backoff,
+            },
+            Case {
+                name: "SendRecvBufsCoalesced",
+                setup: |el, ci| {
+                    let idx = alloc_recv_forward_entry(el, ci) as u32;
+                    (
+                        UserData::encode(OpTag::SendRecvBufsCoalescedPollOut, ci, idx),
+                        UserData::encode(OpTag::SendRecvBufsCoalescedRetry, ci, idx),
+                        UserData::encode(OpTag::SendRecvBufsCoalesced, ci, idx),
+                        opcode::SendMsg::CODE,
+                    )
+                },
+                live: slab_live,
+                backoff: conn_backoff,
+            },
+            Case {
+                name: "ForwardWrite",
+                setup: |el, ci| {
+                    let generation = el.driver.connections.generation(ci);
+                    el.driver.forward_write[ci as usize] =
+                        Some(crate::backend::uring::driver::ForwardWriteState {
+                            backing: crate::backend::HeldRecvBuf::Owned(bytes::Bytes::from(
+                                vec![7u8; 100],
+                            )),
+                            total: 100,
+                            written: 0,
+                            wait_backoff: 0,
+                            base_offset: 0,
+                            sink_fd: -1,
+                            is_file: false,
+                            generation,
+                        });
+                    (
+                        UserData::encode(OpTag::ForwardWritePollOut, ci, generation),
+                        UserData::encode(OpTag::ForwardWriteRetry, ci, generation),
+                        UserData::encode(OpTag::ForwardWrite, ci, generation),
+                        opcode::Send::CODE,
+                    )
+                },
+                live: |el, ci, _| el.driver.forward_write[ci as usize].is_some(),
+                backoff: |el, ci| {
+                    el.driver.forward_write[ci as usize]
+                        .as_ref()
+                        .map_or(u8::MAX, |s| s.wait_backoff)
+                },
+            },
+        ];
+        let rdhup = i32::from(libc::POLLRDHUP);
+        let pollout = i32::from(libc::POLLOUT);
+        for case in cases {
+            let name = case.name;
+            let mut el = make_test_loop();
+            let ci = accept_connection(&mut el);
+            let (poll, retry, progress, resubmit) = (case.setup)(&mut el, ci);
+            el.driver.send_queues[ci as usize].in_flight = true;
+            el.executor.send_waiters[ci as usize] = true;
+            let last = |el: &El| el.driver.ring.last_pushed_opcode();
+
+            // No room, twice: each time a timeout, the second one longer.
+            el.test_dispatch_cqe(poll.raw(), rdhup, 0);
+            assert_eq!(
+                last(&el),
+                Some(opcode::Timeout::CODE),
+                "{name}: no resubmit"
+            );
+            assert_eq!((case.backoff)(&el, ci), 1, "{name}");
+            el.test_dispatch_cqe(retry.raw(), -libc::ETIME, 0);
+            assert_eq!(last(&el), Some(resubmit), "{name}: the timeout resubmits");
+            assert_eq!(
+                (case.backoff)(&el, ci),
+                1,
+                "{name}: the expiry keeps the delay"
+            );
+            el.test_dispatch_cqe(poll.raw(), rdhup, 0);
+            assert_eq!(last(&el), Some(opcode::Timeout::CODE), "{name}");
+            assert_eq!((case.backoff)(&el, ci), 2, "{name}: the delay grows");
+            el.test_dispatch_cqe(retry.raw(), -libc::ETIME, 0);
+            assert!((case.live)(&el, ci, poll), "{name}: the send still waits");
+            assert!(
+                el.executor.send_waiters[ci as usize],
+                "{name}: the sender is not woken"
+            );
+
+            // Part of it goes out: the delay starts again.
+            el.test_dispatch_cqe(progress.raw(), 2, 0);
+            assert_eq!((case.backoff)(&el, ci), 0, "{name}: progress clears it");
+
+            // Room reported: resubmitted at once, the delay cleared.
+            el.test_dispatch_cqe(poll.raw(), rdhup, 0);
+            el.test_dispatch_cqe(poll.raw(), pollout, 0);
+            assert_eq!(last(&el), Some(resubmit), "{name}: room, resubmitted");
+            assert_eq!((case.backoff)(&el, ci), 0, "{name}: room clears it");
+            assert!((case.live)(&el, ci, poll), "{name}");
+        }
+    }
+
+    /// A copy send's retry timeout that fires after its connection closed
+    /// and the slot was reused releases the send's slot or entry and touches
+    /// nothing of the new connection: it neither resubmits onto its socket
+    /// nor wakes its sender.
+    #[test]
+    fn a_copy_send_retry_after_the_slot_is_reused_releases_only() {
+        type El = AsyncEventLoop<NoopHandler>;
+        type Setup = fn(&mut El, u32) -> (UserData, Box<dyn Fn(&El) -> bool>);
+        let cases: [(&str, Setup); 3] = [
+            ("SendRetry", |el, ci| {
+                let g = el.driver.connections.generation(ci);
+                let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                let p = UserData::send_pollout_payload(slot, false, g);
+                (
+                    UserData::encode(OpTag::SendRetry, ci, p),
+                    Box::new(move |el: &El| el.driver.send_copy_pool.in_use(slot)),
+                )
+            }),
+            ("SendMsgCoalescedRetry", |el, ci| {
+                let idx = alloc_coalesced_entry(el, ci);
+                (
+                    UserData::encode(OpTag::SendMsgCoalescedRetry, ci, idx as u32),
+                    Box::new(move |el: &El| el.driver.send_slab.in_use(idx)),
+                )
+            }),
+            ("SendRecvBufsCoalescedRetry", |el, ci| {
+                let idx = alloc_recv_forward_entry(el, ci);
+                (
+                    UserData::encode(OpTag::SendRecvBufsCoalescedRetry, ci, idx as u32),
+                    Box::new(move |el: &El| el.driver.send_slab.in_use(idx)),
+                )
+            }),
+        ];
+        for (name, setup) in cases {
+            let mut el = make_test_loop();
+            let old = accept_connection(&mut el);
+            let (retry, live) = setup(&mut el, old);
+            // The connection closes while the send waits on the timeout.
+            el.driver.close_connection(old);
+            el.test_dispatch_cqe(UserData::encode(OpTag::Close, old, 0).raw(), 0, 0);
+            assert_eq!(
+                accept_connection(&mut el),
+                old,
+                "{name}: the slot is reused"
+            );
+            el.driver.reset_send_state(old);
+            el.executor.send_waiters[old as usize] = true;
+            let pushed = el.driver.ring.pushed_sqes();
+
+            el.test_dispatch_cqe(retry.raw(), -libc::ETIME, 0);
+
+            assert!(!live(&el), "{name}: the old send's memory is released");
+            assert_eq!(
+                el.driver.ring.pushed_sqes(),
+                pushed,
+                "{name}: nothing is submitted for the new connection"
+            );
+            assert!(
+                el.executor.send_waiters[old as usize],
+                "{name}: the new connection's sender is not woken"
+            );
+            assert!(
+                el.driver
+                    .connections
+                    .get(old)
+                    .is_some_and(|c| !matches!(c.recv_mode, RecvMode::Closed)),
+                "{name}: the new connection stays open"
+            );
+        }
+    }
+
     /// `cancel()` of a connect in progress, on a slot an earlier connection
     /// was closed on, releases the slot: the earlier connection's
     /// `close_submitted` does not carry over to it.
@@ -6699,7 +6935,7 @@ mod tests {
     #[test]
     fn every_send_error_ends_the_connection() {
         type Setup = fn(&mut AsyncEventLoop<NoopHandler>, u32) -> UserData;
-        let cases: [(&str, Setup); 11] = [
+        let cases: [(&str, Setup); 14] = [
             ("Send", |el, ci| {
                 let g = el.driver.connections.generation(ci);
                 let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
@@ -6746,6 +6982,23 @@ mod tests {
             ("SendMsgZcRetry", |el, ci| {
                 let idx = alloc_zc_entry(el, ci);
                 UserData::encode(OpTag::SendMsgZcRetry, ci, idx as u32)
+            }),
+            ("SendRetry", |el, ci| {
+                let g = el.driver.connections.generation(ci);
+                let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                UserData::encode(
+                    OpTag::SendRetry,
+                    ci,
+                    UserData::send_pollout_payload(slot, false, g),
+                )
+            }),
+            ("SendMsgCoalescedRetry", |el, ci| {
+                let idx = alloc_coalesced_entry(el, ci);
+                UserData::encode(OpTag::SendMsgCoalescedRetry, ci, idx as u32)
+            }),
+            ("SendRecvBufsCoalescedRetry", |el, ci| {
+                let idx = alloc_recv_forward_entry(el, ci);
+                UserData::encode(OpTag::SendRecvBufsCoalescedRetry, ci, idx as u32)
             }),
             ("send_chain", |el, ci| {
                 el.driver.chain_table.start(ci, 1, 5);
