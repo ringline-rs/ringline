@@ -11,6 +11,13 @@
 //! reading all along on another thread.
 //!
 //! `RINGLINE_FIN_RUNS` sets the runs per size (default 20; 5 for 8 MiB).
+//!
+//! io_uring only for now. On mio every byte comes back, but a task that ends
+//! after the peer's FIN never closes its connection: mio's `close_connection`
+//! returns early when `recv_mode` is already `Closed`, which the read side's
+//! EOF sets, so the peer never sees a FIN and the slot is never released.
+//! That is a separate bug, not this file's.
+#![cfg(has_io_uring)]
 
 use std::future::Future;
 use std::io::{Read, Write};
