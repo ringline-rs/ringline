@@ -185,6 +185,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   other than the one that armed it, such as a later runtime's worker, no
   longer touches that worker's timer slot of the same index. Polled there,
   it could resolve early on that worker's timer; it now stays pending.
+- A stopped runtime's acceptor no longer takes a connection meant for a
+  socket opened after the shutdown. `ShutdownHandle::shutdown` closed the
+  listening descriptor while the acceptor thread could still use its number;
+  a listener opened next could get that number, and the acceptor then
+  accepted its connection and closed it. The acceptor now owns the listening
+  socket. `shutdown` waits, for up to a second, for the acceptor to close it,
+  so the port is free when `shutdown` returns.
 
 ## [0.6.12] - 2026-10-21
 
