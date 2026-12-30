@@ -160,6 +160,14 @@ pub(crate) struct ForwardWriteState {
     /// without room; sets the delay before the next resubmit, as
     /// `ConnSendState::send_wait_backoff` does for a connection's sends.
     pub(crate) wait_backoff: u8,
+    /// The `ForwardToFuture` that started this write was dropped before it
+    /// resolved. The write is cancelled and its CQE only releases the backing:
+    /// it is never resubmitted, and no POLLOUT is armed, because the caller may
+    /// have closed the sink since and its descriptor number may name another
+    /// file (RINGLINE-189). Kept in `forward_write` rather than retired, so a
+    /// next forward on the same connection, with the same generation, waits
+    /// for this CQE instead of taking it as its own.
+    pub(crate) abandoned: bool,
 }
 
 impl ForwardWriteState {
@@ -1024,6 +1032,7 @@ impl Driver {
                     total,
                     written: 0,
                     wait_backoff: 0,
+                    abandoned: false,
                     base_offset,
                     sink_fd,
                     is_file,
@@ -1041,7 +1050,7 @@ impl Driver {
     }
 
     /// Cancel a forward write, whichever of its requests is in flight.
-    fn cancel_forward_write(&mut self, conn_index: u32, write_gen: u32) {
+    pub(crate) fn cancel_forward_write(&mut self, conn_index: u32, write_gen: u32) {
         // The in-flight op is the write itself, its POLLOUT re-arm, or the
         // timeout before its resubmit; cancel all three user_data variants
         // (a non-matching one is a harmless ENOENT whose `Cancel` CQE is

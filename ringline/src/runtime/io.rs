@@ -3158,10 +3158,24 @@ impl Drop for ForwardToGuard {
     fn drop(&mut self) {
         let _ = try_with_state(|driver, _| {
             let idx = self.conn_index as usize;
-            if driver.connections.generation(self.conn_index) == self.generation
-                && driver.recv_fin_deferred[idx]
-                && driver.forward_recv_active[idx]
+            if driver.connections.generation(self.conn_index) != self.generation {
+                return;
+            }
+            // Dropped with a write in the kernel: cancel it, and mark it so its
+            // CQE does not resubmit or poll on a sink the caller may close as
+            // soon as this returns (RINGLINE-189). The backing stays until that
+            // CQE; so does a close, which waits for `forward_write` to clear.
+            if let Some(state) = driver.forward_write[idx].as_mut()
+                && !state.abandoned
             {
+                state.abandoned = true;
+                let write_gen = state.generation;
+                driver.cancel_forward_write(self.conn_index, write_gen);
+            }
+            // A completed write's result that this future never took is not
+            // the next forward's.
+            driver.forward_done[idx] = None;
+            if driver.recv_fin_deferred[idx] && driver.forward_recv_active[idx] {
                 driver.close_connection(self.conn_index);
             }
         });

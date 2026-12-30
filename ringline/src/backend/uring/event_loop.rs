@@ -2563,11 +2563,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Release the backing of the in-flight forward write, record an error for
     /// the `ForwardToFuture`, and wake it. A pinned bid returns to the ring.
     fn fail_forward_write(&mut self, conn_index: u32, errno: i32) {
-        if let Some(crate::backend::HeldRecvBuf::Pinned { bid, .. }) = self.driver.forward_write
-            [conn_index as usize]
-            .take()
-            .map(|s| s.backing)
-        {
+        let state = self.driver.forward_write[conn_index as usize].take();
+        let abandoned = state.as_ref().is_some_and(|s| s.abandoned);
+        if let Some(crate::backend::HeldRecvBuf::Pinned { bid, .. }) = state.map(|s| s.backing) {
             self.driver.pending_replenish.push(bid);
         }
         // On a closing connection this is the cancelled-write's (ECANCELED) CQE:
@@ -2577,7 +2575,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.try_finalize_close(conn_index);
             return;
         }
-        self.driver.forward_done[conn_index as usize] = Some(Err(errno));
+        // The future that started it was dropped: there is no one to tell.
+        // Wake the task, whose next forward may be parked behind this write.
+        if !abandoned {
+            self.driver.forward_done[conn_index as usize] = Some(Err(errno));
+        }
         self.executor.wake_recv(conn_index);
     }
 
@@ -2755,7 +2757,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // stop forwarding regardless of the result. Reclaim the backing (the CQE
         // means the kernel is done reading it) and drive the deferred close — do
         // not resubmit a short write, arm POLLOUT, or wake the doomed future.
-        let closing = self.driver.send_queues[conn_index as usize].close_pending;
+        let close_pending = self.driver.send_queues[conn_index as usize].close_pending;
+        // A write whose future was dropped stops the same way: the sink may be
+        // closed by now, so its descriptor must not be written to again.
+        let abandoned = self.driver.forward_write[conn_index as usize]
+            .as_ref()
+            .is_some_and(|s| s.abandoned);
+        let closing = close_pending || abandoned;
 
         if result > 0 {
             let n = result as u32;
@@ -2782,10 +2790,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if let crate::backend::HeldRecvBuf::Pinned { bid, .. } = state.backing {
                 self.driver.pending_replenish.push(bid);
             }
-            if closing {
+            if close_pending {
                 // The forward write was the last thing pinning this slot; its bid
                 // is now released, so continue the deferred close.
                 self.driver.try_finalize_close(conn_index);
+                return;
+            }
+            if abandoned {
+                // No future to resolve; a next forward may wait behind it.
+                self.executor.wake_recv(conn_index);
+                self.maybe_rearm_throttled_forward(conn_index);
                 return;
             }
             metrics::BYTES.add(metrics::bytes::SENT, total as u64);
@@ -2846,7 +2860,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // A closing connection cancelled its forward write; even if this POLLOUT
         // raced in writable, stop forwarding — reclaim the backing and finalize
         // the close rather than resubmitting onto a doomed connection.
-        if self.driver.send_queues[conn_index as usize].close_pending {
+        // The same for a write whose future was dropped: its sink may be closed.
+        let abandoned = self.driver.forward_write[conn_index as usize]
+            .as_ref()
+            .is_some_and(|s| s.abandoned);
+        if self.driver.send_queues[conn_index as usize].close_pending || abandoned {
             self.fail_forward_write(conn_index, libc::ECANCELED);
             return;
         }
@@ -6754,6 +6772,7 @@ mod tests {
                             total: 100,
                             written: 0,
                             wait_backoff: 0,
+                            abandoned: false,
                             base_offset: 0,
                             sink_fd: -1,
                             is_file: false,
