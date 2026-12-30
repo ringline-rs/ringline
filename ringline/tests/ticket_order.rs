@@ -76,7 +76,9 @@ fn fill(conn: &mut Connection) {
 #[derive(Debug)]
 struct Seen {
     /// Whether the waiting send was still waiting 50 ms after its first poll:
-    /// the fill stalled, so no queued send had returned its slots.
+    /// the fill and the queued sends behind it stalled, so no queued send had
+    /// returned its slots. The fill alone need not stall: on a host with
+    /// small socket buffers the queued sends' 128 KiB keeps the queue full.
     stalled: bool,
     /// The refusal of the plain send made while the bounded send waited.
     refused: String,
@@ -145,15 +147,16 @@ impl AsyncEventHandler for Sender {
             let first =
                 std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
             assert!(first.is_pending(), "the send waits for capacity");
-            // The tests' premise: the fill stalls with bytes left in ringline,
-            // so the queued sends keep their slots while the peer reads nothing.
+            // The tests' premise: the fill and the queued sends stall with
+            // bytes left in ringline, so the queued sends keep their slots
+            // while the peer reads nothing.
             ringline::sleep(Duration::from_millis(50)).await;
             let stalled = std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(waiting.as_mut().poll(cx).is_pending())
             })
             .await;
             if !stalled {
-                const NOT_STALLED: &str = "the fill did not stall";
+                const NOT_STALLED: &str = "the sends did not stall";
                 if first_byte == b'c' {
                     *CLOSED.lock().unwrap() = Some(NOT_STALLED.to_string());
                 } else {
@@ -253,7 +256,7 @@ fn a_plain_send_waits_its_turn_behind_a_waiting_bounded_send() {
     };
     assert!(
         seen.stalled,
-        "the fill did not stall: the queued sends returned their slots \
+        "the sends did not stall: the queued sends returned their slots \
          before the peer read"
     );
     assert_eq!(
