@@ -3,7 +3,7 @@
 use std::io;
 use std::io::Read;
 use std::net::SocketAddr;
-use std::os::fd::{FromRawFd, RawFd};
+use std::os::fd::{OwnedFd, RawFd};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +34,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     pub(crate) fn new(
         config: &Config,
         handler: A,
-        accept_rx: Option<crossbeam_channel::Receiver<(RawFd, SocketAddr)>>,
+        accept_rx: Option<crossbeam_channel::Receiver<(OwnedFd, SocketAddr)>>,
         eventfd: RawFd,
         wake_fd: crate::wakeup::WakeFd,
         shutdown_flag: Arc<AtomicBool>,
@@ -327,18 +327,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 Some(ref rx) => rx.try_recv().ok(),
                 None => None,
             };
-            let Some((raw_fd, peer_addr)) = item else {
+            // Dropping `fd` closes it, on every path below.
+            let Some((fd, peer_addr)) = item else {
                 break;
             };
 
             let conn_index = match self.driver.connections.allocate() {
                 Some(idx) => idx,
-                None => {
-                    unsafe {
-                        libc::close(raw_fd);
-                    }
-                    continue;
-                }
+                None => continue,
             };
 
             // Set peer address.
@@ -347,7 +343,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
 
             // Convert raw fd to mio TcpStream.
-            let std_stream = unsafe { std::net::TcpStream::from_raw_fd(raw_fd) };
+            let std_stream = std::net::TcpStream::from(fd);
             std_stream.set_nonblocking(true).ok();
             if self.driver.tcp_nodelay {
                 std_stream.set_nodelay(true).ok();
