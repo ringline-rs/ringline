@@ -51,9 +51,8 @@
 //!   so the backend keeps it. A following `Recv` reports it after any
 //!   bytes received before the error, and a `Send` or `SendV` that then
 //!   fails with `EPIPE` reports it instead and leaves it kept. A `Recv` or
-//!   `Hangup` on a descriptor
-//!   with a stored error makes its call even when the readable flag is
-//!   clear.
+//!   `Hangup` on a descriptor with a stored error makes its call even when
+//!   the readable flag is clear.
 //! - `Connect` calls `connect(2)` and, when it is in progress, reads
 //!   `SO_ERROR` once the socket is writable. There is no connect timeout;
 //!   a caller that wants a timeout submits `Close`.
@@ -297,7 +296,8 @@ struct Slot {
     /// A socket error read by a `Hangup` peek or a `Writable` probe, which
     /// the read may have cleared (`SO_ERROR` always, a peek on Linux); a
     /// following `Recv` reports it after any bytes received before the
-    /// error.
+    /// error, and a `Send` or `SendV` that fails with `EPIPE` reports it and
+    /// leaves it.
     pending_error: Option<i32>,
     /// `connect(2)` returned `EINPROGRESS`; the result is read on writable.
     connecting: bool,

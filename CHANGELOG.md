@@ -2569,11 +2569,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- On the mio backend, a send waiting for room when the peer resets the
-  connection, or when the kernel times it out, fails with that error
-  (`ECONNRESET`, `ETIMEDOUT`), and so does the reader. Both failed with
-  `EPIPE` when the backend's hangup check had read the socket's error first.
-  The io_uring drivers already reported it.
+- On the mio backend, a send that fails with `EPIPE` after the backend's
+  hangup check has read the socket's error now reports that error
+  (`ECONNRESET` for a peer's reset, `ETIMEDOUT` when the kernel times the
+  connection out), and so does a read made after it. Both reported `EPIPE`
+  before. On io_uring both already reported the socket's error. On either
+  backend a send can still fail with `EPIPE` when a read that was already
+  waiting took the error.
 - bench-client's closed-loop `ops/s`, `total_ops` and latency samples now
   count exactly the operations that complete in the measured window
   (RINGLINE-158). Each connection task added its count to the total in
