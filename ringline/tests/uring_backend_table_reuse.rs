@@ -38,7 +38,8 @@ const CLOSE_DEADLINE: Duration = Duration::from_secs(10);
 
 static ADDR: Mutex<Option<SocketAddr>> = Mutex::new(None);
 static DONE: AtomicBool = AtomicBool::new(false);
-/// The first round's failure, or the second round's connect errors.
+/// A failure before the second round (a first-round connect, or closes that
+/// did not free the table), or the second round's connect errors.
 static OUTCOME: Mutex<Option<Result<Vec<String>, String>>> = Mutex::new(None);
 
 struct Reconnector;
@@ -199,6 +200,6 @@ fn connections_that_replace_closing_ones_all_register() {
         .unwrap()
         .take()
         .expect("an outcome")
-        .expect("the first round connected");
+        .unwrap_or_else(|e| panic!("{e}"));
     assert!(errors.is_empty(), "connects refused: {errors:?}");
 }
