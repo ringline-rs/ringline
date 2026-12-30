@@ -2,11 +2,17 @@
 //! connection only in its worker's fixed file table, which is no larger
 //! than the soft `RLIMIT_NOFILE`. This test starts with a low soft limit, so
 //! launch raises it only to what it requires, opens `max_connections`
-//! connections, drops them all, and connects as many again after a 1 ms
-//! sleep: every connect succeeds. The driver frees a closed connection's
-//! slot when it submits the `Close`, after the task pass that dropped it,
-//! and the table entry is free once that `Close` completes, in the next
-//! wait.
+//! connections, drops them all, waits until the table holds none of them,
+//! and connects as many again: every connect succeeds.
+//!
+//! The driver frees a closed connection's slot when it submits the `Close`,
+//! and the table entry is free once that `Close` completes. Until then a
+//! connect can be refused with `EMFILE` (the "File table" section of
+//! `ringline::connect`'s docs), so the test waits for the condition it needs,
+//! with a bound, rather than for a fixed time: a 1 ms sleep was not
+//! enough on a loaded host, where 88 of the 128 entries were still held when
+//! it ended (RINGLINE-173). The table's entries are read from the ring's
+//! `/proc/self/fdinfo`.
 //!
 //! In its own test binary: it lowers the soft `RLIMIT_NOFILE`.
 #![cfg(uring_engine_only)]
@@ -27,9 +33,14 @@ const MAX_CONNECTIONS: usize = 128;
 /// Below what launch requires, so launch raises it.
 const SOFT: u64 = 100;
 
+/// How many 1 ms sleeps the dropped connections' `Close`s may take. The worker
+/// handles completions in each, so host load does not use them up.
+const MAX_CLOSE_WAITS: u32 = 100;
+
 static ADDR: Mutex<Option<SocketAddr>> = Mutex::new(None);
 static DONE: AtomicBool = AtomicBool::new(false);
-/// The first round's failure, or the second round's connect errors.
+/// A failure before the second round (a first-round connect, or closes that
+/// did not free the table), or the second round's connect errors.
 static OUTCOME: Mutex<Option<Result<Vec<String>, String>>> = Mutex::new(None);
 
 struct Reconnector;
@@ -57,10 +68,36 @@ impl AsyncEventHandler for Reconnector {
             // Let the worker wait with every connection idle, so each has a
             // receive-side operation in the ring that its `Close` must end.
             ringline::sleep(Duration::from_millis(50)).await;
+            let listed = table_files();
+            if listed != MAX_CONNECTIONS {
+                *OUTCOME.lock().unwrap() = Some(Err(format!(
+                    "fdinfo lists {listed} files with {MAX_CONNECTIONS} connections open"
+                )));
+                DONE.store(true, Ordering::SeqCst);
+                let _ = ringline::request_shutdown();
+                return;
+            }
             drop(conns);
-            // One wait later the dropped connections' slots are free.
+            // Wait until every dropped connection's `Close` has removed its
+            // socket from the table.
+            let mut waits = 0;
+            loop {
+                let held = table_files();
+                if held == 0 {
+                    break;
+                }
+                if waits == MAX_CLOSE_WAITS {
+                    *OUTCOME.lock().unwrap() = Some(Err(format!(
+                        "the table still holds {held} files {waits} waits after the drop"
+                    )));
+                    DONE.store(true, Ordering::SeqCst);
+                    let _ = ringline::request_shutdown();
+                    return;
+                }
+                ringline::sleep(Duration::from_millis(1)).await;
+                waits += 1;
+            }
             // Every connect is submitted in this one poll.
-            ringline::sleep(Duration::from_millis(1)).await;
             let results = futures_util::future::join_all(
                 (0..MAX_CONNECTIONS).map(|_| async move { ringline::connect(addr).await }),
             )
@@ -80,6 +117,43 @@ impl AsyncEventHandler for Reconnector {
     fn create_for_worker(_id: usize) -> Self {
         Reconnector
     }
+}
+
+/// The files in the fixed file tables of this process's rings, read from
+/// each ring's `/proc/self/fdinfo`: the lines between `UserFiles:` and
+/// `UserBufs:`. Linux 6.17 and 7.2 print a line for each entry that holds a
+/// file; 6.8 and 6.12 print one for every entry, `<none>` for a free one.
+/// The listing is missing while another thread is changing the ring's table,
+/// so the worker's own task reads it.
+fn table_files() -> usize {
+    let mut held = 0;
+    let mut rings = 0;
+    for entry in std::fs::read_dir("/proc/self/fd").expect("read /proc/self/fd") {
+        let entry = entry.expect("a /proc/self/fd entry");
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        if !target.to_string_lossy().contains("io_uring") {
+            continue;
+        }
+        let path = format!("/proc/self/fdinfo/{}", entry.file_name().to_string_lossy());
+        // The descriptor can close after `read_dir` listed it.
+        let Ok(info) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let mut lines = info.lines().skip_while(|l| !l.starts_with("UserFiles:"));
+        assert!(
+            lines.next().is_some(),
+            "no UserFiles: line in {path}:\n{info}"
+        );
+        rings += 1;
+        held += lines
+            .take_while(|l| !l.starts_with("UserBufs:"))
+            .filter(|l| !l.ends_with("<none>"))
+            .count();
+    }
+    assert!(rings > 0, "no io_uring descriptor in /proc/self/fd");
+    held
 }
 
 #[test]
@@ -137,6 +211,6 @@ fn connections_that_replace_closing_ones_all_register() {
         .unwrap()
         .take()
         .expect("an outcome")
-        .expect("the first round connected");
+        .unwrap_or_else(|e| panic!("{e}"));
     assert!(errors.is_empty(), "connects refused: {errors:?}");
 }
