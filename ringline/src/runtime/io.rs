@@ -1114,6 +1114,14 @@ impl ConnCtx {
     /// The same holds for a second forward after one whose end closed the
     /// connection.
     ///
+    /// # Dropping the future
+    ///
+    /// A forward dropped before it resolves (a timeout, say) cancels its write
+    /// to the sink, which is then never resubmitted: the sink may be closed as
+    /// soon as the future is gone. Some of the bytes may have reached the sink
+    /// and the rest are not sent; the stream is out of step after that, so
+    /// close the connection.
+    ///
     /// # Sink ownership
     ///
     /// [`SinkFd`] borrows the target descriptor for the forward's lifetime (it is
