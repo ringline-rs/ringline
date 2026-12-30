@@ -50,6 +50,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring: a zero-copy send that gets `-EAGAIN` waits for room and sends
+  the rest. After the peer shuts down its write half and keeps reading, the
+  kernel returns `-EAGAIN` to a large guarded send whose rest does not fit
+  in the socket buffer; the runtime took that as a send error and closed
+  the connection, so the peer got a truncated reply (3.9 MB of a 6 MB
+  send). The send now waits for `POLLOUT` and is resubmitted from where it
+  stopped, as copied sends already were. After a half-close the poll
+  reports the peer's shutdown at once and not room, so the resubmit then
+  waits 1 ms, doubling to 64 ms while that repeats, rather than spin; a
+  send that makes progress starts again at 1 ms.
+- io_uring: closing a connection after `ConnCtx::cancel()` closes it.
+  `cancel()` marks the receive side closed without starting a close, and the
+  close took that mark for a close already under way and did nothing, so a
+  connection whose task cancelled and then closed it, returned, or hit a send
+  error stayed open, its slot and descriptor never released and its peer
+  never told.
 - io_uring: a zero-copy send that fails with `-ENOMEM` is sent with plain
   `sendmsg`s. From Linux 6.15 a `SendMsgZc` from unregistered memory is
   charged to `RLIMIT_MEMLOCK` while it is in flight, and fails with

@@ -551,7 +551,12 @@ impl<'a> DriverCtx<'a> {
             // re-running would queue a duplicate close_notify and, after the
             // first finalize cleared close_pending, submit a duplicate Close
             // SQE. Same guard as close_connection and the mio ctx close.
-            if matches!(conn_state.recv_mode, crate::connection::RecvMode::Closed) {
+            // `cancel()` marks the receive side closed without starting a
+            // close, so the mark alone does not mean a close is pending.
+            let state = &self.send_queues[conn.index as usize];
+            if matches!(conn_state.recv_mode, crate::connection::RecvMode::Closed)
+                && (state.close_pending || state.close_submitted)
+            {
                 return;
             }
             conn_state.recv_mode = crate::connection::RecvMode::Closed;

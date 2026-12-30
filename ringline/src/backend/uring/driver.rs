@@ -1020,8 +1020,15 @@ impl Driver {
 
     pub(crate) fn close_connection(&mut self, conn_index: u32) {
         if let Some(conn) = self.connections.get_mut(conn_index) {
-            if matches!(conn.recv_mode, RecvMode::Closed) {
-                return; // already closing — avoid double Close SQE
+            // Already closing — avoid a double Close SQE. `RecvMode::Closed`
+            // alone is not enough: `cancel()` sets it without starting a
+            // close, and returning then left the connection open for good,
+            // its slot and descriptor leaked (RINGLINE-180).
+            let state = &self.send_queues[conn_index as usize];
+            if matches!(conn.recv_mode, RecvMode::Closed)
+                && (state.close_pending || state.close_submitted)
+            {
+                return;
             }
             conn.recv_mode = RecvMode::Closed;
         } else {
