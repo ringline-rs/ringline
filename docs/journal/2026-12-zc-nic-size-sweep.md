@@ -1,6 +1,6 @@
 # From which send size does keeping zero-copy cost less CPU on a NIC?
 
-- **Status:** open — submitted, results pending
+- **Status:** closed — prediction refuted; default kept
 - **Span:** Dec 2026 · RINGLINE-192 · probe change, spec and report script in
   `experiments/zc-capture-probe.rs` / `experiments/zc-nic-size-sweep.toml` /
   `experiments/zc-nic-64k-confirm-report.py` · SystemsLab context
@@ -85,8 +85,9 @@ any run, and its submission (`01a2c7ef-9e3b-710c-f3d8-1f49d2919254`) was
 cancelled while queued. Its gate counted held guards and refusals over the
 whole run, including the unpaced first second, so a size that passed the
 limit there would have failed every rung alike; its preflight runs were 6 s,
-shorter than the time the held level took to settle at 64 KiB in
-RINGLINE-169 (preflight peak 1,027, full runs 2,991); and it could drop only
+shorter than the full runs, and RINGLINE-169's 64 KiB `off` peaks were
+higher in its full runs than in its preflight (1,027 in the preflight, up to
+2,991 in the full runs; only peaks were measured); and it could drop only
 16 KiB. The corrected rules were written into the context description before
 the second submission.
 
@@ -95,5 +96,57 @@ Expected time: about 15.4 s per run, 152 to 168 runs (39 to 43 min), about
 
 ## Result
 
-Pending: experiment `01a2c820-e922-71fa-c852-13aaa80d70e2` was submitted on
-2026-12-30 and has not finished.
+Experiment `01a2c820-e922-71fa-c852-13aaa80d70e2`: `success`, 160 runs (16
+preflight, 16 control, 128 NIC), none rejected. The log spans 21:55–22:37 UTC
+on both hosts, about 1.4 host-hours. The report
+(`python3 experiments/zc-nic-64k-confirm-report.py --spec
+experiments/zc-nic-size-sweep.toml run.log`) exited 0. The full numbers are in
+the autobahn doc `experiments/ringline-192-zc-nic-size-sweep`.
+
+Every result below holds for slot 66560 B, slab 65535, hold cap off,
+1.2 GB/s, 1 worker, 8 connections, and 8 rounds × 4 runs per size:
+
+- **Ladder:** 1.8 GB/s failed at 16 KiB, where `off` held up to 51,566 guards
+  in the window, more than half the slab. 1.2 GB/s passed for every size, so
+  no size was dropped.
+- **Control** (loopback, 16 KiB, 4 rounds): passed. `on` used 400.5 ms/GB
+  (70.8%) less process CPU than `off`, floor 27.6, and ran 41.6% faster.
+- **Process CPU per GB, NIC** (median of the per-round on − off; positive means
+  `off` used less):
+
+  | size | diff | % of on | floor | claim |
+  |---|---|---|---|---|
+  | 64 KiB | +30.3 ms/GB | 7.2% | 38.4 | Indeterminate |
+  | 48 KiB | +48.2 | 10.2% | 19.7 | Significant |
+  | 32 KiB | +59.1 | 9.7% | 11.8 | Significant |
+  | 16 KiB | +28.6 | 3.8% | 12.4 | Significant |
+
+  At 64 KiB all 8 per-round diffs were positive, but the median is within the
+  floor.
+- **Sending-guest CPU:** Significant in `off`'s favour at every size.
+  Receiving-guest CPU and throughput: Indeterminate at every size.
+- **Pacer wake-ups per GB:** Indeterminate at every size. Voluntary context
+  switches per GB are higher in `off` at 64, 48 and 16 KiB.
+- **Refusals:** no `off` run was refused in the window, and no window peak
+  passed 32,767. The peaks were up to 954, 6,224, 25,605 and 3,325 held guards
+  for 64, 48, 32 and 16 KiB. The unpaced first 500 ms filled the slab
+  (65,536) in 14 of 16 16 KiB `off` runs, with up to 491 refusals, all before
+  the window. In most `off` runs the held level stays flat (at most 24 in both
+  halves of the window) and does not rise at the end.
+- **Prediction: refuted.** P1 failed (64 KiB is Indeterminate), and so did P3:
+  the 64→48 KiB step reverses by 3.0 points, which is within the two floors
+  (13.3 points), so it is noise. Only the 32→16 KiB step exceeds its floors,
+  where the saving falls.
+- **Differs from RINGLINE-169:** that experiment measured a 64 KiB saving of
+  71.7 ms/GB (17.6%) at 1.8 GB/s with a hold cap of 16. Here it is
+  30.3 ms/GB (7.2%) at 1.2 GB/s with the cap off. The cause is open: rate,
+  cap and pacer start all differ.
+
+**Recommendation: keep the default.** The 4–10% process CPU saving at 16 to
+48 KiB needs a slab of thousands to tens of thousands of entries. The default
+is 512 with a cap of 16, and an unpaced start fills even 65,535 at 16 KiB.
+ringline cannot tell a NIC connection from loopback, and over loopback `off`
+costs 71% more CPU. At the default 16448-byte slot, 32 to 64 KiB guard sends
+stay zero-copy anyway. A 16 KiB guard send fits that slot, so the fallback
+does act on it there, but the 16 KiB row was measured with a 65535 slab and
+the cap off, not the defaults.
