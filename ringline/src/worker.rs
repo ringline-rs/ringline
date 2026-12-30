@@ -655,9 +655,9 @@ impl RinglineBuilder {
         crate::metrics::init_metadata();
 
         // Create per-worker channels and wake fds. `worker_wake_handles`
-        // (Arc-based) is what `ShutdownHandle` keeps and what
+        // (Arc-based) is what `ShutdownHandle` and the acceptor keep and what
         // `worker_wake_handle()` hands out to users; `worker_wake_fds`
-        // (Copy) is what the acceptor and internal request structs use on
+        // (Copy) is what the workers and internal request structs use on
         // hot paths.
         let mut worker_txs = Vec::with_capacity(num_threads);
         let mut worker_rxs = Vec::with_capacity(num_threads);

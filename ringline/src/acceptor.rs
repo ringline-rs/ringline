@@ -266,7 +266,11 @@ fn wait_readable(listen_fd: RawFd, stopping: &impl Fn() -> bool) -> bool {
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::EINTR) {
-                // Let accept report it.
+                // `poll` could not wait. Pause, so that a repeated failure
+                // does not spin, then let `accept` try.
+                std::thread::sleep(std::time::Duration::from_millis(
+                    STOP_CHECK_INTERVAL_MS as u64,
+                ));
                 return true;
             }
         }
