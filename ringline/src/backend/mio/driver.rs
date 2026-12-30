@@ -311,23 +311,27 @@ impl Driver {
         }
     }
 
-    /// Close and clean up a connection.
+    /// Request teardown of a connection.
+    ///
+    /// Teardown (socket, buffers, executor state, slot release) happens in
+    /// the event loop's `drain_pending_closes`, which has Executor access.
+    /// `close_pending` makes this idempotent until `finish_close` releases
+    /// the slot. `RecvMode::Closed` alone does not mean a close was
+    /// requested: a peer's FIN or a read error sets it too, and treating it
+    /// as "already closing" left the socket open and the slot never
+    /// released once the peer had closed first.
     pub(crate) fn close_connection(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
 
-        // Check that the connection is active and not already closing.
         if let Some(conn) = self.connections.get_mut(conn_index) {
-            if matches!(conn.recv_mode, RecvMode::Closed) {
+            if self.send_queues[idx].close_pending {
                 return; // already closing
             }
             conn.recv_mode = RecvMode::Closed;
         } else {
             return;
         }
-        let _ = idx;
-        // Teardown (socket, buffers, executor state, slot release) happens
-        // in the event loop's drain_pending_closes, which has Executor
-        // access. Marking Closed above makes this idempotent.
+        self.send_queues[idx].close_pending = true;
         self.pending_closes.push(conn_index);
     }
 
@@ -392,6 +396,7 @@ impl Driver {
 
         self.send_queues[idx].queue.clear();
         self.send_queues[idx].in_flight = false;
+        self.send_queues[idx].close_pending = false;
 
         if self.connections.get(conn_index).is_some() {
             self.connections.release(conn_index);

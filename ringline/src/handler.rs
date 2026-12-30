@@ -35,7 +35,11 @@ pub(crate) struct ConnSendState {
     /// in-flight slot, then fires the close from
     /// `try_finalize_close`. Without the deferral, queued bytes were
     /// silently truncated when the fd closed.
-    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    ///
+    /// mio: set by the driver's `close_connection` and the `DriverCtx`
+    /// close when teardown is requested, cleared by `finish_close` when
+    /// the slot is released. It, not `RecvMode::Closed` (which a peer's
+    /// FIN also sets), is what makes a second close a no-op.
     pub close_pending: bool,
     /// Whether the Close SQE for the current occupant has been submitted
     /// (deferred close finalized, or force-finalized). From this point any
@@ -2121,13 +2125,17 @@ impl<'a> DriverCtx<'a> {
             if cs.generation != conn.generation {
                 return;
             }
-            if matches!(cs.recv_mode, crate::connection::RecvMode::Closed) {
+            // `close_pending`, not `RecvMode::Closed`: a peer's FIN or a
+            // read error sets `Closed` too, and the connection must still
+            // be torn down when its task closes it.
+            if self.send_queues[conn.index as usize].close_pending {
                 return;
             }
             cs.recv_mode = crate::connection::RecvMode::Closed;
         } else {
             return;
         }
+        self.send_queues[conn.index as usize].close_pending = true;
         self.pending_closes.push(conn.index);
     }
 

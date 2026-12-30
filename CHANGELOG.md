@@ -50,6 +50,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- mio: a connection whose peer closed first (a FIN, or a read error such as
+  a reset) is now torn down when its task returns or closes it. The close
+  read the receive side's closed state, which the peer's FIN or the read
+  error had already set, as a close already in progress and did nothing:
+  the socket stayed open, so a peer that had only shut down its write half
+  never saw the end of the stream, and the slot was never released, so once
+  `max_connections` such connections had piled up no new connection was
+  served. A close now returns early only when a close has already been
+  requested. Backport of the core of #370 (issue #368); the rest of that
+  change (closing on the FIN itself, and deferring teardown until queued
+  sends drain) is not part of this line.
+
 - io_uring: a zero-copy send that fails with `-ENOMEM` is sent with plain
   `sendmsg`s. From Linux 6.15 a `SendMsgZc` from unregistered memory is
   charged to `RLIMIT_MEMLOCK` while it is in flight, and fails with
