@@ -505,7 +505,7 @@ fn abort_closes_a_unix_connection() {
                 conn.abort();
                 let seen = Seen {
                     aborted_at: Some(Instant::now()),
-                    queued: Some(kind(queued.await)),
+                    queued: Some(stalled_kind(queued.await)),
                     late: Some(kind(conn.send(b"late"))),
                     ..Seen::default()
                 };
