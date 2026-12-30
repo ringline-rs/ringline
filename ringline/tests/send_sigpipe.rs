@@ -3,7 +3,8 @@
 //!
 //! The client connects and closes at once. The handler reads to EOF, sends one
 //! byte and waits for it, so the closed peer answers with a reset, then sends
-//! again: that send reaches the socket, which refuses it. On macOS the
+//! again until a send fails (the reset can be late; see [`SendToResetPeer`]):
+//! that send reaches the socket, which refuses it. On macOS the
 //! refusal is `EPIPE`, the case that raises SIGPIPE, and the test asserts
 //! it. On Linux the socket can refuse with `ECONNRESET` instead, which
 //! raises no signal, so there the test checks only that the send fails and
@@ -53,8 +54,27 @@ fn record(result: std::io::Result<u32>) {
     *OUTCOME.lock().unwrap() = Some(outcome);
 }
 
-/// Reads to EOF, sends once so the peer answers with a reset, then sends
-/// again.
+/// How long the handler keeps sending for the reset to arrive. A reset lost
+/// on loopback comes back only when the server retransmits the unacknowledged
+/// byte, and the peer answers it with another reset.
+const RESET_BOUND: Duration = Duration::from_secs(10);
+
+/// How long the handler waits between sends while the reset has not
+/// arrived.
+const SEND_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Reads to EOF, then sends a byte at a time until a send fails, for at most
+/// [`RESET_BOUND`].
+///
+/// The first byte draws the peer's reset. It usually arrives before that
+/// send completes, so the second send is refused. A send that the socket
+/// accepts because the reset has not arrived yet is not refused and returns
+/// `Ok`; that happens when loopback drops a packet under load, as Linux's
+/// per-CPU backlog does when it is full (RINGLINE-185: with 25% loss injected
+/// on loopback, the client's RST was dropped, the kernel took the next byte,
+/// and the reset arrived 835 ms later, answering the retransmission). So the
+/// handler sends again rather than waiting a fixed time; the send the socket
+/// refuses must fail.
 struct SendToResetPeer;
 
 impl AsyncEventHandler for SendToResetPeer {
@@ -65,22 +85,18 @@ impl AsyncEventHandler for SendToResetPeer {
                 .await
                 > 0
             {}
-            // The peer has closed; this byte draws its reset.
-            let first = match conn.send(b"x") {
-                Ok(done) => done.await,
-                Err(e) => Err(e),
-            };
-            if first.is_err() {
-                record(first);
-                return;
+            let deadline = Instant::now() + RESET_BOUND;
+            loop {
+                let result = match conn.send(b"x") {
+                    Ok(done) => done.await,
+                    Err(e) => Err(e),
+                };
+                if result.is_err() || Instant::now() >= deadline {
+                    record(result);
+                    return;
+                }
+                ringline::sleep(SEND_INTERVAL).await;
             }
-            // Let the reset arrive before the next send reaches the socket.
-            ringline::sleep(Duration::from_millis(100)).await;
-            let result = match conn.send(b"y") {
-                Ok(done) => done.await,
-                Err(e) => Err(e),
-            };
-            record(result);
         }
     }
 
@@ -90,7 +106,7 @@ impl AsyncEventHandler for SendToResetPeer {
 }
 
 fn wait_for_outcome() -> String {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + RESET_BOUND + Duration::from_secs(20);
     loop {
         if let Some(o) = OUTCOME.lock().unwrap().take() {
             return o;
