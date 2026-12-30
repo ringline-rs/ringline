@@ -603,6 +603,25 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
                         // Wake recv waiter if data accumulated during handshake.
                         self.executor.wake_recv(conn_index);
+
+                        // The bytes that completed the handshake may also
+                        // have held the peer's close_notify, which this
+                        // result does not report. End the receive side, or a
+                        // task reading to the end waits for a FIN the peer
+                        // may send only after the reply. No close is
+                        // requested: the new task has not run yet.
+                        let peer_closed = self
+                            .driver
+                            .tls_table
+                            .as_mut()
+                            .and_then(|t| t.get_mut(conn_index))
+                            .is_some_and(|tc| tc.peer_sent_close_notify);
+                        if peer_closed {
+                            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                                cs.recv_mode = RecvMode::Closed;
+                            }
+                            break;
+                        }
                     }
                     crate::tls::TlsRecvResult::Ok => {
                         self.executor.wake_recv(conn_index);
@@ -949,9 +968,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// An entry whose `pending_sends` is still non-empty (and whose stream
     /// is still open) stays for a later pass: `flush_all_pending_sends`
     /// keeps writable interest registered for it, and the writable event
-    /// brings the loop back here. `finish_close` flushes only once,
-    /// without blocking, so tearing down at once cut off a response the
-    /// task had queued before returning. A write error clears
+    /// brings the loop back here. Flushing only once, without blocking, and
+    /// then tearing down cut off a response the task had queued before
+    /// returning. A write error clears
     /// `pending_sends` (`fail_connection_on_send_error`), which ends the
     /// deferral; a peer that stops reading holds the slot until the write
     /// errors (or `tcp_user_timeout`, when set, expires).
@@ -968,6 +987,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.driver.send_queues[idx].close_pending,
                 "pending_closes entry {conn_index} without close_pending"
             );
+            // Try the socket here, whatever `writable` says. The flush pass
+            // skips a socket not yet reported writable, which on a new
+            // connection is the case for its first reply: if this pass is
+            // the last before shutdown, no later one would send it. It also
+            // means the wait does not depend on a writable event: the loop
+            // passes here at least once per poll timeout.
+            if let Err(e) = self.driver.flush_sends(conn_index) {
+                self.fail_connection_on_send_error(conn_index, e);
+            }
             let sends_drained =
                 self.driver.pending_sends[idx].is_empty() || self.driver.tcp_streams[idx].is_none();
             if !sends_drained {

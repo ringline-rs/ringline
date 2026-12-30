@@ -290,6 +290,23 @@ fn queued_reply_survives_the_task_returning() {
 #[cfg(not(has_io_uring))]
 #[test]
 fn tls_request_with_close_notify_gets_the_reply() {
+    tls_close_notify_round_trip(false);
+}
+
+/// The same, with the request and close_notify in one write with the
+/// client's last handshake message, so that the server reads them while it
+/// completes the handshake.
+#[cfg(not(has_io_uring))]
+#[test]
+fn tls_request_with_close_notify_and_handshake_end_gets_the_reply() {
+    tls_close_notify_round_trip(true);
+}
+
+/// `with_handshake`: send the request and close_notify together with the
+/// client's last handshake message. Otherwise send them once the server has
+/// completed the handshake.
+#[cfg(not(has_io_uring))]
+fn tls_close_notify_round_trip(with_handshake: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
@@ -320,10 +337,24 @@ fn tls_request_with_close_notify_gets_the_reply() {
         .unwrap();
     let mut tls =
         rustls::ClientConnection::new(client.into(), "localhost".try_into().unwrap()).unwrap();
-    while tls.is_handshaking() || tls.wants_write() {
-        tls.complete_io(&mut sock).expect("handshake");
+    while tls.is_handshaking() {
+        if tls.wants_write() {
+            tls.write_tls(&mut sock).expect("handshake write");
+        } else {
+            assert_ne!(tls.read_tls(&mut sock).expect("handshake read"), 0);
+            tls.process_new_packets().expect("handshake");
+        }
     }
-    // One write, so the server reads both records in one pass.
+    if !with_handshake {
+        while tls.wants_write() {
+            tls.write_tls(&mut sock).expect("handshake write");
+        }
+        // The server sends its session tickets when it has completed the
+        // handshake, so what follows is not read together with its end.
+        assert_ne!(tls.read_tls(&mut sock).expect("session tickets"), 0);
+        tls.process_new_packets().expect("session tickets");
+    }
+    // One write, so the server reads all of it in one pass.
     tls.writer().write_all(b"hello").unwrap();
     tls.send_close_notify();
     let mut records = Vec::new();
@@ -333,6 +364,56 @@ fn tls_request_with_close_notify_gets_the_reply() {
     sock.write_all(&records).expect("write");
     let mut reply = Vec::new();
     let end = rustls::Stream::new(&mut tls, &mut sock).read_to_end(&mut reply);
+
+    runtime.shutdown();
+    for h in handles {
+        h.join().expect("worker panicked").expect("worker failed");
+    }
+    assert_eq!(reply, REPLY, "end of stream: {end:?}");
+}
+
+/// Replies to its first request, asks the runtime to shut down and returns.
+struct ReplyThenShutdown;
+
+impl AsyncEventHandler for ReplyThenShutdown {
+    fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async move {
+            conn.with_data(|d| ParseResult::Consumed(d.len())).await;
+            conn.send_nowait(REPLY).expect("send");
+            conn.request_shutdown();
+        }
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        ReplyThenShutdown
+    }
+}
+
+/// The first reply on a connection reaches the peer when the worker shuts
+/// down in the same loop pass: the close tries the socket before it waits.
+#[test]
+fn reply_before_a_shutdown_is_delivered() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .sq_entries(64)
+        .recv_buffer(16, 1024)
+        .max_connections(MAX_CONNECTIONS)
+        .send_pool(16, 16384)
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<ReplyThenShutdown>()
+        .expect("launch");
+    let mut client = TcpStream::connect(runtime.bound_addr().unwrap()).expect("connect");
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    client.write_all(b"hello").expect("write");
+    let mut reply = Vec::new();
+    let end = client.read_to_end(&mut reply);
 
     runtime.shutdown();
     for h in handles {
