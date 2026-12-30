@@ -8,12 +8,15 @@
 //! answer, and keeps the window shut (`WindowHooks::before_open`) until it
 //! holds such a request on every connection. Once the window is open
 //! (`WindowHooks::opened`), it answers `window_answers(i)` requests, fewer
-//! than 256, after which even connections are closed and odd ones are held
-//! open with a request unanswered. So the operations completed in the window
-//! number exactly the sum of `window_answers(i)`, however slowly the host
-//! runs the warmup (RINGLINE-174).
+//! than 256, and reads the request the client sends once it has completed
+//! the last of them. Even connections are then closed and odd ones held open
+//! with that request unanswered. The window is held open
+//! (`WindowHooks::before_close`) until the server has read such a request on
+//! every connection. So the operations completed in the window number
+//! exactly the sum of `window_answers(i)`, however slowly the host runs
+//! either phase (RINGLINE-174).
 //!
-//! The test does not cover the window's end: every answer has gone out well
+//! The test does not cover the window's end: every answer has completed
 //! before it, so it still passes with `measure.store(false, ..)` removed from
 //! `run_bench_ringline`.
 
@@ -31,9 +34,10 @@ const MSG: usize = 64;
 const WARM: u64 = 37;
 const WARMUP: Duration = Duration::from_secs(1);
 const DURATION: Duration = Duration::from_secs(2);
-/// How long `before_open` waits for every connection to finish its warmup
-/// before it lets the window open anyway, which then fails the test.
-const WARMUP_BOUND: Duration = Duration::from_secs(60);
+/// How long `before_open` waits for every connection to finish its warmup,
+/// and `before_close` for every connection to finish its window answers,
+/// before letting the window open or close anyway, which fails the test.
+const PHASE_BOUND: Duration = Duration::from_secs(60);
 
 /// Answers in the window for the connection whose first request was `i`th.
 fn window_answers(i: usize) -> u64 {
@@ -48,6 +52,9 @@ struct Shared {
     warm_done: AtomicUsize,
     /// Set by `WindowHooks::opened`.
     open: AtomicBool,
+    /// Connections whose client completed every window answer: the server
+    /// read a request from it, sent after the last one.
+    window_done: AtomicUsize,
     /// Answers sent in the window, over every connection.
     window_sent: AtomicU64,
     /// Set when the run is over; held connections are then dropped.
@@ -85,6 +92,11 @@ fn serve(mut s: TcpStream, shared: Arc<Shared>) {
         }
         shared.window_sent.fetch_add(1, Ordering::Relaxed);
     }
+    // Sent only after the client completed the last window answer.
+    if s.read_exact(&mut buf).is_err() {
+        return;
+    }
+    shared.window_done.fetch_add(1, Ordering::SeqCst);
     if i % 2 == 1 {
         while !shared.done.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
@@ -96,13 +108,14 @@ fn serve(mut s: TcpStream, shared: Arc<Shared>) {
 /// arrived, which is a client runtime that did not launch (ring setup can
 /// fail with `ENOMEM` while other processes hold the user's
 /// `RLIMIT_MEMLOCK`).
-fn run_once() -> Option<(ringline_bench::stats::BenchResult, usize, u64)> {
+fn run_once() -> Option<(ringline_bench::stats::BenchResult, usize, usize, u64)> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let shared = Arc::new(Shared {
         next_index: AtomicUsize::new(0),
         warm_done: AtomicUsize::new(0),
         open: AtomicBool::new(false),
+        window_done: AtomicUsize::new(0),
         window_sent: AtomicU64::new(0),
         done: AtomicBool::new(false),
     });
@@ -120,13 +133,15 @@ fn run_once() -> Option<(ringline_bench::stats::BenchResult, usize, u64)> {
         })
     };
 
-    let before_open = || {
-        let bound = Instant::now() + WARMUP_BOUND;
-        while shared.warm_done.load(Ordering::SeqCst) < CONNS && Instant::now() < bound {
+    let wait_for_all = |count: &AtomicUsize| {
+        let bound = Instant::now() + PHASE_BOUND;
+        while count.load(Ordering::SeqCst) < CONNS && Instant::now() < bound {
             std::thread::sleep(Duration::from_millis(1));
         }
     };
+    let before_open = || wait_for_all(&shared.warm_done);
     let opened = || shared.open.store(true, Ordering::SeqCst);
+    let before_close = || wait_for_all(&shared.window_done);
     let result = run_bench_with_hooks(
         &addr.to_string(),
         CONNS,
@@ -142,6 +157,7 @@ fn run_once() -> Option<(ringline_bench::stats::BenchResult, usize, u64)> {
         WindowHooks {
             before_open: &before_open,
             opened: &opened,
+            before_close: &before_close,
         },
     );
 
@@ -168,20 +184,25 @@ fn run_once() -> Option<(ringline_bench::stats::BenchResult, usize, u64)> {
     Some((
         result,
         shared.warm_done.load(Ordering::SeqCst),
+        shared.window_done.load(Ordering::SeqCst),
         shared.window_sent.load(Ordering::Relaxed),
     ))
 }
 
 #[test]
 fn closed_loop_counts_the_window_only() {
-    let (result, warm_done, window_sent) = (0..50)
+    let (result, warm_done, window_done, window_sent) = (0..50)
         .find_map(|_| run_once())
         .expect("client runtime failed to launch 50 times");
 
     let expected: u64 = (0..CONNS).map(window_answers).sum();
     assert_eq!(
         warm_done, CONNS,
-        "every connection finished its warmup within {WARMUP_BOUND:?}"
+        "every connection finished its warmup within {PHASE_BOUND:?}"
+    );
+    assert_eq!(
+        window_done, CONNS,
+        "every connection finished its window answers within {PHASE_BOUND:?}"
     );
     assert_eq!(window_sent, expected, "the server sent every window answer");
     assert_eq!(result.connect_failures, 0);

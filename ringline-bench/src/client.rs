@@ -602,8 +602,9 @@ pub fn run_bench(
     )
 }
 
-/// Calls made around the opening of the measured window, so that a test's
-/// server can order its answers against it instead of against the clock.
+/// Calls made around the opening and closing of the measured window, so that
+/// a test's server can order its answers against them instead of against
+/// the clock.
 #[derive(Clone, Copy)]
 pub struct WindowHooks<'a> {
     /// Called when the warmup has elapsed. The window opens when it returns,
@@ -613,18 +614,25 @@ pub struct WindowHooks<'a> {
     /// Called once the window is open: an operation completed after this
     /// call starts is counted.
     pub opened: &'a dyn Fn(),
+    /// Called when the window's duration has elapsed. The window closes
+    /// when it returns, so it can hold the window open until operations
+    /// the window started have completed.
+    pub before_close: &'a dyn Fn(),
 }
 
 impl WindowHooks<'static> {
-    /// No calls: the window opens when the warmup has elapsed.
+    /// No calls: the window opens when the warmup has elapsed and closes
+    /// when the duration has.
     pub const NONE: Self = WindowHooks {
         before_open: &|| {},
         opened: &|| {},
+        before_close: &|| {},
     };
 }
 
-/// [`run_bench`] with [`WindowHooks`] called around the opening of the
-/// measured window. The client runtime that fails to start calls neither.
+/// [`run_bench`] with [`WindowHooks`] called around the opening and closing
+/// of the measured window. A client runtime that fails to start calls none
+/// of them.
 #[allow(clippy::too_many_arguments)]
 pub fn run_bench_with_hooks(
     addr: &str,
@@ -751,6 +759,7 @@ fn run_bench_ringline(
     let cpu_before = process_cpu_time_ns();
     let start = Instant::now();
     std::thread::sleep(duration);
+    (hooks.before_close)();
     measure.store(false, Ordering::Relaxed);
     let elapsed = start.elapsed();
     let cpu_after = process_cpu_time_ns();
