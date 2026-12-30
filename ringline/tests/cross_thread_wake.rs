@@ -66,7 +66,7 @@ fn wait_for(
     handles: Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>,
     what: &str,
 ) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
     while !done.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }

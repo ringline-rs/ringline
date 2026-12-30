@@ -1,9 +1,9 @@
 # Cross-thread wake cost against the number of waking threads (#844)
 
-- **Status:** closed. The cost of the lock shows up under contention. A
-  slab index for the inbox lookup and an `IORING_OP_MSG_RING` evaluation
-  are left as separate backlog work, and #844 stays open pending the
-  owner's call.
+- **Status:** closed. The cost of the lock shows up under contention. The
+  slab index for the inbox lookup landed as RINGLINE-153 (follow-up below);
+  an `IORING_OP_MSG_RING` evaluation is separate backlog work, and #844
+  stays open pending the owner's call.
 - **Span:** Dec 2026 · RINGLINE-4 · bench `experiments/wake-contention-bench.rs`
   and spec `experiments/ringline-4-wake-contention.toml` (a0f5e44d), built
   at main c31a0cdb · SystemsLab context
@@ -96,7 +96,11 @@ code, with A-vs-A pairs at N=1 and N=4. Flood N=4 fell from 1094 to 503 ns
 per wake against a per-round A-vs-A floor of 163 ns, and N=1 from 152 to
 48 ns (floor 10.5 ns). The paced mean wake call fell by 54 ns at N=1 and
 142 ns at N=4; the paced p99s moved within their floors; the paced mean
-round trip at N=4 rose by 267 ns against a 248 ns floor, not explained.
+round trip at N=4 rose by 267 ns against a 248 ns floor. Split by waker
+after the run, all of the rise is in the two wakers on the other L3 domain
+from the target (2886 to 3727 ns per wake and wait, floor 274 ns); the two
+on the target's own domain did not change by more than their floor. The
+mechanism is not known.
 The CHANGELOG quotes this run; the spec header holds both runs, which are
 not compared with each other (different CPUs). Analysis: autobahn doc
 `experiments/ringline-153-wake-slab-ab`.

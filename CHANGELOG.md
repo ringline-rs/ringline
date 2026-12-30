@@ -969,8 +969,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   for the task to be polled, the mean wake call fell from 843 to 789 ns
   with one thread and from 770 to 628 ns with four; the p99 of the wake
   call and of the round trip did not change by more than run-to-run
-  noise, and the four-thread mean round trip rose from 2.70 to 2.96 µs
-  (`experiments/ringline-153-wake-slab-ab.toml`).
+  noise, and the mean round trip fell from 2.19 to 1.81 µs with one thread
+  and rose from 2.70 to 2.96 µs with four, two of them on another L3 cache
+  from the worker (`experiments/ringline-153-wake-slab-ab.toml`).
 
 - On io_uring, connects with a timeout waiting to be pushed again (a full
   Unix listener backlog, or a push the ring refused) no longer cost the

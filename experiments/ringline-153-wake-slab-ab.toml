@@ -62,7 +62,7 @@
 #   - flood mean ns/wake at N=2 is 67 ns lower, with no A-vs-A floor; the
 #     run-to-run sd is under 0.5 ns in each arm and the ranges are disjoint.
 #   - Significant: flood polls per wake are 0.059 lower at N=1 (floor
-#     0.005) and 0.142 lower at N=4 (floor 0.032).
+#     0.005) and 0.143 lower at N=4 (floor 0.032).
 #   - Significant: pingpong mean wake call is 54 ns lower at N=1, just
 #     outside the 52 ns floor, and 142 ns lower at N=4; the floor is 81 ns.
 #   - Indeterminate: pingpong wake call p99 is 127 ns lower at N=1, within
@@ -70,8 +70,11 @@
 #   - Indeterminate: pingpong round-trip p99 is 294 ns lower at N=1, within
 #     610 ns, and 379 ns lower at N=4, within 1790 ns.
 #   - Significant: pingpong mean round trip is 387 ns lower at N=1 (floor
-#     314 ns) and 267 ns HIGHER at N=4 (floor 248 ns; ranges overlap, A
-#     2475-2776, B 2738-3067). Not explained; see the RINGLINE-153 doc.
+#     314 ns) and 267 ns higher at N=4 (floor 248 ns; ranges overlap, A
+#     2475-2776, B 2738-3067). Split by waker after the run (per_thread_ns,
+#     mean time per wake and wait): the two wakers in the target's L3 domain
+#     took 2591 ns in A and 2504 in B (floor 273), the two in the other
+#     domain 2886 in A and 3727 in B (floor 274). The mechanism is not known.
 #
 # Second run (experiment 01a2c268-36c5-71b6-5c79-b4168053d89c, delta): failed
 # while creating its guest (delta had no free 1 GiB hugepages for the 8 GiB
