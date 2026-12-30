@@ -19,13 +19,15 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use ringline::{
     AsyncEventHandler, Config, ConfigBuilder, Connection, GuardBox, ParseResult, RegionId,
     RinglineBuilder, SendGuard,
 };
+
+mod common;
 
 /// Event-loop iterations of the runtime under test.
 static TICKS: AtomicU32 = AtomicU32::new(0);
@@ -176,8 +178,14 @@ fn guard_send_to_a_half_closed_peer_waits_and_delivers() {
 
 // ── Shutdown while a send waits ─────────────────────────────────────────
 
-/// Reads until the peer's FIN, then sends 4 MiB as one copy send. On io_uring
-/// it spans many send-pool slots and goes out as coalesced `sendmsg`s.
+/// Set by `CopySendsAfterFin` when its send resolved `Ok`: the kernel took
+/// it whole, and no send was left waiting.
+static COPY_SEND_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Reads until the peer's FIN, then sends [`common::stalled_send_len`] bytes,
+/// more than the kernel takes while the peer reads nothing, as one copy send.
+/// On io_uring it spans many send-pool slots and goes out as coalesced
+/// `sendmsg`s.
 struct CopySendsAfterFin;
 
 impl AsyncEventHandler for CopySendsAfterFin {
@@ -188,9 +196,11 @@ impl AsyncEventHandler for CopySendsAfterFin {
                 .await
                 > 0
             {}
-            let data = vec![0x5Au8; 4 * 1024 * 1024];
-            if let Ok(fut) = conn.send(&data) {
-                let _ = fut.await;
+            let data = vec![0x5Au8; common::stalled_send_len()];
+            if let Ok(fut) = conn.send(&data)
+                && fut.await.is_ok()
+            {
+                COPY_SEND_DONE.store(true, Ordering::SeqCst);
             }
         }
     }
@@ -232,15 +242,23 @@ fn shutdown_time_with_a_waiting_send<H: AsyncEventHandler>(config: Config) -> Du
 #[test]
 fn shutdown_does_not_wait_out_copy_sends_to_a_half_closed_peer() {
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    COPY_SEND_DONE.store(false, Ordering::SeqCst);
     let config = ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
         .sq_entries(64)
         .max_connections(64)
-        .send_pool(512, 16384)
+        .send_pool(
+            common::send_pool_slots_for(common::stalled_send_len()),
+            16384,
+        )
         .build()
         .expect("valid config");
     let took = shutdown_time_with_a_waiting_send::<CopySendsAfterFin>(config);
+    assert!(
+        !COPY_SEND_DONE.load(Ordering::SeqCst),
+        "the copy send completed: the kernel took it whole, and no send waited"
+    );
     assert!(
         took < Duration::from_secs(2),
         "worker took {took:?} to exit with copy sends waiting"

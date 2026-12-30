@@ -17,9 +17,13 @@ use ringline::{
     SendGuard,
 };
 
-/// Larger than the loopback socket buffers hold, and small enough to fit under
-/// an 8 MiB `RLIMIT_MEMLOCK`.
-const GUARD_LEN: usize = 4 << 20;
+mod common;
+
+/// The fill's length: more than the kernel takes while the peer reads
+/// nothing ([`common::stalled_send_len`]).
+fn guard_len() -> usize {
+    common::stalled_send_len()
+}
 
 static SENT: AtomicBool = AtomicBool::new(false);
 
@@ -42,7 +46,7 @@ impl AsyncEventHandler for GuardSender {
         async move {
             conn.with_data(|data| ParseResult::Consumed(data.len()))
                 .await;
-            let guard = GuardBox::new(VecGuard(vec![7; GUARD_LEN]));
+            let guard = GuardBox::new(VecGuard(vec![7; guard_len()]));
             conn.send_parts()
                 .build(|b| b.guard(guard).submit())
                 .expect("guard send accepted");

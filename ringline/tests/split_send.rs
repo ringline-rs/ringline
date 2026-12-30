@@ -470,7 +470,7 @@ async fn budget_pass(conn: &mut Connection) -> BudgetSeen {
 
     // Fill the stalled connection's socket, then hold 119 of the 128 slots
     // in bounded sends queued behind it (each admitted whole, as the head).
-    let fill = GuardBox::new(VecGuard(vec![7; 4 << 20]));
+    let fill = GuardBox::new(VecGuard(vec![7; common::stalled_send_len()]));
     let _fill = conn_fill(&mut stalled, fill);
     let mut held = Vec::new();
     for slots in [32, 32, 32, 23] {
@@ -585,8 +585,10 @@ async fn budget_pass(conn: &mut Connection) -> BudgetSeen {
     seen
 }
 
-/// Queue a guard send on `conn` larger than the loopback socket buffers
-/// hold, so that every send queued behind it holds its slot.
+/// Queue a guard send on `conn` that the kernel cannot take whole while the
+/// peer reads nothing (the caller sizes it with
+/// [`common::stalled_send_len`]), so that every send queued behind it holds
+/// its slot.
 fn conn_fill(conn: &mut Connection, guard: GuardBox) -> ringline::SendCompletion {
     conn.send_parts()
         .build(|b| b.guard(guard).submit())

@@ -11,6 +11,8 @@ use std::time::Duration;
 use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 use ringline::{AsyncEventHandler, Config, ConfigBuilder, ConnStream, Connection, RinglineBuilder};
 
+mod common;
+
 // ── Stream-based echo handler ────────────────────────────────────────
 
 struct StreamEcho;
@@ -431,23 +433,6 @@ static FLUSH_PAYLOAD: AtomicUsize = AtomicUsize::new(0);
 /// Set once `WriteFlush` has queued them all in ringline.
 static WRITTEN: AtomicBool = AtomicBool::new(false);
 
-/// More bytes than the kernel takes from the server while the client reads
-/// nothing, so `flush` has sends to wait for.
-///
-/// tcp(7) gives the maximum in `net.ipv4.tcp_wmem` as the largest send
-/// buffer of a socket that has not set `SO_SNDBUF`. The 1 MiB on top covers
-/// the client's receive buffer. 12 MiB is above the default maxima of Linux
-/// and macOS (4 MiB), and is used where that file cannot be read.
-fn flush_payload_len() -> usize {
-    let largest_send_buffer = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem")
-        .ok()
-        .and_then(|s| s.split_whitespace().last()?.parse::<usize>().ok())
-        .unwrap_or(0);
-    (largest_send_buffer + (1 << 20))
-        .max(12 << 20)
-        .next_multiple_of(16384)
-}
-
 fn outcome(r: std::io::Result<usize>) -> String {
     match r {
         Ok(n) => format!("Ok({n})"),
@@ -706,16 +691,14 @@ fn stream_fill_buf_after_close_returns_reset_error() {
 fn stream_flush_waits_for_queued_sends() {
     FLUSHED.store(false, Ordering::SeqCst);
     WRITTEN.store(false, Ordering::SeqCst);
-    let payload = flush_payload_len();
+    // More than the kernel takes while the client reads nothing, so `flush`
+    // has sends to wait for.
+    let payload = common::stalled_send_len();
     FLUSH_PAYLOAD.store(payload, Ordering::SeqCst);
     let (shutdown, handles) = RinglineBuilder::new(
         test_config_builder()
             // Holds the whole payload: `poll_write` does not wait for a slot.
-            .send_pool(
-                u16::try_from(payload / 16384 + 64)
-                    .expect("tcp_wmem's maximum is too large for this test's send pool"),
-                16384,
-            )
+            .send_pool(common::send_pool_slots_for(payload), 16384)
             .build()
             .expect("valid config"),
     )

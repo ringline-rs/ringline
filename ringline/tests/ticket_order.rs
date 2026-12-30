@@ -21,10 +21,12 @@ mod common;
 const SLOT: usize = 32768;
 const SLOTS: u16 = 8;
 
-/// Larger than the loopback socket buffers hold, and small enough to fit
-/// under an 8 MiB `RLIMIT_MEMLOCK`.
+/// The fill's length: more than the kernel takes while the peer reads
+/// nothing ([`common::stalled_send_len`]).
 #[cfg(any(has_io_uring, uring_engine_only))]
-const GUARD_LEN: usize = 4 << 20;
+fn guard_len() -> usize {
+    common::stalled_send_len()
+}
 
 /// The bytes of the fill, of the bounded sends and of the sends made after.
 const FILL: u8 = 1;
@@ -50,7 +52,7 @@ impl ringline::SendGuard for VecGuard {
 /// will not take in full.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
-    let guard = ringline::GuardBox::new(VecGuard(vec![FILL; GUARD_LEN]));
+    let guard = ringline::GuardBox::new(VecGuard(vec![FILL; guard_len()]));
     conn.send_parts()
         .build(|b| b.guard(guard).submit())
         .expect("guard send accepted");

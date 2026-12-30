@@ -64,10 +64,12 @@ static GUARD_DROPPED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 const SLOT: usize = 32768;
 const SLOTS: u16 = 8;
 
-/// Larger than the loopback socket buffers hold, and small enough to fit
-/// under an 8 MiB `RLIMIT_MEMLOCK`.
+/// The fill's length: more than the kernel takes while the peer reads
+/// nothing ([`common::stalled_send_len`]).
 #[cfg(any(has_io_uring, uring_engine_only))]
-const GUARD_LEN: usize = 4 << 20;
+fn guard_len() -> usize {
+    common::stalled_send_len()
+}
 
 #[cfg(any(has_io_uring, uring_engine_only))]
 struct VecGuard(Vec<u8>);
@@ -168,7 +170,7 @@ async fn fill_and_abort(conn: &mut Connection, seen: &mut Seen) {
 /// will not take in full.
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill(conn: &mut Connection) {
-    let guard = ringline::GuardBox::new(VecGuard(vec![7; GUARD_LEN]));
+    let guard = ringline::GuardBox::new(VecGuard(vec![7; guard_len()]));
     conn.send_parts()
         .build(|b| b.guard(guard).submit())
         .expect("guard send accepted");
@@ -180,7 +182,7 @@ fn fill(conn: &mut Connection) {
 /// (`SendAdmissionOrder::Budget`).
 #[cfg(any(has_io_uring, uring_engine_only))]
 fn fill_awaited(conn: &mut Connection) -> ringline::SendCompletion {
-    let guard = ringline::GuardBox::new(VecGuard(vec![7; GUARD_LEN]));
+    let guard = ringline::GuardBox::new(VecGuard(vec![7; guard_len()]));
     conn.send_parts()
         .build(|b| b.guard(guard).submit())
         .expect("guard send accepted")
@@ -451,7 +453,7 @@ fn abort_closes_a_unix_connection() {
                     .await;
                 // More than a Unix socket's buffer takes, so the next send
                 // queues behind it.
-                let guard = ringline::GuardBox::new(VecGuard(vec![1; GUARD_LEN]));
+                let guard = ringline::GuardBox::new(VecGuard(vec![1; guard_len()]));
                 conn.send_parts()
                     .build(|b| b.guard(guard).submit())
                     .expect("guard send accepted");

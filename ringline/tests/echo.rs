@@ -15,7 +15,7 @@ use std::time::Duration;
 use ringline::{
     AsyncEventHandler, Config, ConfigBuilder, Connection, ParseResult, RinglineBuilder,
 };
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 // ── Async echo handler ─────────────────────────────────────────────
 
@@ -7141,19 +7141,21 @@ fn close_after_eof_releases_the_slot() {
 /// Handler that reads until EOF, then sends a large response and returns.
 struct RespondAfterEof;
 
-const RESPONSE_AFTER_EOF_LEN: usize = 4 * 1024 * 1024;
-
 /// Outcome of the post-EOF send in `RespondAfterEof`: 0 = not run,
 /// 1 = `send()` accepted the buffer and the await completed, 2 = `send()`
 /// refused it (e.g. copy pool exhausted), 3 = the await returned an error.
 static RESPONSE_AFTER_EOF_SEND: AtomicU32 = AtomicU32::new(0);
 
-/// `test_config()` with an 8 MiB copy pool: the io_uring `send()` takes one
-/// pool slot per 16 KiB chunk synchronously, so a 4 MiB send needs 256 slots
-/// up front (the default 64-slot test pool fails at chunk 65).
+/// `test_config()` with a copy pool that holds a send of
+/// [`common::stalled_send_len`] bytes: the io_uring `send()` takes one pool
+/// slot per 16 KiB chunk synchronously (the default 64-slot test pool fails
+/// at chunk 65).
 fn large_send_config() -> Config {
     test_config_builder()
-        .send_pool(512, 16384)
+        .send_pool(
+            common::send_pool_slots_for(common::stalled_send_len()),
+            16384,
+        )
         .build()
         .expect("valid config")
 }
@@ -7169,7 +7171,7 @@ impl AsyncEventHandler for RespondAfterEof {
                     break;
                 }
             }
-            let response = vec![0xA5u8; RESPONSE_AFTER_EOF_LEN];
+            let response = vec![0xA5u8; common::stalled_send_len()];
             let outcome = match conn.send(&response) {
                 Ok(fut) => match fut.await {
                     Ok(_) => 1,
@@ -7208,13 +7210,13 @@ fn response_after_peer_fin_is_delivered() {
     // pending_closes path is exercised.
     std::thread::sleep(Duration::from_millis(100));
 
-    let mut received = Vec::with_capacity(RESPONSE_AFTER_EOF_LEN);
+    let mut received = Vec::new();
     stream
         .read_to_end(&mut received)
         .expect("read response after half-close");
     assert_eq!(
         received.len(),
-        RESPONSE_AFTER_EOF_LEN,
+        common::stalled_send_len(),
         "response truncated: teardown ran before the send drained"
     );
     assert!(received.iter().all(|&b| b == 0xA5));
@@ -7237,6 +7239,10 @@ fn response_after_peer_fin_is_delivered() {
 /// and ticks at its idle rate.
 static DRAIN_TICKS: AtomicU32 = AtomicU32::new(0);
 
+/// Set by `RespondAfterEofCountingTicks` once its response's send has
+/// resolved.
+static DRAIN_SENT: AtomicBool = AtomicBool::new(false);
+
 struct RespondAfterEofCountingTicks;
 
 impl AsyncEventHandler for RespondAfterEofCountingTicks {
@@ -7250,10 +7256,11 @@ impl AsyncEventHandler for RespondAfterEofCountingTicks {
                     break;
                 }
             }
-            let response = vec![0x5Au8; RESPONSE_AFTER_EOF_LEN];
+            let response = vec![0x5Au8; common::stalled_send_len()];
             if let Ok(fut) = conn.send(&response) {
                 let _ = fut.await;
             }
+            DRAIN_SENT.store(true, Ordering::Release);
         }
     }
     fn on_tick(&mut self) {
@@ -7267,6 +7274,7 @@ impl AsyncEventHandler for RespondAfterEofCountingTicks {
 #[test]
 fn deferred_close_does_not_spin_on_half_closed_peer() {
     DRAIN_TICKS.store(0, Ordering::Relaxed);
+    DRAIN_SENT.store(false, Ordering::Release);
     let (shutdown, handles) = RinglineBuilder::new(large_send_config())
         .bind("127.0.0.1:0".parse().unwrap())
         .launch::<RespondAfterEofCountingTicks>()
@@ -7295,12 +7303,15 @@ fn deferred_close_does_not_spin_on_half_closed_peer() {
     let before = DRAIN_TICKS.load(Ordering::Relaxed);
     std::thread::sleep(Duration::from_millis(500));
     let ticks = DRAIN_TICKS.load(Ordering::Relaxed) - before;
+    // The premise: the response is still waiting on the peer. A kernel that
+    // took it whole would leave nothing to spin on.
+    let stalled = !DRAIN_SENT.load(Ordering::Acquire);
 
-    let mut received = Vec::with_capacity(RESPONSE_AFTER_EOF_LEN);
+    let mut received = Vec::new();
     stream
         .read_to_end(&mut received)
         .expect("read response after half-close");
-    assert_eq!(received.len(), RESPONSE_AFTER_EOF_LEN);
+    assert_eq!(received.len(), common::stalled_send_len());
 
     shutdown.shutdown();
     for handle in handles {
@@ -7316,6 +7327,10 @@ fn deferred_close_does_not_spin_on_half_closed_peer() {
     // baseline from making the bound too tight.
     let bound = baseline.max(200) * 4;
     assert!(
+        stalled,
+        "the response's send resolved while the peer read nothing: no send waited"
+    );
+    assert!(
         ticks < bound,
         "event loop spun while a send waited on a half-closed peer: {ticks} ticks in 500 ms \
          (idle baseline {baseline}, bound {bound})"
@@ -7328,9 +7343,13 @@ fn deferred_close_does_not_spin_on_half_closed_peer() {
 /// 2 = read after the half-close returned EOF (peer closed).
 static HALF_CLOSE_PROGRESS: AtomicU32 = AtomicU32::new(0);
 
-const HALF_CLOSE_RESPONSE_LEN: usize = 4 * 1024 * 1024;
+/// Whether the response's send in `RespondThenHalfClose` waited for room in
+/// the socket (`SendCompletion::waited_for_room`): 0 = not known yet,
+/// 1 = it waited, 2 = it did not.
+static HALF_CLOSE_SEND_WAITED: AtomicU32 = AtomicU32::new(0);
 
-/// Reads one request, queues a response larger than any socket buffer,
+/// Reads one request, queues a response of [`common::stalled_send_len`]
+/// bytes, more than the kernel takes while the peer reads nothing,
 /// half-closes, then keeps reading until the peer closes.
 struct RespondThenHalfClose;
 
@@ -7343,8 +7362,8 @@ impl AsyncEventHandler for RespondThenHalfClose {
             if n == 0 {
                 return;
             }
-            let response = vec![b'x'; HALF_CLOSE_RESPONSE_LEN];
-            conn.send(&response).expect("queue response");
+            let response = vec![b'x'; common::stalled_send_len()];
+            let mut sent = conn.send(&response).expect("queue response");
             conn.shutdown_write();
             HALF_CLOSE_PROGRESS.store(1, Ordering::Release);
             loop {
@@ -7355,6 +7374,10 @@ impl AsyncEventHandler for RespondThenHalfClose {
                     break;
                 }
             }
+            // The peer has read the whole response, so the send has settled.
+            let _ = (&mut sent).await;
+            let waited = if sent.waited_for_room() { 1 } else { 2 };
+            HALF_CLOSE_SEND_WAITED.store(waited, Ordering::Release);
             HALF_CLOSE_PROGRESS.store(2, Ordering::Release);
         }
     }
@@ -7369,6 +7392,7 @@ impl AsyncEventHandler for RespondThenHalfClose {
 #[test]
 fn half_close_waits_for_queued_sends_to_drain() {
     HALF_CLOSE_PROGRESS.store(0, Ordering::Release);
+    HALF_CLOSE_SEND_WAITED.store(0, Ordering::Release);
     let (shutdown, handles) = RinglineBuilder::new(large_send_config())
         .bind("127.0.0.1:0".parse().unwrap())
         .launch::<RespondThenHalfClose>()
@@ -7395,13 +7419,13 @@ fn half_close_waits_for_queued_sends_to_drain() {
         "handler did not half-close"
     );
 
-    let mut received = Vec::with_capacity(HALF_CLOSE_RESPONSE_LEN);
+    let mut received = Vec::new();
     stream
         .read_to_end(&mut received)
         .expect("read to the server's FIN");
     assert_eq!(
         received.len(),
-        HALF_CLOSE_RESPONSE_LEN,
+        common::stalled_send_len(),
         "response truncated: FIN was sent before the queue drained"
     );
     assert!(received.iter().all(|&b| b == b'x'));
@@ -7417,6 +7441,12 @@ fn half_close_waits_for_queued_sends_to_drain() {
         HALF_CLOSE_PROGRESS.load(Ordering::Acquire),
         2,
         "handler did not see the peer's EOF after half-close"
+    );
+    assert_eq!(
+        HALF_CLOSE_SEND_WAITED.load(Ordering::Acquire),
+        1,
+        "the response's send never waited for room: the kernel took it whole, \
+         so no queued send was left behind the half-close"
     );
 
     shutdown.shutdown();
