@@ -19,18 +19,18 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 // ── Common helpers ─────────────────────────────────────────────────────
 
 thread_local! {
-    /// The time this test has handed to its endpoints. One per thread, and
-    /// each test runs on its own thread, so one per test.
+    /// The time this test has handed to its endpoints. One per thread; with
+    /// `--test-threads=1` a jump can carry into the next test.
     static TEST_NOW: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// The time to hand to the endpoints: the real clock, except that a helper
 /// that has jumped ahead to a timer deadline (see [`advance_to_next_timer`])
-/// keeps the test at that later time. Never behind the real clock, because
-/// some `QuicEndpoint` methods on this release line read `Instant::now()`
-/// themselves (`stream_recv` when it sends a window update,
-/// `stream_finish`), and never behind an earlier value, so quinn-proto sees
-/// time move forward only.
+/// keeps the test at that later time. Never behind the real clock or an
+/// earlier value. Some `QuicEndpoint` methods on this release line read
+/// `Instant::now()` themselves (`stream_recv` when it sends a window update,
+/// `stream_finish`). After a jump those reads are earlier than the test's
+/// time, by at most the time jumped; quinn-proto tolerates that.
 fn test_now() -> Instant {
     TEST_NOW.with(|t| {
         let now = t
@@ -51,11 +51,15 @@ const MAX_TIMER_JUMP: Duration = Duration::from_secs(1);
 /// When nothing is moving, jump the test's clock to the earliest timer
 /// deadline of either endpoint, so a pacing or delayed-ACK timer fires
 /// without the test sleeping or burning rounds until the real clock gets
-/// there (RINGLINE-184: `large_payload_round_trip_via_endpoint_api` failed
-/// up to 1 in 3 runs on a loaded host because rounds ran out first). Returns
-/// `false`, without moving the clock, if no timer is due within
+/// there. Leaves the clock alone if either endpoint has packets queued.
+/// Returns `false`, without moving the clock, if no timer is due within
 /// [`MAX_TIMER_JUMP`].
 fn advance_to_next_timer(a: &mut QuicEndpoint, b: &mut QuicEndpoint) -> bool {
+    // Packets are waiting to be ferried: the next round moves them, so the
+    // clock must not pass them.
+    if a.send_queue_len() > 0 || b.send_queue_len() > 0 {
+        return true;
+    }
     let next = match (a.next_timer_deadline(), b.next_timer_deadline()) {
         (Some(x), Some(y)) => x.min(y),
         (Some(x), None) | (None, Some(x)) => x,
@@ -224,16 +228,10 @@ fn read_until_fin(
     let mut acc = Vec::with_capacity(expected_len);
     let mut buf = vec![0u8; 16 * 1024];
     let mut fin = false;
-    // Loop on *progress*, not on a fixed round count, and when nothing
-    // moves, jump the clock to the next timer instead of counting stalled
-    // rounds. The transport is an in-memory function call, but quinn-proto
-    // paces sends and delays ACKs on timers: with the real clock, a stalled
-    // round only waits for one if enough real time passes, so a fixed stall
-    // budget (64 rounds, #386) still ran out before a pacing timer a few
-    // milliseconds away came due, and the test failed with "server should
-    // observe FIN" (RINGLINE-184). The loop now gives up only when no timer
-    // is due within `MAX_TIMER_JUMP`, i.e. the endpoints have gone quiet.
-    for _ in 0..100_000 {
+    // Loop on progress. quinn-proto paces sends and delays ACKs on timers, so
+    // when nothing moves, jump the clock to the next timer. Give up when no
+    // timer is due within `MAX_TIMER_JUMP`: the endpoints have gone quiet.
+    for _ in 0..10_000 {
         let before = acc.len();
         // Process outstanding events from the rx side first so any
         // synthesised StreamReadable lands.
@@ -641,7 +639,7 @@ fn large_payload_round_trip_via_endpoint_api() {
 
     // Push in chunks, ferrying packets between writes so flow control opens.
     let mut written = 0;
-    for _ in 0..100_000 {
+    for _ in 0..10_000 {
         let n = client.stream_send(cc, stream, &payload[written..]).unwrap();
         written += n;
         client.flush(test_now());

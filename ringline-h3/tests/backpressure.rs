@@ -67,11 +67,11 @@ fn client_config(certs: &[CertificateDer<'static>], stream_window: u64) -> QuicC
 /// next timer deadline whenever nothing is moving, so every timer fires
 /// without a sleep, and the loop is bounded by simulated time.
 ///
-/// The clock is never behind the real one. Some `QuicEndpoint` methods on
-/// this release line read `Instant::now()` themselves (`stream_recv_into`
-/// when it sends a window update, `stream_finish`), so keeping the test's
-/// time at or ahead of the real clock means quinn-proto never sees the time
-/// handed to it by the test run backwards behind one of those reads.
+/// Never behind the real clock or an earlier value. Some `QuicEndpoint`
+/// methods on this release line read `Instant::now()` themselves
+/// (`stream_recv_into` when it sends a window update, `stream_finish`).
+/// After a jump those reads are earlier than the test's time, by at most the
+/// time jumped; quinn-proto tolerates that.
 struct Clock {
     start: Instant,
     now: Instant,
@@ -92,15 +92,24 @@ impl Clock {
         self.now - self.start
     }
 
-    /// Jump to the earliest timer deadline of either endpoint. Returns
-    /// `false` if neither has a timer armed, which with nothing moving means
-    /// the connection can make no more progress.
+    /// Jump to the earliest timer deadline of either endpoint. Leaves the
+    /// clock alone if either endpoint has packets queued. Returns `false` if
+    /// neither has a timer due within [`SIM_BUDGET`], which with nothing
+    /// moving means the connection can make no more progress.
     fn advance_to_next_timer(&mut self, a: &mut QuicEndpoint, b: &mut QuicEndpoint) -> bool {
+        // Packets are waiting to be ferried: the next round moves them, so the
+        // clock must not pass them.
+        if a.send_queue_len() > 0 || b.send_queue_len() > 0 {
+            return true;
+        }
         let next = match (a.next_timer_deadline(), b.next_timer_deadline()) {
             (Some(x), Some(y)) => x.min(y),
             (Some(x), None) | (None, Some(x)) => x,
             (None, None) => return false,
         };
+        if next > self.start + SIM_BUDGET {
+            return false;
+        }
         self.now = self.now.max(next);
         true
     }
@@ -369,7 +378,7 @@ fn run_backpressure_test(api: SendApi, fin: Fin, client_port: u16, server_port: 
     // Drive the endpoints until the server's pending queue drains. When
     // nothing moves, jump the clock to the next timer (pacing, ACK delay,
     // loss detection) instead of spending a round on it; give up only once
-    // the simulated-time budget is spent or no timer is armed.
+    // no timer is due within the simulated-time budget.
     let mut received = Vec::new();
     let mut response_seen = false;
     let mut end_stream_seen = false;
@@ -412,13 +421,15 @@ fn run_backpressure_test(api: SendApi, fin: Fin, client_port: u16, server_port: 
     }
 
     assert!(response_seen, "client never saw response headers");
-    assert!(end_stream_seen, "client never saw end-of-stream");
     assert!(
         !server_h3.has_pending_writes(resp_stream),
         "server still has pending writes after drain",
     );
     assert_eq!(received.len(), body.len(), "body length mismatch");
     assert_eq!(received, body, "body payload mismatch");
+    // Last, so that the controls below, which expect this message, also
+    // require the whole body.
+    assert!(end_stream_seen, "client never saw end-of-stream");
 }
 
 #[test]
@@ -432,8 +443,8 @@ fn send_data_bytes_is_resilient_to_flow_control_backpressure() {
 }
 
 /// Control for the two tests above: with the FIN withheld they must fail on
-/// the end-of-stream assertion, and must reach it by spending the simulated
-/// budget rather than by hanging.
+/// the end-of-stream assertion, after receiving the whole body, and must
+/// reach it by running out of timers rather than by hanging.
 #[test]
 #[should_panic(expected = "client never saw end-of-stream")]
 fn send_data_without_fin_fails_end_of_stream_check() {
