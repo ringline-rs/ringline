@@ -67,7 +67,12 @@ fn wait_for_end(round: usize, mut client: TcpStream, deadline: Instant) {
             !left.is_zero(),
             "round {round}: a client never saw its connection end"
         );
-        client.set_read_timeout(Some(left)).unwrap();
+        match client.set_read_timeout(Some(left)) {
+            Ok(()) => {}
+            // macOS refuses the option on a connection that has ended.
+            Err(e) if cfg!(target_os = "macos") && e.kind() == ErrorKind::InvalidInput => return,
+            Err(e) => panic!("round {round}: read timeout: {e}"),
+        }
         match client.read(&mut buf) {
             Ok(0) => return,
             Ok(_) => continue,
