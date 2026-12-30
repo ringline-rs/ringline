@@ -31,7 +31,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     pub(crate) fn new(
         config: &crate::config::Config,
         handler: A,
-        accept_rx: Option<crossbeam_channel::Receiver<(std::os::fd::RawFd, std::net::SocketAddr)>>,
+        accept_rx: Option<
+            crossbeam_channel::Receiver<(std::os::fd::OwnedFd, std::net::SocketAddr)>,
+        >,
         eventfd: std::os::fd::RawFd,
         shutdown_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
         resolve_rx: Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
@@ -1789,18 +1791,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     Some(ref rx) => rx.try_recv().ok(),
                     None => None,
                 };
-                let Some((raw_fd, peer_addr)) = item else {
+                // Dropping `fd` closes it, on every path below.
+                let Some((fd, peer_addr)) = item else {
                     break;
                 };
 
                 let conn_index = match self.driver.connections.allocate() {
                     Some(idx) => idx,
-                    None => {
-                        unsafe {
-                            libc::close(raw_fd);
-                        }
-                        continue;
-                    }
+                    None => continue,
                 };
 
                 if let Some(cs) = self.driver.connections.get_mut(conn_index) {
@@ -1810,18 +1808,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 if self
                     .driver
                     .ring
-                    .register_files_update(conn_index, &[raw_fd])
+                    .register_files_update(conn_index, &[std::os::fd::AsRawFd::as_raw_fd(&fd)])
                     .is_err()
                 {
                     self.driver.connections.release(conn_index);
-                    unsafe {
-                        libc::close(raw_fd);
-                    }
                     continue;
                 }
-                unsafe {
-                    libc::close(raw_fd);
-                }
+                // The fixed-file table holds its own reference.
+                drop(fd);
 
                 if let Some(pending) = self.driver.pending_recv_bufs[conn_index as usize].take() {
                     self.driver.pending_replenish.push(pending.bid);

@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,7 +13,7 @@ pub struct AcceptorConfig {
     /// `Weak` to it and upgrades it only for `shutdown(SHUT_RD)`.
     pub listener: Arc<OwnedFd>,
     /// Per-worker channels to send accepted (fd, peer_addr) pairs.
-    pub worker_channels: Vec<Sender<(RawFd, SocketAddr)>>,
+    pub worker_channels: Vec<Sender<(OwnedFd, SocketAddr)>>,
     /// Per-worker wake handles to wake the event loop after sending a
     /// connection. Owning, so an acceptor that outlives the wait in
     /// `ShutdownHandle::shutdown` cannot write to a reused descriptor.
@@ -36,7 +36,7 @@ pub struct AcceptorConfig {
 /// the acceptor's reference to the listening socket.
 ///
 /// Accepts connections via blocking `accept4` (off Linux, `poll` and a
-/// non-blocking `accept`) and distributes raw fds to workers round-robin,
+/// non-blocking `accept`) and distributes owned fds to workers round-robin,
 /// waking each worker through its wake fd.
 pub fn run_acceptor(config: AcceptorConfig) {
     let listen_fd = config.listener.as_raw_fd();
@@ -109,12 +109,17 @@ pub fn run_acceptor(config: AcceptorConfig) {
             }
         }
 
+        // Owned from here on: whichever path drops it — a full or
+        // disconnected channel, or a worker that exits with it still
+        // queued — closes it.
+        let conn = unsafe { OwnedFd::from_raw_fd(fd) };
+
         // Set TCP_NODELAY if configured (skip for Unix domain sockets).
         if config.tcp_nodelay && addr_storage.ss_family != libc::AF_UNIX as libc::sa_family_t {
             let optval: libc::c_int = 1;
             unsafe {
                 libc::setsockopt(
-                    fd,
+                    conn.as_raw_fd(),
                     libc::IPPROTO_TCP,
                     libc::TCP_NODELAY,
                     &optval as *const _ as *const libc::c_void,
@@ -131,7 +136,7 @@ pub fn run_acceptor(config: AcceptorConfig) {
                 as libc::c_int;
             unsafe {
                 libc::setsockopt(
-                    fd,
+                    conn.as_raw_fd(),
                     libc::SOL_SOCKET,
                     libc::SO_TIMESTAMPING,
                     &flags as *const _ as *const libc::c_void,
@@ -151,7 +156,7 @@ pub fn run_acceptor(config: AcceptorConfig) {
         // are full or dead lets the kernel deliver a clean connection-refused
         // to the peer instead of growing an unbounded backlog in the channel.
         let primary = (conn_count / chunk_size) % num_workers;
-        let mut sent = false;
+        let mut conn = Some(conn);
         for i in 0..num_workers {
             let worker_idx = (primary + i) % num_workers;
 
@@ -159,41 +164,37 @@ pub fn run_acceptor(config: AcceptorConfig) {
                 continue;
             }
 
-            match config.worker_channels[worker_idx].try_send((fd, peer_addr)) {
+            let Some(item) = conn.take() else { break };
+            match config.worker_channels[worker_idx].try_send((item, peer_addr)) {
                 Ok(()) => {
                     config.worker_wake_handles[worker_idx].wake();
                     conn_count = conn_count.wrapping_add(1);
-                    sent = true;
                     break;
                 }
-                Err(crossbeam_channel::TrySendError::Full(_)) => {
+                Err(crossbeam_channel::TrySendError::Full((item, _))) => {
                     // Worker is backlogged — try the next one.
+                    conn = Some(item);
                     continue;
                 }
-                Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                Err(crossbeam_channel::TrySendError::Disconnected((item, _))) => {
                     // Worker has exited — mark dead.
                     alive[worker_idx] = false;
                     alive_count -= 1;
                     if alive_count == 0 {
-                        unsafe {
-                            libc::close(fd);
-                        }
+                        drop(item);
                         return;
                     }
+                    conn = Some(item);
                     continue;
                 }
             }
         }
 
-        if !sent {
-            // Every live worker is backlogged. Drop the connection rather
-            // than block the acceptor, and keep accepting — the backlog is
-            // transient. (The all-workers-dead case returns above.)
-            unsafe {
-                libc::close(fd);
-            }
-            continue;
-        }
+        // `conn` is still `Some` when every live worker is backlogged: drop
+        // (close) the connection rather than block the acceptor, and keep
+        // accepting — the backlog is transient. (The all-workers-dead case
+        // returns above.)
+        drop(conn);
     }
 }
 
@@ -249,7 +250,7 @@ const STOP_CHECK_INTERVAL_MS: libc::c_int = 20;
 /// Wait until `listen_fd` has a connection to accept (or an error to report).
 /// Returns `false` when `stopping` turns true first.
 #[cfg(not(target_os = "linux"))]
-fn wait_readable(listen_fd: RawFd, stopping: &impl Fn() -> bool) -> bool {
+fn wait_readable(listen_fd: std::os::fd::RawFd, stopping: &impl Fn() -> bool) -> bool {
     loop {
         let mut pfd = libc::pollfd {
             fd: listen_fd,
