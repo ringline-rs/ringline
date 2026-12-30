@@ -30,6 +30,8 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// More than the socket buffers on the way hold (about 4 MiB on loopback
 /// here), so the send waits for room during the pause.
 const BODY_LEN: usize = 8 * 1024 * 1024;
+/// For the handshake and the first byte, on a loaded host.
+const START_TIMEOUT: Duration = Duration::from_secs(20);
 const PAUSE: Duration = Duration::from_secs(2);
 /// At most this many `-EAGAIN` completions in the pause (the zero-copy send's
 /// backoff, 1 ms doubling to 64 ms, gives about 31 in 2 s).
@@ -110,6 +112,8 @@ impl AsyncEventHandler for LargeSends {
 /// the socket, shut down the write half, and stop reading for `PAUSE`.
 /// Returns the `-EAGAIN` count in the pause.
 fn half_close_and_pause(tcp: &TcpStream) -> u64 {
+    tcp.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
     std::thread::sleep(Duration::from_millis(300));
     tcp.shutdown(Shutdown::Write).unwrap();
     std::thread::sleep(Duration::from_millis(50));
@@ -163,14 +167,15 @@ fn plain_case<H: AsyncEventHandler>(path: &str, config: ConfigBuilder) {
     let addr = runtime.bound_addr().expect("bound address");
 
     let mut stream = TcpStream::connect(addr).expect("connect");
-    stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .unwrap();
+    stream.set_read_timeout(Some(START_TIMEOUT)).unwrap();
     stream.write_all(b"x").unwrap();
     let tcp = stream.try_clone().unwrap();
-    let n_eagain = half_close_and_pause(&tcp);
+    // The handler queues the whole body before it first waits, so once a byte
+    // of it is here the FIN cannot make the runtime refuse the rest.
     let mut got = vec![0u8; BODY_LEN];
-    let n = read_full(&mut stream, &mut got);
+    stream.read_exact(&mut got[..1]).expect("the body starts");
+    let n_eagain = half_close_and_pause(&tcp);
+    let n = 1 + read_full(&mut stream, &mut got[1..]);
 
     runtime.shutdown();
     for h in handles {
@@ -240,15 +245,15 @@ fn tls_send_does_not_spin_on_a_half_closed_peer() {
     let name: ServerName<'_> = "localhost".try_into().unwrap();
     let mut tls = rustls::ClientConnection::new(client, name).unwrap();
     let mut tcp = TcpStream::connect(addr).expect("connect");
-    tcp.set_read_timeout(Some(Duration::from_millis(100)))
-        .unwrap();
+    tcp.set_read_timeout(Some(START_TIMEOUT)).unwrap();
     let shut = tcp.try_clone().unwrap();
     let mut stream = rustls::Stream::new(&mut tls, &mut tcp);
     stream.write_all(b"x").unwrap();
     stream.flush().unwrap();
-    let n_eagain = half_close_and_pause(&shut);
     let mut got = vec![0u8; BODY_LEN];
-    let n = read_full(&mut stream, &mut got);
+    stream.read_exact(&mut got[..1]).expect("the body starts");
+    let n_eagain = half_close_and_pause(&shut);
+    let n = 1 + read_full(&mut stream, &mut got[1..]);
 
     runtime.shutdown();
     for h in handles {
@@ -305,13 +310,14 @@ fn forward_held_does_not_spin_on_a_half_closed_peer() {
         .set_write_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     stream.write_all(&body(BODY_LEN)).expect("write the echo");
-    stream
-        .set_read_timeout(Some(Duration::from_millis(100)))
-        .unwrap();
+    stream.set_read_timeout(Some(START_TIMEOUT)).unwrap();
     let tcp = stream.try_clone().unwrap();
-    let n_eagain = half_close_and_pause(&tcp);
+    // The echo is under way before the FIN: a FIN that arrives first drops
+    // every held buffer.
     let mut got = vec![0u8; BODY_LEN];
-    let n = read_full(&mut stream, &mut got);
+    stream.read_exact(&mut got[..1]).expect("the echo starts");
+    let n_eagain = half_close_and_pause(&tcp);
+    let n = 1 + read_full(&mut stream, &mut got[1..]);
 
     runtime.shutdown();
     for h in handles {
@@ -376,8 +382,6 @@ mod forward_to {
             source
         });
         let (mut sink, _) = listener.accept().unwrap();
-        sink.set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
         let tcp = sink.try_clone().unwrap();
         let n_eagain = half_close_and_pause(&tcp);
         let mut got = vec![0u8; FORWARD_LEN];

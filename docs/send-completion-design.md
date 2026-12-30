@@ -138,7 +138,7 @@ been submitted, before it resubmits; while it is armed the timeout is the
 send's only operation in the kernel. A connection's sends go out one at a
 time, so one counter per connection serves them; a forward write keeps its
 own (`ForwardWriteState::wait_backoff`), and a close cancels its timeout as
-it does its poll. Measured in a 2 s pause by a half-closed peer
+it does its poll. Measured on Linux 7.2 in a 2 s pause by a half-closed peer
 (`tests/half_close_copy_send.rs`): the `sendmsg`-based sends (coalesced,
 recv-forward) got 15,386 and 13,469 `-EAGAIN` before, about 30 after; the
 `send`-based ones (one pool slot, TLS, a forward write to a socket) got none
