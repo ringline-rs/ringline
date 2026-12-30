@@ -51,15 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - A connection the acceptor had handed to a worker that had not yet taken it
-  is closed when the runtime stops. The acceptor sent workers raw descriptor
-  numbers, and a worker that exited with some still in its channel dropped
-  them unclosed: the process kept the descriptors and their clients never
-  saw the connection end until the process exited (on io_uring, hundreds of
-  descriptors over 100 shutdowns during connect bursts; on mio, a few). The
-  channel now carries an `OwnedFd`, so whatever drops a connection — a
-  worker leaving, or the acceptor finding every channel full or gone —
-  closes it. This matters to a process that goes on after stopping a
-  runtime, such as a test suite.
+  is closed when the runtime stops. On io_uring, 100 shutdowns during bursts
+  of connects left hundreds of descriptors open until the process exited, and
+  their clients saw no end; on mio, a few.
 - mio: a connection whose peer closed first (with a FIN, or an error such as
   a reset) is torn down when its task returns or closes it. The close took
   the closed receive side for a close already in progress and did nothing.
