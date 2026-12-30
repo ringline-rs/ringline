@@ -44,7 +44,8 @@ entry point; `on_tick` is a synchronous callback inside the worker loop.
 1. Revalidate configuration, select the worker count, check `RLIMIT_NOFILE`,
    and initialize metrics metadata.
 2. Create one bounded accepted-connection channel and one wake descriptor per
-   worker. The channel carries `(RawFd, SocketAddr)`.
+   worker. The channel carries `(OwnedFd, SocketAddr)`, so a connection still
+   queued when its worker exits is closed with the channel.
 3. Start configured resolver, process-spawner, and blocking pools. Mio can also
    create per-worker disk-I/O pools.
 4. Spawn `ringline-worker-{worker_id}` threads. Each optionally pins itself to a
