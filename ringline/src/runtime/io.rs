@@ -1193,10 +1193,11 @@ impl ConnCtx {
             forwarded: 0,
             sink_fd: sink.fd,
             is_file: sink.is_file,
-            _guard: ForwardToGuard {
+            guard: ForwardToGuard {
                 owner,
                 conn_index: self.conn_index,
                 generation: self.generation,
+                resolved: false,
             },
             _sink: PhantomData,
         }
@@ -1438,11 +1439,18 @@ impl ConnCtx {
     /// report a refusal, and flipping the flag on a recycled slot would make a
     /// *different* connection start holding its recv buffers. See #429.
     pub fn enable_recv_forward(&self) {
-        with_state(|driver, _| {
+        with_state(|driver, executor| {
             if driver.connections.generation(self.conn_index) != self.generation {
                 return;
             }
             driver.recv_forward[self.conn_index as usize] = true;
+            // The task that will forward owns the connection from here, even
+            // if it does other work before it first waits: a peer's FIN closes
+            // a connection from `connect` whose owner has ended.
+            let idx = self.conn_index as usize;
+            if !(executor.recv_waiters[idx] || executor.send_waiters[idx]) {
+                executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            }
         });
     }
 
@@ -1468,11 +1476,13 @@ impl ConnCtx {
     /// closes once that forward completes, or until the connection's
     /// `on_accept` task returns. A task that does neither keeps its connection
     /// slot and the held buffers. A connection from [`connect`](crate::connect)
-    /// closes when the task that last waited on it ends: call
+    /// closes when the task that last waited on it, or called
+    /// [`enable_recv_forward`](Self::enable_recv_forward), ends: to hand it to
+    /// another task, call `enable_recv_forward` in that task, and call
     /// [`close`](Self::close) if that task stops forwarding before the hold is
-    /// empty and goes on to other work. A failed send closes at once and drops the
-    /// hold. So does a reset before the FIN; one after it is noticed only by
-    /// the next send.
+    /// empty and goes on to other work. A failed send closes at once and drops
+    /// the hold. So does a reset before the FIN; one after it is noticed only
+    /// by the next send.
     #[cfg(has_io_uring)]
     pub fn forward_held(&self) -> io::Result<SendFuture> {
         with_state(|driver, executor| {
@@ -3127,7 +3137,7 @@ pub struct ForwardToFuture<'a> {
     sink_fd: RawFd,
     /// File sink (`pwrite` at `forwarded` as the offset) vs. socket sink.
     is_file: bool,
-    _guard: ForwardToGuard,
+    guard: ForwardToGuard,
     _sink: PhantomData<&'a SinkFd<'a>>,
 }
 
@@ -3139,6 +3149,7 @@ impl Future for ForwardToFuture<'_> {
         let me = self.get_mut();
         let r = me.step();
         if r.is_ready() {
+            me.guard.resolved = true;
             // The peer's FIN came while this forward still had bytes, and its
             // close waited for them (RINGLINE-189): the forward is over, so
             // start it.
@@ -3165,11 +3176,17 @@ struct ForwardToGuard {
     owner: usize,
     conn_index: u32,
     generation: u32,
+    /// The future has resolved. It can be kept and dropped while the next
+    /// forward on the connection runs, whose write is not this one's to stop.
+    resolved: bool,
 }
 
 #[cfg(has_io_uring)]
 impl Drop for ForwardToGuard {
     fn drop(&mut self) {
+        if self.resolved {
+            return;
+        }
         let (conn_index, generation) = (self.conn_index, self.generation);
         if try_with_state(|driver, _| drop_forward(driver, conn_index, generation)).is_none() {
             super::defer_forward_drop(self.owner, conn_index, generation);
@@ -3177,8 +3194,7 @@ impl Drop for ForwardToGuard {
     }
 }
 
-/// Stop the forward of a dropped [`ForwardToFuture`]; does nothing if it had
-/// resolved.
+/// Stop the forward of a [`ForwardToFuture`] dropped before it resolved.
 #[cfg(has_io_uring)]
 pub(crate) fn drop_forward(driver: &mut Driver, conn_index: u32, generation: u32) {
     let idx = conn_index as usize;

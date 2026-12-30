@@ -3560,6 +3560,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // A forward the task was running from another connection stops now: its
         // sink may have been closed with the task.
         crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
+        // Before the slot is free: a task accepted into it later in this batch
+        // would take the ended task's id and pass for the owner.
+        self.close_ownerless_fins();
         self.driver.connections.release(conn_index);
         // An outbound connection takes the slot without `reset_send_state`
         // until its connect completes; a flag left set would make a close
@@ -10789,6 +10792,55 @@ mod tests {
             matches!(poll(&mut el), std::task::Poll::Ready(Ok(6))),
             "only its own 6 bytes"
         );
+    }
+
+    /// A forward that has resolved can be kept and dropped while the next one
+    /// on the connection runs: the next one's write goes on.
+    #[test]
+    fn a_resolved_forward_dropped_late_leaves_the_next_one_alone() {
+        use std::os::fd::AsFd;
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let ci = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        let (sink, _peer) = make_socketpair();
+        let sinkfd = crate::runtime::io::SinkFd::socket(sink.as_fd());
+        let conn = ConnCtx::new(conn_index, generation);
+        let waker = noop_waker();
+        let mut first = with_driver_state(&mut el, || Box::pin(conn.forward_to(&sinkfd, 0)));
+        let p = with_driver_state(&mut el, || {
+            let mut cx = std::task::Context::from_waker(&waker);
+            first.as_mut().poll(&mut cx)
+        });
+        assert!(matches!(p, std::task::Poll::Ready(Ok(0))));
+
+        let _next = start_forward_on(&mut el, conn_index, 0, b"hello", &sinkfd);
+        with_driver_state(&mut el, || drop(first));
+        let state = el.driver.forward_write[ci].as_ref().expect("in flight");
+        assert!(!state.abandoned, "the next forward's write goes on");
+        assert!(!el.driver.forward_dropped[ci]);
+    }
+
+    /// The `Close` CQE that drops a task closes the outbound connections it
+    /// left with a FIN waiting before the task's slot, and with it the task's
+    /// id, can go to a connection accepted later in the same batch.
+    #[test]
+    fn a_dropped_tasks_deferred_fin_closes_before_its_id_is_reused() {
+        let mut el = make_test_loop();
+        let owner = accept_connection(&mut el);
+        let source = accept_connection(&mut el);
+        let si = source as usize;
+        el.driver.connections.get_mut(source).unwrap().outbound = true;
+        el.executor.owner_task[si] = Some(owner);
+        el.driver.recv_fin_deferred[si] = true;
+        el.driver.fin_deferred_outbound.push(source);
+
+        el.driver.close_connection(owner);
+        let generation = el.driver.connections.generation(owner);
+        let ud = UserData::encode(OpTag::Close, owner, generation);
+        el.test_dispatch_cqe(ud.raw(), 0, 0);
+        assert!(el.driver.send_queues[si].close_submitted);
+        assert!(el.driver.fin_deferred_outbound.is_empty());
     }
 
     /// A close that waits for the write of a future that is then dropped
