@@ -87,6 +87,14 @@ pub enum OpTag {
     /// PollAdd for POLLOUT after a forward write to a socket sink returned
     /// `-EAGAIN`. Payload = the connection generation at submit time.
     ForwardWritePollOut = 30,
+    /// PollAdd for POLLOUT after a zero-copy `sendmsg` returned `-EAGAIN`.
+    /// Payload = InFlightSendSlab index whose remaining bytes to resubmit
+    /// when writable.
+    SendMsgZcPollOut = 31,
+    /// Timeout before resubmitting a zero-copy `sendmsg` whose POLLOUT poll
+    /// completed without POLLOUT (the peer has shut down its write half, so
+    /// the poll reports `POLLRDHUP` at once). Payload = InFlightSendSlab index.
+    SendMsgZcRetry = 32,
 }
 
 impl OpTag {
@@ -123,6 +131,8 @@ impl OpTag {
             28 => Some(OpTag::RecvFallback),
             29 => Some(OpTag::ForwardWrite),
             30 => Some(OpTag::ForwardWritePollOut),
+            31 => Some(OpTag::SendMsgZcPollOut),
+            32 => Some(OpTag::SendMsgZcRetry),
             _ => None,
         }
     }
