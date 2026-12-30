@@ -10313,34 +10313,41 @@ mod tests {
     /// address: the owner check has to tell them apart by more than that.
     #[test]
     fn a_sleep_from_an_earlier_loop_does_not_release_a_later_loops_slot() {
-        let mut stale = None;
-        for round in 0..2 {
-            let mut el = make_test_loop();
-            let (sleep, slot) = arm_sleep(&mut el, false, std::time::Duration::from_secs(60));
-            if round == 0 {
-                stale = Some((sleep, slot));
-                continue;
+        for queued in [false, true] {
+            let mut stale = None;
+            for round in 0..2 {
+                let mut el = make_test_loop();
+                let (sleep, slot) = arm_sleep(&mut el, false, std::time::Duration::from_secs(60));
+                if round == 0 {
+                    stale = Some((sleep, slot));
+                    continue;
+                }
+                let (stale_sleep, stale_slot) = stale.take().unwrap();
+                assert_eq!(stale_slot, slot, "both loops use the same slot index");
+                let generations = el.executor.timer_pool.generations.clone();
+                // Dropped with no driver installed the sleep is queued, and
+                // `release_orphans` checks its owner; otherwise the drop does.
+                if queued {
+                    drop(stale_sleep);
+                } else {
+                    with_driver_state(&mut el, || drop(stale_sleep));
+                }
+                crate::runtime::release_orphans(&mut el.driver, &mut el.executor);
+                assert_eq!(
+                    el.executor.timer_pool.generations, generations,
+                    "the earlier loop's sleep released a slot of the later loop"
+                );
+                let mut free = Vec::new();
+                while let Some((s, _)) = el.executor.timer_pool.allocate(0) {
+                    free.push(s);
+                }
+                assert!(!free.contains(&slot), "the live sleep's slot was freed");
+                assert_eq!(free.len(), el.executor.timer_pool.capacity() - 1);
+                for s in free {
+                    el.executor.timer_pool.release(s);
+                }
+                with_driver_state(&mut el, || drop(sleep));
             }
-            let (stale_sleep, stale_slot) = stale.take().unwrap();
-            assert_eq!(stale_slot, slot, "both loops use the same slot index");
-            let generations = el.executor.timer_pool.generations.clone();
-            // Dropped here with the driver installed, and queued without it.
-            with_driver_state(&mut el, || drop(stale_sleep));
-            crate::runtime::release_orphans(&mut el.driver, &mut el.executor);
-            assert_eq!(
-                el.executor.timer_pool.generations, generations,
-                "the earlier loop's sleep released a slot of the later loop"
-            );
-            let mut free = Vec::new();
-            while let Some((s, _)) = el.executor.timer_pool.allocate(0) {
-                free.push(s);
-            }
-            assert!(!free.contains(&slot), "the live sleep's slot was freed");
-            assert_eq!(free.len(), el.executor.timer_pool.capacity() - 1);
-            for s in free {
-                el.executor.timer_pool.release(s);
-            }
-            with_driver_state(&mut el, || drop(sleep));
         }
     }
 

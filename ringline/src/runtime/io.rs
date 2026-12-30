@@ -3807,6 +3807,9 @@ pub fn sleep(duration: Duration) -> SleepFuture {
 
 /// Future returned by [`sleep()`] or [`sleep_until()`]. Completes after
 /// the configured duration or at the given deadline.
+///
+/// The worker that armed the timer completes it. Polled on another worker, a
+/// `SleepFuture` whose timer is already armed stays pending.
 pub struct SleepFuture {
     duration: Duration,
     /// None until first poll, then Some(slot_index).
@@ -3820,9 +3823,9 @@ pub struct SleepFuture {
     absolute: Option<Deadline>,
 }
 
-/// Identifies a worker's timer pool, so a `SleepFuture` dropped on another
-/// worker (the future is `Send`) does not release its slot into the wrong
-/// pool.
+/// Identifies a worker's timer pool, so a `SleepFuture` dropped or polled on
+/// another worker (the future is `Send`) does not touch that worker's slot of
+/// the same index.
 pub(crate) fn timer_pool_id(executor: &crate::runtime::Executor) -> usize {
     executor.timer_pool.id
 }
