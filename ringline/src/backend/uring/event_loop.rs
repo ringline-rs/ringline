@@ -4620,11 +4620,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         else {
             return;
         };
+        // Compared with the deadline each timer was armed *for*, not the
+        // instant it fires (a millisecond later): comparing with the latter
+        // never matched, and a new timeout went in on every loop pass.
         if self
             .driver
             .handshake_timers
             .iter()
-            .any(|&(_, at, _)| at <= next)
+            .any(|&(_, armed_for, _)| armed_for <= next)
         {
             return;
         }
@@ -4647,7 +4650,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             .submit_timeout(&*ts as *const _, ud)
             .is_ok()
         {
-            self.driver.handshake_timers.push((id, now + wait, ts));
+            self.driver.handshake_timers.push((id, next, ts));
         }
     }
 
@@ -11211,6 +11214,50 @@ mod tests {
             !el.driver.tick_timeout_armed,
             "tick_timeout_armed not cleared"
         );
+    }
+
+    // ── TLS handshake timer ────────────────────────────────────────
+
+    /// One `HandshakeTimeout` in flight covers the earliest deadline: arming
+    /// again on later loop passes adds none, an earlier deadline adds one,
+    /// and the timer's CQE retires it.
+    #[test]
+    fn handshake_timer_is_armed_once_per_earliest_deadline() {
+        let mut el = make_test_loop();
+        let max = el.driver.connections.max_slots();
+        let mut table = crate::tls::TlsTable::new(max, None, None);
+        let now = std::time::Instant::now();
+        table.arm_handshake_deadline_for_test(0, now + std::time::Duration::from_secs(60));
+        el.driver.tls_table = Some(table);
+
+        for _ in 0..100 {
+            el.arm_handshake_timer();
+        }
+        assert_eq!(el.driver.handshake_timers.len(), 1);
+
+        // A later deadline is covered by the timer already in flight.
+        el.driver
+            .tls_table
+            .as_mut()
+            .unwrap()
+            .arm_handshake_deadline_for_test(1, now + std::time::Duration::from_secs(90));
+        el.arm_handshake_timer();
+        assert_eq!(el.driver.handshake_timers.len(), 1);
+
+        // An earlier one needs its own.
+        el.driver
+            .tls_table
+            .as_mut()
+            .unwrap()
+            .arm_handshake_deadline_for_test(2, now + std::time::Duration::from_secs(5));
+        el.arm_handshake_timer();
+        el.arm_handshake_timer();
+        assert_eq!(el.driver.handshake_timers.len(), 2);
+
+        let id = el.driver.handshake_timers[0].0;
+        let ud = UserData::encode(OpTag::HandshakeTimeout, 0, id);
+        el.test_dispatch_cqe(ud.raw(), -62, 0);
+        assert_eq!(el.driver.handshake_timers.len(), 1);
     }
 
     // ── UDP send error metric test ─────────────────────────────────

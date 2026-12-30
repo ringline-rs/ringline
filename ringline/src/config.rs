@@ -3,6 +3,11 @@ use std::net::SocketAddr;
 use crate::buffer::fixed::MemoryRegion;
 
 /// TLS configuration. Pass a pre-built rustls ServerConfig.
+///
+/// An accepted TLS connection whose handshake has not completed 60 s after
+/// it was accepted is closed, without `on_accept` running, so a client that
+/// connects and sends nothing (or sends slowly) cannot hold a slot for longer
+/// than that. The limit is fixed; data received during it does not extend it.
 #[derive(Clone)]
 pub struct TlsConfig {
     /// Pre-built rustls ServerConfig. User loads certs/keys and configures ALPN etc.
@@ -1042,13 +1047,16 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set TLS server configuration.
+    /// Set TLS server configuration. A handshake that has not completed
+    /// 60 s after accept closes the connection (see [`TlsConfig`]).
     pub fn tls(mut self, config: TlsConfig) -> Self {
         self.config.tls = Some(config);
         self
     }
 
-    /// Set TLS client configuration for outbound connections.
+    /// Set TLS client configuration for outbound connections. A
+    /// `connect_tls` whose handshake has not completed 60 s after the call
+    /// fails with `ErrorKind::TimedOut`.
     pub fn tls_client(mut self, config: TlsClientConfig) -> Self {
         self.config.tls_client = Some(config);
         self

@@ -404,7 +404,9 @@ pub(crate) struct Driver {
     /// Whether a tick timeout SQE is currently in-flight.
     pub(crate) tick_timeout_armed: bool,
     /// In-flight `HandshakeTimeout` SQEs that wake the worker for a TLS
-    /// handshake deadline: (id, instant it fires at, its timespec). The
+    /// handshake deadline: (id, the deadline it was armed for, its
+    /// timespec). At most one is armed per deadline that was the earliest
+    /// when it was armed, so this stays a handful of entries. The
     /// timespec is boxed so it stays where the SQE points until the CQE.
     pub(crate) handshake_timers: Vec<(u32, std::time::Instant, Box<io_uring::types::Timespec>)>,
     pub(crate) next_handshake_timer_id: u32,

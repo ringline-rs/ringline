@@ -424,6 +424,12 @@ impl TlsTable {
         self.handshake_deadline_of[conn_index as usize] = Some(key);
     }
 
+    /// Arm a handshake deadline without creating TLS state (tests only).
+    #[cfg(test)]
+    pub(crate) fn arm_handshake_deadline_for_test(&mut self, conn_index: u32, at: Instant) {
+        self.arm_handshake_deadline(conn_index, at);
+    }
+
     /// Drop the handshake deadline of `conn_index`, if it has one.
     fn disarm_handshake_deadline(&mut self, conn_index: u32) {
         if let Some(key) = self.handshake_deadline_of[conn_index as usize].take() {

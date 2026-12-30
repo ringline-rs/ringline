@@ -198,7 +198,11 @@ fn silent_clients_give_their_slots_back_at_the_limit() {
     // Let the acceptor hand all four to the worker.
     std::thread::sleep(Duration::from_millis(200));
 
-    // Within the limit the four still hold every slot.
+    // Within the limit the four hold every slot: a fifth is turned away.
+    assert!(
+        tls_echo(addr, &certs).is_err(),
+        "a fifth client was served while four silent ones held every slot"
+    );
     for s in &mut silent {
         assert!(
             !closed_by_server(s, Duration::from_millis(10)),
@@ -206,17 +210,19 @@ fn silent_clients_give_their_slots_back_at_the_limit() {
         );
     }
 
+    // Past the limit the slots are free again: a fifth client is served.
+    std::thread::sleep((start + LIMIT + LIMIT / 5).saturating_duration_since(Instant::now()));
+    tls_echo(addr, &certs).expect("a client after the limit is served");
+
+    // And the four silent ones were closed, not before the limit.
     for s in &mut silent {
         let at = wait_closed(s, LIMIT * 3).expect("a silent client was never closed");
         let after = at - start;
         assert!(
-            after >= LIMIT - Duration::from_millis(100),
-            "closed after {after:?}, before the {LIMIT:?} limit"
+            after >= LIMIT - Duration::from_millis(100) && after < LIMIT * 2,
+            "closed after {after:?}, expected about {LIMIT:?}"
         );
     }
-
-    // The slots are free again: a fifth client is served.
-    tls_echo(addr, &certs).expect("a client after the limit is served");
     stop(shutdown, handles);
 }
 
