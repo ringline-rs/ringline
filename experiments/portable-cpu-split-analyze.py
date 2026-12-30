@@ -4,22 +4,26 @@
 
 RUNS_JSONL is the client's runs.jsonl; SERVER_LOGS_DIR is server-logs.tgz
 extracted (perf/<n>-{hwc,tp}.csv, perf/<n>-<mode>.times, snap/<n>-a.json,
-snap/<n>-b.json, metrics/<n>.json). Runs with `error` or `rig_invalid` are
-dropped and counted.
+snap/<n>-b.json, metrics/<n>.json). Runs with `error` or `rig_invalid`, a
+client, server or perf exit status other than 0, or a multiplexed counter are
+dropped and listed.
 
 Per run (ops = ops_per_sec x the window in question):
   cpu        server threads' schedstat CPU over the rig's window / ops
              (runs.jsonl cpu_ns_per_op), quoted from `none` runs only
   utime, stime, wk_run  server threads' user and system CPU (clock ticks)
              and the worker threads' schedstat run time, per op, between the
-             two snapshots
+             two snapshots; ksoft: every ksoftirqd thread's schedstat run
+             time per op, and cpu_ksoft = cpu + ksoft (none runs)
   hwc        guest-wide user and kernel instructions and cycles per op
              (u_ins, k_ins, u_cyc, k_cyc) and IPC, summed over vCPUs; the
              same on the vCPUs that ran a busy worker (act_*): a worker is
              busy when its run time between the snapshots is at least 5% of
-             the busiest worker's. perf's window is from perf/<n>-hwc.times.
-             act_cyc_per_run_ns: busy workers' vCPU cycles per ns of the
-             workers' schedstat run time (both per op, same run)
+             the busiest worker's. The window is perf's own enabled time
+             (median over vCPUs); a run with a counter that ran less than
+             100% of it is dropped. act_cyc_per_run_ns: busy workers' vCPU
+             cycles per ns of the workers' plus those vCPUs' ksoftirqd
+             schedstat run time (both per op, same run)
   tp         per op: io_uring_enter calls (enter), io_uring_submit_req
              (sqe), io_uring_complete (cqe), io_uring_task_add (task_add),
              io_uring_local_work_run (lwr), all syscalls (sys), context
@@ -48,7 +52,8 @@ def num(s):
 
 
 def perf_csv(path):
-    """perf stat -x, rows -> list of (cpu or None, event, value)."""
+    """perf stat -x, rows -> list of (cpu or None, event, value, enabled ns,
+    percent of the enabled time the counter ran)."""
     out = []
     if not os.path.exists(path):
         return out
@@ -60,17 +65,37 @@ def perf_csv(path):
             cpu, row = row[0], row[1:]
         if len(row) < 3:
             continue
-        out.append((cpu, row[2], num(row[0])))
+        out.append((cpu, row[2], num(row[0]), num(row[3]) if len(row) > 3 else None,
+                    num(row[4]) if len(row) > 4 else None))
     return out
 
 
-def perf_secs(logs, n, mode):
+def perf_rc(logs, n, mode):
+    """perf's exit status from perf/<n>-<mode>.times, or None."""
     p = os.path.join(logs, "perf", "%d-%s.times" % (n, mode))
     try:
-        f = open(p).read().split()
-        return (int(f[1]) - int(f[0])) / 1e9
+        return int(open(p).read().split()[2])
     except (OSError, IndexError, ValueError):
         return None
+
+
+def ncpus(logs, n):
+    sn = snaps(logs, n)
+    return len([k for k in sn[0]["stat"] if k != "cpu"]) if sn else None
+
+
+def counted_window(rows, ncpu):
+    """The counting window in s from perf's own enabled times: the median
+    per-vCPU enabled time for per-vCPU rows (-A), else instructions:u's
+    enabled time (summed over the vCPUs by perf -a) / ncpu. None if any
+    counter was multiplexed (ran less than 100% of its enabled time)."""
+    if any(pct is not None and pct < 100 for _, _, _, _, pct in rows):
+        return None
+    per_cpu = [en for cpu, _, _, en, _ in rows if cpu is not None and en]
+    if per_cpu:
+        return st.median(per_cpu) / 1e9
+    en = next((en for cpu, ev, _, en, _ in rows if ev == "instructions:u" and en), None)
+    return en / ncpu / 1e9 if en and ncpu else None
 
 
 def snaps(logs, n):
@@ -123,6 +148,20 @@ def per_run(r, logs):
             if t["comm"].startswith("rl-work-"):
                 wk[t["tid"]] = (t["run_ns"] - x["run_ns"], t["cpu"])
         ops = ops_s * win
+        ka = {t["tid"]: t for t in a.get("ksoftirqd", [])}
+        ksoft = 0
+        ksoft_cpu = {}
+        for t in b.get("ksoftirqd", []):
+            x = ka.get(t["tid"])
+            if x:
+                c = "CPU%d" % t["cpu"]
+                ksoft += t["run_ns"] - x["run_ns"]
+                ksoft_cpu[c] = ksoft_cpu.get(c, 0) + t["run_ns"] - x["run_ns"]
+        if b.get("ksoftirqd") is not None:
+            m["ksoft@" + mode] = ksoft / ops
+            if mode == "none" and r.get("cpu_ns_per_op") is not None:
+                m["ksoft"] = ksoft / ops
+                m["cpu_ksoft"] = r["cpu_ns_per_op"] + ksoft / ops
         m["utime@" + mode] = ut * tick / ops
         m["stime@" + mode] = stt * tick / ops
         if wk:
@@ -130,11 +169,15 @@ def per_run(r, logs):
             m["wk_run@" + mode] = sum(v[0] for v in wk.values()) / ops
             m["n_busy@" + mode] = sum(1 for v in wk.values() if v[0] >= 0.05 * top)
             act_cpus = {"CPU%d" % v[1] for v in wk.values() if v[0] >= 0.05 * top}
-    secs = perf_secs(logs, r["n"], mode)
+            m["ksoft_act@" + mode] = sum(ksoft_cpu.get(c, 0) for c in act_cpus) / ops
+    rows = perf_csv(os.path.join(logs, "perf", "%d-%s.csv" % (r["n"], mode))) if mode in ("hwc", "tp") else []
+    secs = counted_window(rows, ncpus(logs, r["n"])) if rows else None
+    if secs:
+        m["perf_window_s@" + mode] = secs
     if mode == "hwc" and secs:
         ops = ops_s * secs
         tot, act = {}, {}
-        for cpu, ev, v in perf_csv(os.path.join(logs, "perf", "%d-hwc.csv" % r["n"])):
+        for cpu, ev, v, _, _ in rows:
             if v is None:
                 continue
             tot[ev] = tot.get(ev, 0) + v
@@ -156,8 +199,11 @@ def per_run(r, logs):
         # (schedstat): below the guest's clock rate when run time includes
         # time the vCPU spent outside guest mode (VM exits) or other threads
         # ran there; a difference between arms is time without guest cycles.
+        # ksoftirqd run time on those vCPUs is added to the denominator:
+        # its cycles are in the vCPUs' counts.
         if m.get("wk_run@hwc") and "act_u_cyc" in m and "act_k_cyc" in m:
-            m["act_cyc_per_run_ns"] = (m["act_u_cyc"] + m["act_k_cyc"]) / m["wk_run@hwc"]
+            m["act_cyc_per_run_ns"] = (m["act_u_cyc"] + m["act_k_cyc"]) / (
+                m["wk_run@hwc"] + m.get("ksoft_act@hwc", 0))
     if mode == "tp" and secs:
         ops = ops_s * secs
         names = {"instructions:u": "g_u_ins", "instructions:k": "g_k_ins", "context-switches": "cs",
@@ -165,7 +211,7 @@ def per_run(r, logs):
                  "sched:sched_wakeup": "wakeup", "io_uring:io_uring_submit_req": "sqe",
                  "io_uring:io_uring_complete": "cqe", "io_uring:io_uring_task_add": "task_add",
                  "io_uring:io_uring_local_work_run": "lwr"}
-        for cpu, ev, v in perf_csv(os.path.join(logs, "perf", "%d-tp.csv" % r["n"])):
+        for cpu, ev, v, _, _ in rows:
             if ev in names and v is not None:
                 m[names[ev]] = m.get(names[ev], 0) + v / ops
         if m.get("enter"):
@@ -187,14 +233,32 @@ def main(argv):
     runs_path, logs = argv[1], argv[2]
     jout = argv[argv.index("--json") + 1] if "--json" in argv else None
     runs = [json.loads(l) for l in open(runs_path) if l.strip()]
-    dropped = [r for r in runs if r.get("error") or r.get("rig_invalid")]
-    good = [r for r in runs if not (r.get("error") or r.get("rig_invalid"))]
+    def why_drop(r):
+        if r.get("error") or r.get("rig_invalid"):
+            return r.get("error") or r.get("rig_invalid")
+        if r.get("client_rc") != 0:
+            return "client_rc %s" % r.get("client_rc")
+        if r.get("server_stop") != "ok~0":
+            return "server_stop %s" % r.get("server_stop")
+        if r["mode"] != "none":
+            rc = perf_rc(logs, r["n"], r["mode"])
+            if rc != 0:
+                return "perf exit %s" % rc
+            if r["mode"] in ("hwc", "tp"):
+                rows = perf_csv(os.path.join(logs, "perf", "%d-%s.csv" % (r["n"], r["mode"])))
+                if not rows or counted_window(rows, ncpus(logs, r["n"])) is None:
+                    return "perf counters multiplexed, missing or without a window"
+        return None
+    for r in runs:
+        r["_drop"] = why_drop(r)
+    dropped = [r for r in runs if r["_drop"]]
+    good = [r for r in runs if not r["_drop"]]
     out = sys.stdout.write
     out("# portable-cpu-split counter totals\n\nCommand: %s\n\n" % " ".join(["portable-cpu-split-analyze.py"] + argv[1:]))
     out("Runs: %d, dropped %d.\n\n" % (len(runs), len(dropped)))
     for r in dropped:
         out("- dropped n=%d %s %s %s round %d: %s\n" % (r["n"], r["cell"], r["arm"], r["mode"], r["idx"],
-                                                       r.get("error") or r.get("rig_invalid")))
+                                                       r["_drop"]))
     per = {}
     for r in good:
         per[(r["cell"], r["arm"], r["idx"])] = (r, per_run(r, logs))
