@@ -155,10 +155,9 @@ fn a_failed_send_ends_the_connection() {
     let Some(seen) = seen else {
         // mio removed the task after the write error, before it was polled
         // again: the connection ended.
-        assert!(
-            cfg!(not(has_io_uring)),
-            "the task ended without recording what it saw"
-        );
+        if cfg!(has_io_uring) {
+            panic!("the task ended without recording what it saw");
+        }
         eprintln!("the task was removed before it recorded");
         runtime.shutdown();
         for h in handles {
