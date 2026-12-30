@@ -105,10 +105,8 @@ fn a_half_closed_peer_gets_the_whole_guarded_send() {
         std::thread::sleep(Duration::from_millis(200));
         read = read_full(&mut stream, &mut got[head..]).map(|n| head + n);
     }
-    // After the last byte the connection closes. (On mio a connection the
-    // peer closed first is not closed when its task ends, RINGLINE-177, so
-    // only io_uring checks for the end.)
-    let end = if cfg!(has_io_uring) && read.is_ok() {
+    // After the last byte the connection closes.
+    let end = if read.is_ok() {
         let mut one = [0u8; 1];
         Some(stream.read(&mut one))
     } else {

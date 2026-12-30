@@ -488,6 +488,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
+        // The receive side is finished (peer FIN, read error, or a
+        // requested close); the stream is only still registered for sends
+        // still draining. Nothing to read.
+        if self.driver.recv_closed(conn_index) {
+            return;
+        }
+
         // Check if this is a TLS connection.
         let is_tls = self
             .driver
@@ -525,6 +532,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             }
                         }
                         self.executor.wake_recv(conn_index);
+                        self.close_if_handshaking(
+                            conn_index,
+                            io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "peer closed the connection during the TLS handshake",
+                            ),
+                        );
                         break;
                     }
                     Ok(n) => n,
@@ -532,12 +546,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         self.driver.tcp_streams[idx] = Some(stream);
                         break;
                     }
-                    Err(_) => {
+                    Err(e) => {
                         self.driver.tcp_streams[idx] = Some(stream);
                         if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                             cs.recv_mode = RecvMode::Closed;
                         }
                         self.executor.wake_recv(conn_index);
+                        self.close_if_handshaking(conn_index, e);
                         break;
                     }
                 };
@@ -588,6 +603,25 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
                         // Wake recv waiter if data accumulated during handshake.
                         self.executor.wake_recv(conn_index);
+
+                        // The bytes that completed the handshake may also
+                        // have held the peer's close_notify, which this
+                        // result does not report. End the receive side, or a
+                        // task reading to the end waits for a FIN the peer
+                        // may send only after the reply. No close is
+                        // requested: the new task has not run yet.
+                        let peer_closed = self
+                            .driver
+                            .tls_table
+                            .as_mut()
+                            .and_then(|t| t.get_mut(conn_index))
+                            .is_some_and(|tc| tc.peer_sent_close_notify);
+                        if peer_closed {
+                            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                                cs.recv_mode = RecvMode::Closed;
+                            }
+                            break;
+                        }
                     }
                     crate::tls::TlsRecvResult::Ok => {
                         self.executor.wake_recv(conn_index);
@@ -685,6 +719,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     break;
                 }
             }
+        }
+    }
+
+    /// The read side of a TLS connection ended with `err`. If its handshake
+    /// has not completed, fail the connect waiting for it, if any, and close
+    /// the connection: an accepted one has no task yet, so nothing else would
+    /// close it.
+    fn close_if_handshaking(&mut self, conn_index: u32, err: io::Error) {
+        if self
+            .driver
+            .connections
+            .get(conn_index)
+            .is_some_and(|c| !c.established)
+        {
+            self.executor.wake_connect(conn_index, Err(err));
+            self.driver.close_connection(conn_index);
         }
     }
 
@@ -893,7 +943,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         for conn_index in dirty {
             let idx = conn_index as usize;
             self.driver.sends_dirty_flag[idx] = false;
-            if self.driver.pending_sends[idx].is_empty() {
+            // A close that waits for its sends has registered for the next
+            // writable event itself (`drain_pending_closes`), and
+            // `handle_writable` flushes them. Visiting it on every pass
+            // would cost every other connection of the worker a system call
+            // per waiting close.
+            if self.driver.pending_sends[idx].is_empty()
+                || self.driver.send_queues[idx].close_deferred
+            {
                 continue;
             }
             // Register writable interest so mio tells us when we can write.
@@ -912,12 +969,52 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Finish teardown for connections closed since the last drain.
+    /// Finish teardown for connections whose close was requested, once
+    /// their queued sends have drained.
+    ///
+    /// An entry whose `pending_sends` is still non-empty (and whose stream
+    /// is still open) stays for a later pass. It is registered for writable
+    /// events, `handle_writable` sends what the socket takes, and once the
+    /// last bytes are taken the close goes ahead here. A write error clears
+    /// `pending_sends` (`fail_connection_on_send_error`), which also ends the
+    /// wait; a peer that stops reading holds the slot until the write
+    /// errors (or `tcp_user_timeout`, when set, expires).
+    ///
     /// Executor cleanup runs first — the slot must not be released (and
     /// reusable) while a stale parked future, waiter flags, or a recv-sink
     /// raw pointer still reference it.
     fn drain_pending_closes(&mut self) {
-        while let Some(conn_index) = self.driver.pending_closes.pop() {
+        let mut i = 0;
+        while i < self.driver.pending_closes.len() {
+            let conn_index = self.driver.pending_closes[i];
+            let idx = conn_index as usize;
+            debug_assert!(
+                self.driver.send_queues[idx].close_pending,
+                "pending_closes entry {conn_index} without close_pending"
+            );
+            // Try the socket once before waiting, whatever `writable` says.
+            // The flush pass skips a socket not yet reported writable, which
+            // on a new connection is the case for its first reply: if this
+            // pass is the last before shutdown, no later one would send it.
+            if !self.driver.send_queues[idx].close_deferred
+                && let Err(e) = self.driver.flush_sends(conn_index)
+            {
+                self.fail_connection_on_send_error(conn_index, e);
+            }
+            let sends_drained =
+                self.driver.pending_sends[idx].is_empty() || self.driver.tcp_streams[idx].is_none();
+            if !sends_drained {
+                if !self.driver.send_queues[idx].close_deferred {
+                    self.driver.send_queues[idx].close_deferred = true;
+                    // The socket took no more just now, so this reports the
+                    // next time it does. Each later flush also ends in
+                    // `WouldBlock`, which arms the next event.
+                    self.driver.register_writable(conn_index);
+                }
+                i += 1;
+                continue;
+            }
+            self.driver.pending_closes.swap_remove(i);
             self.executor.remove_connection(conn_index);
             self.driver.finish_close(conn_index);
         }
