@@ -446,6 +446,9 @@ pub(crate) enum Orphan {
     },
     /// A `Child::wait` future's `pidfd_waiters` and `pidfd_results` entries.
     Wait { owner: usize, seq: u32 },
+    /// A `SpawnFuture`'s `pending_spawns` entry, and with it a delivered
+    /// child's pidfd.
+    Spawn { owner: usize, request_id: u64 },
 }
 
 thread_local! {
@@ -503,6 +506,11 @@ pub(crate) fn release_orphans(driver: &mut crate::backend::Driver, executor: &mu
             Orphan::Wait { owner, seq } => {
                 if owner == worker {
                     executor.release_wait(seq);
+                }
+            }
+            Orphan::Spawn { owner, request_id } => {
+                if owner == worker {
+                    crate::process::release_spawn(executor, request_id);
                 }
             }
         }

@@ -300,6 +300,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   nothing; when the child exited, its result was stored with no future to
   take it and stayed for the worker's lifetime. Backport of the wait part
   of #578.
+- `ringline`: a `process::Command::spawn` future dropped with its
+  connection's task removes its entry, and closes the child's pidfd if the
+  spawn's result had arrived. The task is dropped at connection teardown,
+  outside any task poll, where the future removed nothing, so each such
+  spawn kept its child's pidfd open for the worker's lifetime (10 of 10 in
+  a test). Backport of the spawn part of #578.
 - A stopped runtime's acceptor no longer takes a connection meant for a
   socket opened after the shutdown. `ShutdownHandle::shutdown` closed the
   listening descriptor while the acceptor thread could still use its number;

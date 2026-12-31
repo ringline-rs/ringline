@@ -276,7 +276,10 @@ impl Command {
                 })
                 .map_err(|_| io::Error::other("spawner pool shut down"))?;
 
-            Ok(SpawnFuture { request_id })
+            Ok(SpawnFuture {
+                request_id,
+                owner: crate::runtime::io::timer_pool_id(executor),
+            })
         })
         .unwrap_or_else(|| Err(io::Error::other("called outside executor")))
     }
@@ -285,6 +288,8 @@ impl Command {
 /// Future returned by [`Command::spawn()`]. Resolves to a [`Child`].
 pub struct SpawnFuture {
     request_id: u64,
+    /// The worker whose executor holds `request_id` (`timer_pool_id`).
+    owner: usize,
 }
 
 impl Drop for SpawnFuture {
@@ -293,16 +298,31 @@ impl Drop for SpawnFuture {
         // must not leak its map entry — and, worse, the spawner's response
         // (containing an OPEN PIDFD) would be stored into the entry and
         // never taken. Mark the entry as abandoned by removing it; the
-        // deliver path closes the pidfd when no entry is waiting.
-        let _ = try_with_state(|_driver, executor| {
-            // Response already arrived but was never consumed — close the
-            // pidfd so it doesn't leak.
-            if let Some((_, Some(Ok(r)))) = executor.pending_spawns.remove(&self.request_id) {
-                unsafe {
-                    libc::close(r.pidfd);
-                }
+        // deliver path closes the pidfd when no entry is waiting. Only the
+        // owning worker's executor holds the entry: dropped elsewhere (the
+        // future is `Send`), it stays.
+        let released = try_with_state(|_driver, executor| {
+            if crate::runtime::io::timer_pool_id(executor) == self.owner {
+                release_spawn(executor, self.request_id);
             }
         });
+        // Outside a task poll (a connection's task dropped at teardown).
+        if released.is_none() {
+            crate::runtime::defer_release(crate::runtime::Orphan::Spawn {
+                owner: self.owner,
+                request_id: self.request_id,
+            });
+        }
+    }
+}
+
+/// Remove a dropped `SpawnFuture`'s entry. A response that already arrived
+/// was never consumed: close its pidfd so it does not leak.
+pub(crate) fn release_spawn(executor: &mut crate::runtime::Executor, request_id: u64) {
+    if let Some((_, Some(Ok(r)))) = executor.pending_spawns.remove(&request_id) {
+        unsafe {
+            libc::close(r.pidfd);
+        }
     }
 }
 
