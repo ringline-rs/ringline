@@ -475,21 +475,30 @@ pub(crate) struct Driver {
     /// are preserved. Two failed attempts fail the send waiter and close the
     /// connection, mirroring `pending_copy_retries`.
     pub(crate) pending_send_retries: Vec<(u32, u32, u8)>,
-    /// Connections whose close was requested and whose finalize is owed to
-    /// the event loop's end-of-iteration drain: `close_connection` (peer
-    /// FIN, close_notify, read error, task exit, setup failure)
-    /// registers a connection it closes with nothing outstanding,
-    /// `DriverCtx::close` registers every close it requests, and
-    /// `defer_finalize_close` registers it from the completion that drains
-    /// its sends, chain, `Shutdown` or forward write. The drain runs
+    /// Connections whose close was requested and whose finalize is owed to the
+    /// event loop's end-of-iteration drain: `close_connection` (for example on
+    /// a peer FIN, close_notify, read error or setup failure) registers a
+    /// connection it closes with nothing outstanding, `DriverCtx::close`
+    /// registers every close it requests, and `defer_finalize_close` registers
+    /// a close the peer or the runtime asked for from the completion that
+    /// drains its sends, chain, `Shutdown` or forward write. The drain runs
     /// after `poll_ready_tasks`, so a task woken by the peer's FIN is polled
     /// and a send it queues in that poll drains before the Close (#371). A
     /// close registered after the drain (at the top of the next iteration)
     /// keeps the loop from blocking until the drain has run. The drain
     /// re-drives `try_finalize_close` for each; an entry with work still
     /// outstanding is dropped and registered again by the completion that
-    /// drains it. A send error is the exception: `end_after_send_error`
-    /// commits at once.
+    /// drains it, or the Close is committed there.
+    ///
+    /// Some closes do not wait for the drain. `close_by_app` commits an
+    /// application's close at once when nothing is outstanding. With work
+    /// outstanding, the completion that drains the last of it commits any
+    /// close with `close_by_app` set (`defer_finalize_close`), including one
+    /// from `DriverCtx::close`; a `DriverCtx::close` with nothing outstanding
+    /// waits for the drain. `end_after_send_error` and `force_finalize_close`
+    /// commit at once, unless a `Shutdown` or forward write (for the first,
+    /// also a chain) is still in the kernel; its completion then goes
+    /// through `defer_finalize_close`.
     pub(crate) pending_finalize_closes: Vec<u32>,
     /// Scratch buffers swapped with the corresponding `pending_*_retries`
     /// queue at drain time so the per-tick drain reuses a single allocation
@@ -1275,10 +1284,11 @@ impl Driver {
         // (`defer_finalize_close`). Either way the event loop's
         // end-of-iteration drain commits it, after the task poll, so a send
         // the woken task queues goes out first (#371, #771). An
-        // application's close (`close_by_app`, `DriverCtx::close`) is
-        // committed at once instead, or by that completion;
-        // `end_after_send_error` and `force_finalize_close` also commit at
-        // once.
+        // application's close does not wait for the drain: `close_by_app`
+        // commits it at once, or that completion does. `DriverCtx::close`
+        // does not come through here; with nothing outstanding it waits for
+        // the drain. `end_after_send_error` and `force_finalize_close` call
+        // `try_finalize_close` themselves.
         let state = &mut self.send_queues[conn_index as usize];
         state.close_pending = true;
         if state.in_flight {
@@ -1308,31 +1318,37 @@ impl Driver {
     /// Submit the deferred `Close` SQE once every pending send for
     /// this connection has either completed or been finally given up
     /// on. Called from the event loop's end-of-iteration drain of
-    /// `pending_finalize_closes`, from `force_finalize_close`, and from
-    /// `end_after_send_error`. The completion handlers do not call it: they
-    /// call `defer_finalize_close`, so that when the last gating CQE lands
-    /// in the same batch as the peer's FIN, the Close is committed after
-    /// the task the FIN woke has been polled.
+    /// `pending_finalize_closes`, from `force_finalize_close`,
+    /// `end_after_send_error` and `close_by_app`, and from
+    /// `defer_finalize_close` for an application's close.
+    ///
+    /// A completion handler reaches it through `defer_finalize_close`, which
+    /// commits an application's close (`close_by_app` set) at once and
+    /// registers any other close for the drain, so that when the last gating
+    /// CQE lands in the same batch as the peer's FIN, the Close is committed
+    /// after the task the FIN woke has been polled. After a failed send it
+    /// goes through `end_after_send_error`, which does not wait for the
+    /// drain. One connection's `Close` completion can also reach it for
+    /// another connection, through `release_orphans` and `close_by_app`.
     pub(crate) fn try_finalize_close(&mut self, conn_index: u32) {
         let state = &self.send_queues[conn_index as usize];
         let sends_drained = !state.in_flight && state.queue.is_empty();
         // An in-flight Mode A forward write still owns a provided buffer (or Owned
         // copy) the kernel is reading as the write source; do not submit `Close`
         // (which recycles the slot) until its CQE has landed and released the
-        // backing. `handle_forward_write` / `fail_forward_write` register the
-        // close for the drain (`defer_finalize_close`) once `forward_write[conn]`
-        // is cleared.
+        // backing. `handle_forward_write` / `fail_forward_write` call
+        // `defer_finalize_close` once `forward_write[conn]` is cleared.
         let forward_drained = self.forward_write[conn_index as usize].is_none();
         // An active send chain has SQEs in the kernel whose CQEs drive its
-        // accounting; the chain completion handlers register the close for
-        // the drain once the chain drains (a failed chain goes through
-        // `end_after_send_error`, which calls this at once).
+        // accounting; the chain completion handlers call
+        // `defer_finalize_close` once the chain drains (a failed chain goes
+        // through `end_after_send_error`, which calls this at once).
         let chain_drained = !self.chain_table.is_active(conn_index);
         // A `Shutdown` SQE still in the kernel names this slot as
         // `Fixed(conn_index)`. `Close` frees the slot for the next accept to
         // register, so submitting it now lets the FIN land on that next
         // connection instead — a live peer, cleanly half-closed, whose next send
-        // fails `EPIPE`. `handle_shutdown` registers the close for the drain
+        // fails `EPIPE`. `handle_shutdown` calls `defer_finalize_close`
         // once the CQE clears the flag (#518).
         let shutdown_drained = !state.shutdown_inflight;
         if !(state.close_pending
@@ -1408,17 +1424,18 @@ impl Driver {
         }
     }
 
-    /// A close the application asked for: `ConnCtx::close()`, or the
-    /// connection task returning or panicking. Committed as before the
-    /// #371 backport: at once when nothing is outstanding, otherwise by the
-    /// completion that ends the last outstanding send, chain, `Shutdown` or
-    /// forward write (`defer_finalize_close` sees `close_by_app`), before
-    /// any task is polled. What was queued before the close still drains
-    /// ahead of the Close. The deferral to the end-of-iteration drain is
-    /// for a close the peer or the runtime asked for, so that the task it
-    /// woke gets its poll; the application has already had its say, and
-    /// deferring its close let a task that loops on awaited sends keep the
-    /// connection open, each completion deferring the Close again.
+    /// A close the application asked for: `ConnCtx::close()` (in a task's poll
+    /// or outside one), a `ConnectFuture` dropped after its TCP connect
+    /// completed, or the connection task returning or panicking. Committed at
+    /// once when nothing is outstanding, otherwise by the completion that ends
+    /// the last outstanding send, chain, `Shutdown` or forward write
+    /// (`defer_finalize_close` sees `close_by_app`), before any task is
+    /// polled. What was queued before the close still drains ahead of the
+    /// Close. The deferral to the end-of-iteration drain is for a close the
+    /// peer or the runtime asked for, so that the task it woke gets its poll;
+    /// the application has already had its say, and deferring its close would
+    /// let a task that loops on awaited sends keep the connection open, each
+    /// completion deferring the Close again.
     ///
     /// Also takes over a close the peer's FIN registered earlier in this
     /// iteration: the task has now ended the connection itself.
@@ -1458,7 +1475,7 @@ impl Driver {
     /// polled, so no send accepted after the gap reaches the peer. The
     /// commit waits only for a chain, `Shutdown` or forward write still in
     /// the kernel; `send_failed` refuses sends meanwhile, and that
-    /// completion registers the close for the drain.
+    /// completion calls `defer_finalize_close`.
     pub(crate) fn end_after_send_error(&mut self, conn_index: u32) {
         self.drop_send_queue(conn_index);
         self.send_queues[conn_index as usize].send_failed = true;
@@ -1694,8 +1711,8 @@ impl Driver {
                 self.send_queues[conn_index as usize].shutdown_inflight = true;
             }
         }
-        // Register a deferred close for the end-of-iteration drain now that
-        // nothing is in flight and the queue is empty. The ZC and
+        // Hand a deferred close to `defer_finalize_close` now that nothing is
+        // in flight and the queue is empty. The ZC and
         // recv-forward completion paths reach here without a
         // `defer_finalize_close` call of their own, so without this a
         // close_pending connection would leak its fd and slot.
@@ -1762,12 +1779,12 @@ impl Driver {
         }
     }
 
-    /// Drain and release all queued sends for a connection, then register
-    /// a pending close for the end-of-iteration drain.
+    /// Drain and release all queued sends for a connection, then hand a
+    /// pending close to `defer_finalize_close`.
     pub(crate) fn drain_conn_send_queue(&mut self, conn_index: u32) {
         self.drop_send_queue(conn_index);
-        // The queue is now empty and nothing is in flight: register a
-        // deferred close, if one is pending, so the connection can't leak.
+        // The queue is now empty and nothing is in flight: commit or register
+        // the close, if one is pending, so the connection can't leak.
         // Worker exit clears `close_pending` before calling this and
         // submits its own Close.
         self.defer_finalize_close(conn_index);
