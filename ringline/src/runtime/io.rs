@@ -1350,7 +1350,7 @@ impl ConnCtx {
             // without committing anything; the zero-copy branch would queue a
             // send that is never driven.
             #[cfg(has_io_uring)]
-            if !driver.send_queues[conn_index as usize].close_submitted {
+            if !driver.send_queues[conn_index as usize].refuses_sends() {
                 // Check for pending recv buffer.
                 if let Some(pending) = driver.pending_recv_bufs[conn_index as usize].take() {
                     // Verify the data pointer matches the pending buffer (sanity check).
@@ -1967,6 +1967,9 @@ impl ConnCtx {
         if driver.connections.generation(self.conn_index) != self.generation {
             return;
         }
+        #[cfg(has_io_uring)]
+        driver.close_by_app(self.conn_index);
+        #[cfg(not(has_io_uring))]
         driver.close_connection(self.conn_index);
     }
 
@@ -3829,7 +3832,16 @@ impl Future for DirectEchoFuture {
 
                 // Drain any buffer that arrived before the flag was set.
                 // After this, all new bufs are echoed directly by handle_recv_multi.
-                if let Some(pending) = driver.pending_recv_bufs[self.conn_index as usize].take() {
+                // Same refusal as `DriverCtx::send`: after a failed send (a
+                // gap in the stream) or a committed Close, echo nothing and
+                // return the buffer to the ring.
+                if driver.send_queues[self.conn_index as usize].refuses_sends()
+                    && let Some(pending) = driver.pending_recv_bufs[self.conn_index as usize].take()
+                {
+                    driver.pending_replenish.push(pending.bid);
+                } else if let Some(pending) =
+                    driver.pending_recv_bufs[self.conn_index as usize].take()
+                {
                     assert!(
                         pending.len <= 0xFFFF,
                         "DirectEchoFuture: data length {} exceeds 16-bit payload capacity",

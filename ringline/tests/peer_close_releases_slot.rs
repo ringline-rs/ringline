@@ -63,13 +63,10 @@ impl AsyncEventHandler for ReplyAfterEof {
 }
 
 /// Whether `reply` is what a peer that half-closed first should read before
-/// the end of stream. On mio the reply the task sends after the EOF is
-/// delivered. On io_uring the runtime closes the connection on the peer's
-/// FIN when nothing is queued, before the task runs, so the reply is
-/// dropped (#371); there the test checks only the end of stream and the
-/// slot.
+/// the end of stream: the reply the task sends after the EOF, on both
+/// backends (#371).
 fn reply_ok(reply: &[u8]) -> bool {
-    reply == REPLY || (cfg!(has_io_uring) && reply.is_empty())
+    reply == REPLY
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -227,14 +224,11 @@ fn peer_close_during_tls_handshake_releases_the_slot() {
 
 /// More than the kernel buffers of a loopback connection hold, so most of it
 /// is still queued in the runtime when the task returns.
-#[cfg(not(has_io_uring))]
 const LARGE_REPLY: usize = 32 * 1024 * 1024;
 
 /// Reads until the peer's end of stream, queues a large reply and returns.
-#[cfg(not(has_io_uring))]
 struct LargeReplyAfterEof;
 
-#[cfg(not(has_io_uring))]
 impl AsyncEventHandler for LargeReplyAfterEof {
     fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
         async move {
@@ -250,16 +244,17 @@ impl AsyncEventHandler for LargeReplyAfterEof {
 
 /// The close waits for the queued reply: a peer that starts reading only
 /// after the task has returned receives all of it, then the end of stream.
-/// mio only: io_uring refuses a send after the peer's FIN (#371).
-#[cfg(not(has_io_uring))]
+/// On io_uring a copied send takes its pool slots when it is made, so the
+/// pool holds the whole reply there.
 #[test]
 fn queued_reply_survives_the_task_returning() {
-    let config = ConfigBuilder::new()
+    let builder = ConfigBuilder::new()
         .workers(1)
         .pin_to_core(false)
-        .max_connections(MAX_CONNECTIONS)
-        .build()
-        .expect("valid config");
+        .max_connections(MAX_CONNECTIONS);
+    #[cfg(has_io_uring)]
+    let builder = builder.send_pool((LARGE_REPLY / 16384 + 64) as u16, 16384);
+    let config = builder.build().expect("valid config");
     let (runtime, handles) = RinglineBuilder::new(config)
         .bind("127.0.0.1:0".parse().unwrap())
         .launch::<LargeReplyAfterEof>()
@@ -285,9 +280,7 @@ fn queued_reply_survives_the_task_returning() {
 
 /// A TLS peer that sends its request and close_notify together, and goes on
 /// reading, gets the reply: the close its close_notify requests takes the
-/// sends the task makes on seeing the end. mio only: io_uring refuses a send
-/// after the peer's end (#371).
-#[cfg(not(has_io_uring))]
+/// sends the task makes on seeing the end (#371).
 #[test]
 fn tls_request_with_close_notify_gets_the_reply() {
     tls_close_notify_round_trip(false);
@@ -296,7 +289,6 @@ fn tls_request_with_close_notify_gets_the_reply() {
 /// The same, with the request and close_notify in one write with the
 /// client's last handshake message, so that the server reads them while it
 /// completes the handshake.
-#[cfg(not(has_io_uring))]
 #[test]
 fn tls_request_with_close_notify_and_handshake_end_gets_the_reply() {
     tls_close_notify_round_trip(true);
@@ -305,7 +297,6 @@ fn tls_request_with_close_notify_and_handshake_end_gets_the_reply() {
 /// `with_handshake`: send the request and close_notify together with the
 /// client's last handshake message. Otherwise send them once the server has
 /// completed the handshake.
-#[cfg(not(has_io_uring))]
 fn tls_close_notify_round_trip(with_handshake: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();

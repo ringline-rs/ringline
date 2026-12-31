@@ -56,6 +56,24 @@ pub(crate) struct ConnSendState {
     /// legitimate sends still flowing).
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub close_submitted: bool,
+    /// io_uring: a send of the current occupant failed, so the stream has a
+    /// gap and every later send is refused, as after `close_submitted`.
+    /// Set by `Driver::end_after_send_error` (a send's completion failed or
+    /// its retry gave up), which also commits the Close at once when
+    /// nothing else is in the kernel; by `encrypt_tls_send` when the pool
+    /// runs out partway through sealing a TLS send, and by the TLS receive
+    /// error arm of `handle_recv_multi`, since both may drop sealed records.
+    /// For the last two the close is requested and the flag refuses sends
+    /// until it is committed. Cleared by `reset_send_state`.
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    pub send_failed: bool,
+    /// io_uring: the application asked for this connection's close
+    /// (`ConnCtx::close()`, `DriverCtx::close`, the connection task
+    /// returning or panicking), so the close is committed as soon as
+    /// nothing is outstanding rather than at the end-of-iteration drain
+    /// (`Driver::close_by_app`). Cleared by `reset_send_state`.
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    pub close_by_app: bool,
     /// Count of queued sends pushed during close. Each CQE decrements
     /// this; when it reaches zero, `try_finalize_close` fires.
     #[allow(dead_code)]
@@ -107,6 +125,13 @@ pub(crate) struct ConnSendState {
 }
 
 impl ConnSendState {
+    /// Whether a new send must be refused: the Close is committed, or (io_uring)
+    /// an earlier send failed and the stream has a gap.
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    pub fn refuses_sends(&self) -> bool {
+        self.close_submitted || self.send_failed
+    }
+
     pub fn new() -> Self {
         ConnSendState {
             in_flight: false,
@@ -117,6 +142,8 @@ impl ConnSendState {
             #[cfg(not(has_io_uring))]
             close_deferred: false,
             close_submitted: false,
+            send_failed: false,
+            close_by_app: false,
             close_send_count: 0,
             close_notify_deadline: None,
             acked_bytes: 0,
@@ -316,6 +343,12 @@ impl<'a> DriverCtx<'a> {
         ) {
             Ok(sends) => Ok(sends),
             Err(e) => {
+                // The records sealed before the pool ran out are dropped, so
+                // the stream has a gap: refuse every later send of this
+                // connection (the task may send again in this same poll,
+                // before the close is committed) and do not seal a
+                // close_notify behind the gap (`close` checks the flag).
+                self.send_queues[conn.index as usize].send_failed = true;
                 self.close(conn);
                 Err(e)
             }
@@ -349,7 +382,7 @@ impl<'a> DriverCtx<'a> {
         // parked one would never be re-driven (the retry drain skips
         // connections whose Close is committed). Same refusal as
         // `send_parts` and `send_chain`.
-        if self.send_queues[conn.index as usize].close_submitted {
+        if self.send_queues[conn.index as usize].refuses_sends() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "connection closing",
@@ -560,6 +593,12 @@ impl<'a> DriverCtx<'a> {
             if conn_state.generation != conn.generation {
                 return;
             }
+            // The application asked for this close: the completion that
+            // drains the last outstanding send commits it at once, as
+            // before the #371 backport (`Driver::close_by_app`). Set before
+            // the guard below, so it also takes over a close the peer's FIN
+            // registered for the end-of-iteration drain.
+            self.send_queues[conn.index as usize].close_by_app = true;
             // Already closing (e.g. a task-side close raced this one):
             // re-running would queue a duplicate close_notify and, after the
             // first finalize cleared close_pending, submit a duplicate Close
@@ -581,15 +620,20 @@ impl<'a> DriverCtx<'a> {
             if !self.tls_table.is_null() {
                 let tls_table = unsafe { &mut *self.tls_table };
                 if tls_table.has(conn.index) {
-                    let mut sends = Vec::new();
-                    tls_table.send_close_notify_queued(
-                        conn.index,
-                        conn.generation,
-                        self.send_copy_pool,
-                        &mut sends,
-                    );
-                    if !sends.is_empty() {
-                        self.queue_built_sends(conn.index, sends);
+                    // After a failed send the stream has a gap; a close_notify
+                    // sealed now would reach the peer as a record out of
+                    // sequence. The deadline below is armed either way.
+                    if !self.send_queues[conn.index as usize].send_failed {
+                        let mut sends = Vec::new();
+                        tls_table.send_close_notify_queued(
+                            conn.index,
+                            conn.generation,
+                            self.send_copy_pool,
+                            &mut sends,
+                        );
+                        if !sends.is_empty() {
+                            self.queue_built_sends(conn.index, sends);
+                        }
                     }
                     // Arm the close_notify deadline so the event loop
                     // force-closes if the deferred Close never fires (peer
@@ -606,7 +650,8 @@ impl<'a> DriverCtx<'a> {
 
             // Defer the Close behind whatever is outstanding; the event loop
             // re-drives try_finalize_close after this callback returns, and
-            // each send CQE re-drives it via note_send_finalized.
+            // the completion that drains the last outstanding send registers
+            // it again (`defer_finalize_close`).
             self.send_queues[conn.index as usize].close_pending = true;
             if !self.pending_finalize_closes.contains(&conn.index) {
                 self.pending_finalize_closes.push(conn.index);
@@ -3037,7 +3082,7 @@ impl<'b, 'a> SendBuilder<'b, 'a> {
             ));
         }
         // Close already submitted — a new send SQE would race it.
-        if self.ctx.send_queues[self.conn.index as usize].close_submitted {
+        if self.ctx.send_queues[self.conn.index as usize].refuses_sends() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "connection closing",
@@ -3477,7 +3522,7 @@ impl<'b, 'a> SendChainBuilder<'b, 'a> {
 
         // Close already submitted — chain SQEs would race it. finished stays
         // false so Drop releases the built entries' resources.
-        if self.ctx.send_queues[conn_index as usize].close_submitted {
+        if self.ctx.send_queues[conn_index as usize].refuses_sends() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "connection closing",

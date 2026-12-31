@@ -234,7 +234,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // flowing while a task is runnable — otherwise a task that stays
             // runnable without queueing SQEs (so `flush()` takes its empty-SQ
             // shortcut) starves the whole worker of completions.
-            if self.executor.ready_queue.is_empty() {
+            // A close requested since the last end-of-iteration drain (by
+            // `close_ownerless_fins`, `release_orphans` or the re-arm above)
+            // waits for that drain too, so do not block on it.
+            if self.may_block() {
                 self.driver.ring.submit_and_wait(1)?;
             } else {
                 self.driver.ring.submit_and_get_events()?;
@@ -395,18 +398,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             drop(guard);
 
-            // Re-drive deferred finalizes for connections closed from the
-            // ctx callbacks above (`DriverCtx::close` sets close_pending and
-            // registers the index here). try_finalize_close is guarded, so a
-            // connection with sends/chains still outstanding just waits for
-            // its CQEs to re-drive via note_send_finalized.
-            if !self.driver.pending_finalize_closes.is_empty() {
-                let mut pending = std::mem::take(&mut self.driver.pending_finalize_closes);
-                for conn_index in pending.drain(..) {
-                    self.driver.try_finalize_close(conn_index);
-                }
-                self.driver.pending_finalize_closes = pending;
-            }
+            // Finalize every close registered this iteration — by
+            // `close_connection` from a CQE handler or the task-exit arm, by
+            // `DriverCtx::close`, or by `defer_finalize_close` from the
+            // completion that drained the connection's sends, chain or
+            // `Shutdown`. Deliberately after `poll_ready_tasks`, so a task
+            // woken by the peer's FIN gets its poll and a send it queues
+            // there drains before the Close is committed (#371, #771).
+            // try_finalize_close is guarded, so a connection with work still
+            // outstanding waits for the completion that registers it again.
+            self.finalize_pending_closes();
 
             // Record work-phase (everything except the blocking wait) duration.
             if let Some(start) = iter_start {
@@ -480,6 +481,24 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     let _ = ack.send(result);
                 }
             }
+        }
+    }
+
+    /// Whether the run loop may block in `submit_and_wait(1)`: not while a
+    /// task is runnable, nor while a close waits for the end-of-iteration
+    /// drain.
+    fn may_block(&self) -> bool {
+        self.executor.ready_queue.is_empty() && self.driver.pending_finalize_closes.is_empty()
+    }
+
+    /// The end-of-iteration drain of `pending_finalize_closes`.
+    fn finalize_pending_closes(&mut self) {
+        if !self.driver.pending_finalize_closes.is_empty() {
+            let mut pending = std::mem::take(&mut self.driver.pending_finalize_closes);
+            for conn_index in pending.drain(..) {
+                self.driver.try_finalize_close(conn_index);
+            }
+            self.driver.pending_finalize_closes = pending;
         }
     }
 
@@ -638,7 +657,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
                             // Task completed — connection handler is done.
-                            driver.close_connection(conn_index);
+                            driver.close_by_app(conn_index);
                             executor.remove_connection(conn_index);
                             driver.disown_forwarders(executor, conn_index);
                         }
@@ -655,7 +674,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             // connection but must not take the worker
                             // thread with it.
                             drop(fut);
-                            driver.close_connection(conn_index);
+                            driver.close_by_app(conn_index);
                             executor.remove_connection(conn_index);
                             driver.disown_forwarders(executor, conn_index);
                             eprintln!(
@@ -1362,6 +1381,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
                         // Wake recv waiter if data accumulated during handshake.
                         self.executor.wake_recv(conn_index);
+
+                        // The bytes that completed the handshake may also
+                        // have held the peer's close_notify, which this
+                        // result does not report. Close as `Closed` below
+                        // does: the task (new, or woken by its connect) is
+                        // polled before the Close is committed, and what it
+                        // sends there goes out first (#371).
+                        let peer_closed = self
+                            .driver
+                            .tls_table
+                            .as_mut()
+                            .and_then(|t| t.get_mut(conn_index))
+                            .is_some_and(|tc| tc.peer_sent_close_notify);
+                        if peer_closed {
+                            self.driver.close_connection(conn_index);
+                        }
                     }
                     crate::tls::TlsRecvResult::Ok => {
                         self.executor.wake_recv(conn_index);
@@ -1378,6 +1413,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             let err = std::io::Error::new(std::io::ErrorKind::ConnectionReset, e);
                             self.executor.wake_connect(conn_index, Err(err));
                         }
+                        // Refuse every later send. When the pool ran out
+                        // flushing TLS output that a read produced (an
+                        // alert, a warning answering a TLS 1.2
+                        // renegotiation request, and on either engine
+                        // whatever else a read may yield), the records it
+                        // could not hold are dropped and the stream has a
+                        // gap. After a rustls error, any alert queued above
+                        // is the last record the peer should accept, and
+                        // the unbuffered engine may queue none. On an
+                        // accumulator overflow the peer is being cut off and
+                        // no reply is owed. The flag does not depend on
+                        // what rustls would refuse by itself. The queue is
+                        // kept so that what was sealed before (and an
+                        // alert) still drains ahead of the Close.
+                        self.driver.send_queues[conn_index as usize].send_failed = true;
                         self.executor.wake_recv(conn_index);
                         self.driver.close_connection(conn_index);
                     }
@@ -1493,7 +1543,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .get(conn_index)
                 .is_some_and(|c| c.direct_echo);
 
-            if is_direct_echo {
+            if is_direct_echo && self.driver.send_queues[conn_index as usize].refuses_sends() {
+                // A send of this connection failed (the stream has a gap) or
+                // its Close is committed: echo nothing more, the same refusal
+                // as `DriverCtx::send`. Return the buffer to the ring.
+                self.driver.pending_replenish.push(bid);
+            } else if is_direct_echo {
                 // Payload carries only the bid; remaining is in send_recv_buf_remaining.
                 let payload = bid as u32;
                 let ud = UserData::encode(OpTag::SendRecvBuf, conn_index, payload);
@@ -1827,7 +1882,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
         self.driver.send_queues[idx].shutdown_inflight = false;
-        self.driver.try_finalize_close(conn_index);
+        self.driver.defer_finalize_close(conn_index);
     }
 
     fn handle_eventfd_read(&mut self) {
@@ -1989,7 +2044,17 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
-        if result > 0 {
+        // A zero-length send (an empty `send_parts` batch) completes with 0:
+        // that is its whole length, not a failure, and the queue behind it
+        // must still go out.
+        let empty_send_done = result == 0
+            && self
+                .driver
+                .send_copy_pool
+                .current_ptr_remaining(pool_slot)
+                .1
+                == 0;
+        if result > 0 || empty_send_done {
             self.driver.send_queues[conn_index as usize].send_wait_backoff = 0;
             if let Some((ptr, remaining)) = self
                 .driver
@@ -2037,7 +2102,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // cleared `in_flight`, which is exactly when a
             // close_pending connection is ready to actually close.
             self.driver.submit_next_queued(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.driver.defer_finalize_close(conn_index);
 
             // Wake the send waiter once, when this logical send's final chunk
             // completes, reporting its whole byte count. Intermediate chunks of
@@ -2084,16 +2149,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
+        // A real error, or 0 for a send with bytes left: those bytes, and
+        // the sends queued behind them, will not reach the peer.
         self.driver.send_copy_pool.release(pool_slot);
-        if result < 0 {
-            self.end_after_send_error(conn_index);
-        } else {
-            self.driver.drain_conn_send_queue(conn_index);
-            self.driver.note_send_finalized(conn_index);
-        }
-
+        self.end_after_send_error(conn_index);
         let io_result = if result == 0 {
-            Ok(0u32)
+            Err(io::Error::from(io::ErrorKind::WriteZero))
         } else {
             Err(io::Error::from_raw_os_error(-result))
         };
@@ -2215,10 +2276,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// never reach the peer. Drop the queue and close the connection, so that
     /// no later send reaches the peer after the gap; the reader is woken to
     /// see the close. The caller wakes the sender with the error.
+    ///
+    /// The Close is committed here, before any task is polled
+    /// (`Driver::end_after_send_error`), not left to the end-of-iteration
+    /// drain: a task woken in this pass must not have a send accepted after
+    /// the gap.
     fn end_after_send_error(&mut self, conn_index: u32) {
-        self.driver.drain_conn_send_queue(conn_index);
+        self.driver.end_after_send_error(conn_index);
         self.executor.wake_recv(conn_index);
-        self.driver.close_connection(conn_index);
     }
 
     /// Release the backing pool slots of a coalesced send, then the slab entry.
@@ -2254,7 +2319,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
-        if result > 0 {
+        // See `handle_send`: 0 is the whole length of an empty send.
+        let empty_send_done = result == 0 && self.driver.send_slab.total_len(slab_idx) == 0;
+        if result > 0 || empty_send_done {
             self.driver.send_queues[conn_index as usize].send_wait_backoff = 0;
             // Partial send: advance the iovec array and resubmit the remainder.
             if let Some(msg_ptr) = self.driver.send_slab.try_advance(slab_idx, result as u32) {
@@ -2292,7 +2359,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // `ConnSendState::acked_bytes`.
             self.driver.send_queues[conn_index as usize].acked_bytes += total;
             self.driver.submit_next_queued(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.driver.defer_finalize_close(conn_index);
             if end_of_send {
                 let acked =
                     std::mem::take(&mut self.driver.send_queues[conn_index as usize].acked_bytes);
@@ -2330,15 +2397,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // Real error — release everything and end the connection: bytes of
         // this send, and the sends queued behind it, are missing.
+        // 0 for a send with bytes left counts as an error too.
         self.release_coalesced(slab_idx);
-        if result < 0 {
-            self.end_after_send_error(conn_index);
-        } else {
-            self.driver.drain_conn_send_queue(conn_index);
-            self.driver.note_send_finalized(conn_index);
-        }
+        self.end_after_send_error(conn_index);
         let io_result = if result == 0 {
-            Ok(0u32)
+            Err(io::Error::from(io::ErrorKind::WriteZero))
         } else {
             Err(io::Error::from_raw_os_error(-result))
         };
@@ -2467,7 +2530,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             metrics::BYTES.add(metrics::bytes::SENT, total as u64);
             self.release_recv_forward(slab_idx);
             self.driver.submit_next_queued(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.driver.defer_finalize_close(conn_index);
             self.executor.wake_send(conn_index, Ok(total));
             return;
         }
@@ -2507,7 +2570,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.end_after_send_error(conn_index);
         } else {
             self.driver.submit_next_queued(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.driver.defer_finalize_close(conn_index);
         }
         let io_result = if result == 0 {
             Ok(0u32)
@@ -2606,7 +2669,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // the backing is now released, so continue the deferred close instead of
         // waking the doomed forward future.
         if self.driver.send_queues[conn_index as usize].close_pending {
-            self.driver.try_finalize_close(conn_index);
+            self.driver.defer_finalize_close(conn_index);
             return;
         }
         // The future that started it was dropped: there is no one to tell.
@@ -2827,8 +2890,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             if close_pending {
                 // The forward write was the last thing pinning this slot; its bid
-                // is now released, so continue the deferred close.
-                self.driver.try_finalize_close(conn_index);
+                // is now released, so register the deferred close for the
+                // end-of-iteration drain.
+                self.driver.defer_finalize_close(conn_index);
                 return;
             }
             if abandoned {
@@ -3679,16 +3743,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // a deferred close finalize, exactly like handle_send.
         if result >= 0 {
             self.driver.submit_next_queued(conn_index);
-            self.driver.note_send_finalized(conn_index);
+            self.driver.defer_finalize_close(conn_index);
             return;
         }
 
-        // On error, fail the connection so the owning task unblocks: drain
+        // On error, fail the connection so the owning task unblocks: drop
         // the queued sibling chunks (their slots are released by the drain)
-        // and close.
+        // and close at once, since a later record would follow the gap.
         if result < 0 {
-            self.driver.drain_conn_send_queue(conn_index);
-            self.driver.close_connection(conn_index);
+            self.end_after_send_error(conn_index);
         }
     }
 
@@ -3713,9 +3776,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.executor.wake_send(conn_index, io_result);
 
         // A close_connection that arrived while the chain was active deferred
-        // its Close on chain_drained — the chain state was just taken, so
-        // re-drive the finalize.
-        self.driver.note_send_finalized(conn_index);
+        // its Close on chain_drained. The chain state was just taken, so
+        // register the close for the end-of-iteration drain.
+        self.driver.defer_finalize_close(conn_index);
     }
 
     fn handle_timer(&mut self, ud: UserData, result: i32) {
@@ -4291,10 +4354,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // stream, so fail the waiter and close rather than leaving
                 // in_flight stuck and the connection wedged open.
                 self.release_zc_slab(slab_idx);
-                self.driver.drain_conn_send_queue(conn_index);
+                self.end_after_send_error(conn_index);
                 let err = io::Error::other("max retries during zc send resubmit");
                 self.executor.wake_send(conn_index, Err(err));
-                self.driver.close_connection(conn_index);
                 continue;
             }
             let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
@@ -4351,10 +4413,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // Give up: fail the waiter and close so the connection isn't
                 // left open with a hole in its byte stream.
                 self.release_coalesced(slab_idx);
-                self.driver.drain_conn_send_queue(conn_index);
+                self.end_after_send_error(conn_index);
                 let err = io::Error::other("max retries during coalesced send resubmit");
                 self.executor.wake_send(conn_index, Err(err));
-                self.driver.close_connection(conn_index);
                 continue;
             }
             let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
@@ -4402,10 +4463,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // Give up: forwarded bytes were dropped mid-stream, so close
                 // instead of forwarding the rest of the queue after the gap.
                 self.release_recv_forward(slab_idx);
-                self.driver.drain_conn_send_queue(conn_index);
+                self.end_after_send_error(conn_index);
                 let err = io::Error::other("max retries during recv-forward resubmit");
                 self.executor.wake_send(conn_index, Err(err));
-                self.driver.close_connection(conn_index);
                 continue;
             }
             let msg_ptr = self.driver.send_slab.msghdr_ptr(slab_idx);
@@ -4454,10 +4514,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // Give up: fail the waiter and close so the connection isn't
                 // left open with a hole in its byte stream.
                 self.driver.send_copy_pool.release(pool_slot);
-                self.driver.drain_conn_send_queue(conn_index);
+                self.end_after_send_error(conn_index);
                 let err = io::Error::other("max retries during send resubmit");
                 self.executor.wake_send(conn_index, Err(err));
-                self.driver.close_connection(conn_index);
                 continue;
             }
             let (ptr, remaining) = self.driver.send_copy_pool.current_ptr_remaining(pool_slot);
@@ -4525,11 +4584,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // Give up: release the parked entry and everything behind it,
                 // fail the waiter and close so the connection isn't left open
                 // with a hole in its byte stream.
-                self.driver.drain_conn_send_queue(conn_index);
+                self.end_after_send_error(conn_index);
                 let err = io::Error::other("max retries during send submit");
                 self.executor.wake_send(conn_index, Err(err));
-                self.executor.wake_recv(conn_index);
-                self.driver.close_connection(conn_index);
                 continue;
             }
             // Re-parks itself on `pending_send_retries` with `attempts + 1`
@@ -4594,10 +4651,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 {
                     continue;
                 }
-                self.driver.drain_conn_send_queue(conn_index);
+                self.end_after_send_error(conn_index);
                 let err = io::Error::other("max retries during send pollout retry");
                 self.executor.wake_send(conn_index, Err(err));
-                self.driver.close_connection(conn_index);
                 continue;
             }
             if tick_mod != 0 {
@@ -4766,8 +4822,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             self.driver.close_connection(conn_index);
             if !self.close_submitted(conn_index) {
-                // Handshake output the peer has not made room for. Drop it: a
-                // peer that never reads would otherwise hold the slot.
+                // `close_connection` only registers the close, and no task
+                // exists whose poll the drain should wait for, so commit it
+                // here. Anything still outstanding is handshake output the
+                // peer has not made room for. Drop it: a peer that never
+                // reads would otherwise hold the slot. (Already submitted
+                // means an earlier close committed; nothing to do.)
                 let _ = self.driver.ring.submit_cancel_all(conn_index);
                 self.driver.force_finalize_close(conn_index);
             }
@@ -4976,8 +5036,13 @@ mod tests {
             "its own CQE clears the flag"
         );
         assert!(
+            !el.driver.send_queues[conn_index as usize].close_submitted,
+            "the Shutdown CQE leaves the commit to the drain"
+        );
+        el.finalize_pending_closes();
+        assert!(
             el.driver.send_queues[conn_index as usize].close_submitted,
-            "the Shutdown CQE re-drives the finalize"
+            "the drain commits the Close the Shutdown CQE registered"
         );
     }
 
@@ -5559,6 +5624,32 @@ mod tests {
             .is_none_or(|c| matches!(c.recv_mode, crate::connection::RecvMode::Closed))
     }
 
+    /// After a failed send, `DriverCtx::close` on a TLS connection seals no
+    /// close_notify (it would reach the peer after the gap) but still arms
+    /// the close_notify deadline, so a peer that stops reading cannot hold
+    /// the connection open: the deadline forces the Close.
+    #[test]
+    fn a_close_after_a_failed_send_arms_the_close_notify_deadline() {
+        let mut el = tls_test_loop();
+        let ci = accept_connection(&mut el);
+        let g = el.driver.connections.generation(ci);
+        let token = crate::handler::ConnToken::new(ci, g);
+        let (_ours, _peer_fd) = attach_socketpair(&mut el, ci);
+        let _peer = install_handshaked_tls_with_peer(&mut el, ci);
+        // A send is still in the kernel, so the close cannot commit at once.
+        el.driver.send_queues[ci as usize].in_flight = true;
+        el.driver.send_queues[ci as usize].send_failed = true;
+        el.driver.make_ctx().close(token);
+        let state = &el.driver.send_queues[ci as usize];
+        assert!(state.queue.is_empty(), "no close_notify is sealed");
+        assert!(state.close_pending);
+        assert!(
+            state.close_notify_deadline.is_some(),
+            "the deadline must be armed after a failed send too"
+        );
+        assert!(el.driver.close_notify_armed.contains(&ci));
+    }
+
     /// The control: with room in the pool, a two-record TLS send goes out
     /// whole and the peer decrypts it.
     #[test]
@@ -6017,8 +6108,8 @@ mod tests {
                 "Close must not be submitted while a send is parked"
             );
         }
-        // Re-driving the finalize (as the loop's end-of-iteration drain and
-        // `note_send_finalized` do) must still hold off.
+        // Re-driving the finalize (as the loop's end-of-iteration drain does)
+        // must still hold off.
         el.driver.try_finalize_close(conn_index);
         assert!(
             !el.driver.send_queues[conn_index as usize].close_submitted,
@@ -6033,7 +6124,9 @@ mod tests {
             "Close must wait for the pushed send's CQE"
         );
 
-        // The send CQE drains the queue and finalizes the deferred close.
+        // The send CQE drains the queue. The Close is owed to the
+        // end-of-iteration drain, not committed inside the completion drain:
+        // a task woken in the same batch has not been polled yet.
         el.driver
             .ring
             .submit_and_wait(1)
@@ -6042,6 +6135,14 @@ mod tests {
         {
             let state = &el.driver.send_queues[conn_index as usize];
             assert!(!state.in_flight);
+            assert!(
+                state.close_pending && !state.close_submitted,
+                "the close stays pending until the drain"
+            );
+        }
+        el.finalize_pending_closes();
+        {
+            let state = &el.driver.send_queues[conn_index as usize];
             assert!(
                 !state.close_pending,
                 "the close must finalize after the CQE"
@@ -6551,6 +6652,11 @@ mod tests {
         assert!(matches!(event, ChainEvent::Complete { .. }));
         el.fire_chain_complete(conn_index);
         assert!(
+            el.driver.pending_finalize_closes.contains(&conn_index),
+            "the chain's completion registers the close for the drain"
+        );
+        el.finalize_pending_closes();
+        assert!(
             !el.driver.send_queues[conn_index as usize].close_pending,
             "close must finalize once the chain drains"
         );
@@ -6591,10 +6697,13 @@ mod tests {
             conn_index,
             UserData::send_payload(slot, generation),
         );
+        // An application's close: the CQE commits it at once, before any
+        // task is polled, as before the #371 backport.
         el.test_dispatch_cqe(ud.raw(), b"in flight".len() as i32, 0);
         assert!(
-            !el.driver.send_queues[conn_index as usize].close_pending,
-            "close must finalize after the in-flight send drains"
+            !el.driver.send_queues[conn_index as usize].close_pending
+                && el.driver.send_queues[conn_index as usize].close_submitted,
+            "the send's CQE commits an application's close"
         );
     }
 
@@ -7061,8 +7170,12 @@ mod tests {
     fn a_cancelled_connect_releases_a_reused_slot() {
         fn reap(el: &mut AsyncEventLoop<NoopHandler>, conn_index: u32) -> bool {
             for _ in 0..200 {
+                // A requested close is committed by the end-of-iteration
+                // drain, as in the event loop (#371).
+                el.finalize_pending_closes();
                 el.driver.ring.flush().expect("flush");
                 el.drain_completions();
+                el.finalize_pending_closes();
                 if el.driver.connections.get(conn_index).is_none() {
                     return true;
                 }
@@ -8696,6 +8809,627 @@ mod tests {
         );
     }
 
+    /// #371: a close requested by the driver (peer FIN, read error, task
+    /// exit) must not commit the Close SQE synchronously — the task gets its
+    /// poll window first. The event loop's end-of-iteration drain of
+    /// `pending_finalize_closes` commits it, and a send queued before the
+    /// drain goes out before the Close.
+    #[test]
+    fn close_connection_on_idle_connection_defers_finalize_to_the_drain() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+
+        el.driver.close_connection(conn_index);
+
+        let state = &el.driver.send_queues[conn_index as usize];
+        assert!(state.close_pending, "close must be pending");
+        assert!(
+            !state.close_submitted,
+            "Close must not be committed before the drain"
+        );
+        assert!(el.driver.pending_finalize_closes.contains(&conn_index));
+
+        // A repeated request is a no-op and does not double-register.
+        el.driver.close_connection(conn_index);
+        assert_eq!(
+            el.driver
+                .pending_finalize_closes
+                .iter()
+                .filter(|&&i| i == conn_index)
+                .count(),
+            1
+        );
+
+        // The task's poll: a send is accepted and goes in flight.
+        let token = crate::handler::ConnToken::new(
+            conn_index,
+            el.driver.connections.generation(conn_index),
+        );
+        el.driver
+            .make_ctx()
+            .send(token, b"reply")
+            .expect("a send after the close request, before the drain");
+        assert!(el.driver.send_queues[conn_index as usize].in_flight);
+
+        // The drain leaves the Close to the send's completion.
+        el.finalize_pending_closes();
+        let state = &el.driver.send_queues[conn_index as usize];
+        assert!(!state.close_submitted, "the Close waits for the send");
+        assert!(state.close_pending);
+        assert!(el.driver.pending_finalize_closes.is_empty());
+    }
+
+    /// After a send fails, the stream has a gap: the Close is committed at
+    /// once, inside the completion drain, and a send the task makes in the
+    /// poll that follows is refused rather than sent after the gap. Covers
+    /// the send CQE's error arm, a TLS chunk's error arm, a resubmit that
+    /// gave up, and a parked send that gave up. (A failed chain goes through
+    /// the same `end_after_send_error`; it is not driven here.)
+    #[test]
+    fn no_send_is_accepted_after_a_failed_send() {
+        for case in [
+            "send_cqe",
+            "tls_send_cqe",
+            "copy_retry_cap",
+            "park_retry_cap",
+        ] {
+            let mut el = make_test_loop();
+            let ci = accept_connection(&mut el);
+            let g = el.driver.connections.generation(ci);
+            let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+            el.driver.send_queues[ci as usize].in_flight = true;
+            match case {
+                "send_cqe" => {
+                    let ud = UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g));
+                    el.test_dispatch_cqe(ud.raw(), -libc::ENOBUFS, 0);
+                }
+                "tls_send_cqe" => {
+                    let ud = UserData::encode(OpTag::TlsSend, ci, UserData::send_payload(slot, g));
+                    el.test_dispatch_cqe(ud.raw(), -libc::ENOBUFS, 0);
+                }
+                "copy_retry_cap" => {
+                    el.driver
+                        .pending_copy_retries
+                        .push((ci, g, slot, 2, OpTag::Send));
+                    el.drain_copy_retries();
+                }
+                _ => {
+                    // A send parked on a full SQ, on its last retry.
+                    el.driver.send_copy_pool.release(slot);
+                    el.driver.send_queues[ci as usize].in_flight = false;
+                    el.driver.ring.force_push_failures(1);
+                    let token = crate::handler::ConnToken::new(ci, g);
+                    el.driver.make_ctx().send(token, b"parked").unwrap();
+                    assert!(el.driver.send_queues[ci as usize].parked);
+                    el.driver.pending_send_retries.clear();
+                    el.driver.pending_send_retries.push((ci, g, 2));
+                    el.drain_send_retries();
+                }
+            }
+            let state = &el.driver.send_queues[ci as usize];
+            assert!(
+                state.close_submitted,
+                "{case}: the Close is committed at once"
+            );
+            let token = crate::handler::ConnToken::new(ci, g);
+            let r = el.driver.make_ctx().send(token, b"after the gap");
+            assert!(r.is_err(), "{case}: accepted a send after the gap");
+        }
+    }
+
+    /// A failed send whose Close cannot be committed yet (a `Shutdown` is
+    /// still in the kernel) still refuses every later send, on each send
+    /// entry point, and the `Shutdown` completion leaves the Close to the
+    /// drain.
+    #[test]
+    fn a_failed_send_refuses_sends_while_the_close_waits() {
+        let mut el = make_test_loop();
+        let ci = accept_connection(&mut el);
+        let g = el.driver.connections.generation(ci);
+        let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+        el.driver.send_queues[ci as usize].in_flight = true;
+        el.driver.send_queues[ci as usize].shutdown_inflight = true;
+        let ud = UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g));
+        el.test_dispatch_cqe(ud.raw(), -libc::EPIPE, 0);
+        let state = &el.driver.send_queues[ci as usize];
+        assert!(!state.close_submitted && state.close_pending && state.send_failed);
+        let token = crate::handler::ConnToken::new(ci, g);
+        let mut ctx = el.driver.make_ctx();
+        assert!(ctx.send(token, b"x").is_err(), "send");
+        assert!(
+            ctx.send_parts(token).copy(b"x").submit().is_err(),
+            "send_parts"
+        );
+        assert!(
+            ctx.send_chain(token).copy(b"x").finish().is_err(),
+            "send_chain"
+        );
+        el.test_dispatch_cqe(UserData::encode(OpTag::Shutdown, ci, g).raw(), 0, 0);
+        assert!(!el.driver.send_queues[ci as usize].close_submitted);
+        el.finalize_pending_closes();
+        assert!(el.driver.send_queues[ci as usize].close_submitted);
+    }
+
+    /// The peer's FIN and the CQE of the send that held the close open land
+    /// in one batch: the send completion registers the close for the
+    /// end-of-iteration drain instead of committing it, so the reply the
+    /// task sends in the poll after the batch is accepted and goes out
+    /// before the Close (#771).
+    #[test]
+    fn a_fin_batched_with_the_last_send_cqe_leaves_the_close_to_the_drain() {
+        let mut el = make_test_loop();
+        let ci = accept_connection(&mut el);
+        let g = el.driver.connections.generation(ci);
+        let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"data").unwrap();
+        el.driver.send_queues[ci as usize].in_flight = true;
+        let send = UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g));
+        let recv = UserData::encode(OpTag::RecvMulti, ci, g);
+        el.inject_batch_and_dispatch(&[(recv.raw(), 0), (send.raw(), 4)]);
+        assert!(!el.driver.send_queues[ci as usize].close_submitted);
+        let token = crate::handler::ConnToken::new(ci, g);
+        let r = el.driver.make_ctx().send(token, b"reply");
+        assert!(r.is_ok(), "the reply in the FIN's poll was refused: {r:?}");
+        el.finalize_pending_closes();
+        assert!(
+            !el.driver.send_queues[ci as usize].close_submitted,
+            "the Close waits for the reply's CQE"
+        );
+    }
+
+    /// The loop does not block in `submit_and_wait` while a close waits for
+    /// the end-of-iteration drain: a close requested at the top of the
+    /// iteration (an ownerless FIN, an orphan release) would otherwise wait
+    /// for an unrelated completion.
+    #[test]
+    fn the_loop_does_not_block_while_a_close_is_pending() {
+        let mut el = make_test_loop();
+        assert!(el.may_block());
+        let ci = accept_connection(&mut el);
+        el.driver.close_connection(ci);
+        assert!(
+            !el.may_block(),
+            "a registered close must not wait for a CQE"
+        );
+        el.finalize_pending_closes();
+        assert!(el.may_block());
+    }
+
+    /// Worker exit submits one Close for each live connection: for an idle
+    /// one, for one whose close is registered but not yet drained, and for
+    /// one whose committed Close waits for a retry; none for one whose Close
+    /// is already in the kernel. A drain run after it submits nothing.
+    #[test]
+    fn worker_exit_submits_one_close_per_connection() {
+        let mut el = make_test_loop();
+        let idle = accept_connection(&mut el);
+        let registered = accept_connection(&mut el);
+        let committed = accept_connection(&mut el);
+        let retrying = accept_connection(&mut el);
+        el.driver.close_connection(registered);
+        el.driver.close_connection(committed);
+        el.driver.try_finalize_close(committed);
+        el.driver.close_connection(retrying);
+        el.driver.try_finalize_close(retrying);
+        el.driver.pending_close_retries.push((retrying, 0));
+        let _ = idle;
+        let before = el.driver.ring.pushed_sqes();
+        el.driver.close_all_for_shutdown();
+        assert_eq!(el.driver.ring.pushed_sqes() - before, 3, "one Close each");
+        let after = el.driver.ring.pushed_sqes();
+        el.finalize_pending_closes();
+        assert_eq!(el.driver.ring.pushed_sqes(), after, "the drain adds none");
+    }
+
+    /// A registered close whose slot was released and taken by a new
+    /// connection before the drain does not close the new connection: the
+    /// drain finalizes only a close that is pending.
+    #[test]
+    fn the_drain_leaves_a_reused_slot_alone() {
+        let mut el = make_test_loop();
+        let old = accept_connection(&mut el);
+        el.driver.close_connection(old);
+        assert!(el.driver.pending_finalize_closes.contains(&old));
+        // Committed and completed before the drain (as a force-finalize could).
+        el.driver.try_finalize_close(old);
+        let generation = el.driver.connections.generation(old);
+        el.test_dispatch_cqe(UserData::encode(OpTag::Close, old, generation).raw(), 0, 0);
+        assert!(el.driver.connections.get(old).is_none(), "slot released");
+        let new = accept_connection(&mut el);
+        assert_eq!(new, old, "the slot is reused");
+        let pushed = el.driver.ring.pushed_sqes();
+
+        el.finalize_pending_closes();
+
+        let state = &el.driver.send_queues[new as usize];
+        assert!(!state.close_submitted && !state.close_pending);
+        assert_eq!(el.driver.ring.pushed_sqes(), pushed, "nothing submitted");
+        assert!(
+            el.driver
+                .connections
+                .get(new)
+                .is_some_and(|c| !matches!(c.recv_mode, RecvMode::Closed))
+        );
+    }
+
+    /// The retry give-up arms of the slab-backed and POLLOUT sends end the
+    /// connection like a send error: the Close is committed at once and a
+    /// later send is refused. One case per arm (zero-copy, coalesced,
+    /// recv-forward, POLLOUT).
+    #[test]
+    fn a_send_retry_that_gives_up_refuses_later_sends() {
+        for case in ["zc", "coalesced", "recv_forward", "pollout"] {
+            let mut el = make_test_loop();
+            let ci = accept_connection(&mut el);
+            let g = el.driver.connections.generation(ci);
+            el.driver.send_queues[ci as usize].in_flight = true;
+            let iov = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 5,
+            }];
+            match case {
+                "zc" => {
+                    let guards = [const { None }; crate::buffer::send_slab::MAX_GUARDS];
+                    let (slab, _) = el
+                        .driver
+                        .send_slab
+                        .allocate(ci, g, &iov, u16::MAX, guards, 0, 5)
+                        .unwrap();
+                    el.driver.pending_zc_retries.push((ci, g, slab, 2));
+                    el.drain_zc_retries();
+                }
+                "coalesced" => {
+                    let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                    let (slab, _) = el
+                        .driver
+                        .send_slab
+                        .allocate_coalesced(ci, g, &iov, &[slot], 5, true)
+                        .unwrap();
+                    el.driver.pending_coalesced_retries.push((ci, g, slab, 2));
+                    el.drain_coalesced_retries();
+                }
+                "recv_forward" => {
+                    let (slab, _) = el
+                        .driver
+                        .send_slab
+                        .allocate_recv_forward(ci, g, &[], &[], 0)
+                        .unwrap();
+                    el.driver
+                        .pending_recv_forward_retries
+                        .push((ci, g, slab, 2));
+                    el.drain_recv_forward_retries();
+                }
+                _ => {
+                    let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                    el.driver
+                        .pending_send_pollout_retries
+                        .push((ci, g, slot, 3, false));
+                    el.drain_send_pollout_retries();
+                }
+            }
+            let state = &el.driver.send_queues[ci as usize];
+            assert!(
+                state.close_submitted && state.send_failed,
+                "{case}: the connection is not ended at once"
+            );
+            let token = crate::handler::ConnToken::new(ci, g);
+            let r = el.driver.make_ctx().send(token, b"after the gap");
+            assert!(r.is_err(), "{case}: accepted a send after the gap");
+        }
+    }
+
+    /// `send_failed` belongs to the connection, not the slot: once the Close
+    /// completes and the slot is reused, the new connection sends normally.
+    #[test]
+    fn send_failed_is_cleared_when_the_slot_is_reused() {
+        let mut el = make_test_loop();
+        let old = accept_connection(&mut el);
+        let g = el.driver.connections.generation(old);
+        let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+        el.driver.send_queues[old as usize].in_flight = true;
+        let ud = UserData::encode(OpTag::Send, old, UserData::send_payload(slot, g));
+        el.test_dispatch_cqe(ud.raw(), -libc::EPIPE, 0);
+        assert!(el.driver.send_queues[old as usize].send_failed);
+        assert!(el.driver.send_queues[old as usize].close_submitted);
+        el.test_dispatch_cqe(UserData::encode(OpTag::Close, old, g).raw(), 0, 0);
+        let new = accept_connection(&mut el);
+        assert_eq!(new, old, "the slot is reused");
+        // What the accept path does for a new occupant.
+        el.driver.reset_send_state(new);
+        assert!(!el.driver.send_queues[new as usize].send_failed);
+        let token = crate::handler::ConnToken::new(new, el.driver.connections.generation(new));
+        el.driver
+            .make_ctx()
+            .send(token, b"fresh")
+            .expect("the slot's next occupant may send");
+    }
+
+    /// An application's close (`close_by_app`: `ConnCtx::close()`, a task's
+    /// return or panic) is committed as before the #371 backport: at once
+    /// when nothing is outstanding, otherwise by the completion that ends
+    /// the last outstanding send, chain or `Shutdown`, not by the
+    /// end-of-iteration drain. Also when the peer's FIN registered the close
+    /// first. The drain that follows commits nothing more.
+    #[test]
+    fn an_application_close_is_committed_without_the_drain() {
+        for case in ["idle", "after_fin", "send", "chain", "shutdown"] {
+            let mut el = make_test_loop();
+            let ci = accept_connection(&mut el);
+            let g = el.driver.connections.generation(ci);
+            let mut slot = None;
+            match case {
+                "after_fin" => {
+                    el.driver.close_connection(ci);
+                    assert!(el.driver.pending_finalize_closes.contains(&ci));
+                    assert!(!el.driver.send_queues[ci as usize].close_submitted);
+                }
+                "send" => {
+                    slot = Some(el.driver.send_copy_pool.copy_in(b"queued").unwrap().0);
+                    el.driver.send_queues[ci as usize].in_flight = true;
+                }
+                "chain" => el.driver.chain_table.start(ci, 1, 100),
+                "shutdown" => el.driver.send_queues[ci as usize].shutdown_inflight = true,
+                _ => {}
+            }
+            el.driver.close_by_app(ci);
+            let committed = el.driver.send_queues[ci as usize].close_submitted;
+            if matches!(case, "idle" | "after_fin") {
+                assert!(
+                    committed,
+                    "{case}: an idle application close commits at once"
+                );
+            } else {
+                assert!(
+                    !committed,
+                    "{case}: the Close waits for the outstanding work"
+                );
+                match case {
+                    "send" => {
+                        let ud = UserData::encode(
+                            OpTag::Send,
+                            ci,
+                            UserData::send_payload(slot.unwrap(), g),
+                        );
+                        el.test_dispatch_cqe(ud.raw(), b"queued".len() as i32, 0);
+                    }
+                    "chain" => {
+                        let event = el.driver.chain_table.on_operation_cqe(ci, 100);
+                        assert!(matches!(event, ChainEvent::Complete { .. }));
+                        el.fire_chain_complete(ci);
+                    }
+                    _ => {
+                        let ud = UserData::encode(OpTag::Shutdown, ci, g);
+                        el.test_dispatch_cqe(ud.raw(), 0, 0);
+                    }
+                }
+                assert!(
+                    el.driver.send_queues[ci as usize].close_submitted,
+                    "{case}: the completion commits an application's close"
+                );
+            }
+            // A send in the poll that follows is refused.
+            let token = crate::handler::ConnToken::new(ci, g);
+            assert!(
+                el.driver.make_ctx().send(token, b"late").is_err(),
+                "{case}: a send after the committed close was accepted"
+            );
+            // The drain commits nothing more: one Close for this connection.
+            let pushed = el.driver.ring.pushed_sqes();
+            el.finalize_pending_closes();
+            assert_eq!(el.driver.ring.pushed_sqes(), pushed, "{case}: a second SQE");
+        }
+    }
+
+    /// `close_by_app` belongs to the occupant that closed: the slot's next
+    /// occupant's close requested by the peer waits for the drain again.
+    #[test]
+    fn close_by_app_is_cleared_when_the_slot_is_reused() {
+        let mut el = make_test_loop();
+        let old = accept_connection(&mut el);
+        let g = el.driver.connections.generation(old);
+        el.driver.close_by_app(old);
+        assert!(el.driver.send_queues[old as usize].close_submitted);
+        el.test_dispatch_cqe(UserData::encode(OpTag::Close, old, g).raw(), 0, 0);
+        let new = accept_connection(&mut el);
+        assert_eq!(new, old, "the slot is reused");
+        el.driver.reset_send_state(new);
+        assert!(!el.driver.send_queues[new as usize].close_by_app);
+        el.driver.close_connection(new);
+        assert!(
+            !el.driver.send_queues[new as usize].close_submitted,
+            "the next occupant's peer-requested close waits for the drain"
+        );
+        assert!(el.driver.pending_finalize_closes.contains(&new));
+    }
+
+    /// A failed send whose Close waits for a `Shutdown` in the kernel: the
+    /// zero-copy branch of `forward_recv_buf` must refuse too, not send the
+    /// held recv buffer after the gap.
+    #[test]
+    fn forward_recv_buf_is_refused_after_a_failed_send() {
+        let mut el = make_test_loop();
+        let ci = accept_connection(&mut el);
+        let g = el.driver.connections.generation(ci);
+        let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+        el.driver.send_queues[ci as usize].in_flight = true;
+        el.driver.send_queues[ci as usize].shutdown_inflight = true;
+        let ud = UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g));
+        el.test_dispatch_cqe(ud.raw(), -libc::EPIPE, 0);
+        assert!(!el.driver.send_queues[ci as usize].close_submitted);
+        let (buf_ptr, _) = el.driver.provided_bufs.get_buffer(3);
+        el.driver.provided_bufs.on_handout();
+        el.driver.pending_recv_bufs[ci as usize] = Some(crate::backend::PendingRecvBuf {
+            bid: 3,
+            len: 4,
+            ptr: buf_ptr,
+        });
+        let pushed = el.driver.ring.pushed_sqes();
+        let conn = ConnCtx::new(ci, g);
+        let data = unsafe { std::slice::from_raw_parts(buf_ptr, 4) };
+        let r = with_driver_state(&mut el, || conn.forward_recv_buf(data));
+        assert!(r.is_err(), "forward_recv_buf accepted a send after the gap");
+        assert_eq!(el.driver.ring.pushed_sqes(), pushed, "an SQE was pushed");
+        assert!(el.driver.send_queues[ci as usize].queue.is_empty());
+    }
+
+    /// Direct echo after a failed send: neither the echo submitted from the
+    /// recv completion nor the one `DirectEchoFuture` drains on its first
+    /// poll may send after the gap; their buffers go back to the ring.
+    #[test]
+    fn direct_echo_is_refused_after_a_failed_send() {
+        for case in ["recv_cqe", "first_poll"] {
+            let mut el = make_test_loop();
+            let ci = accept_connection(&mut el);
+            let g = el.driver.connections.generation(ci);
+            let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+            el.driver.send_queues[ci as usize].in_flight = true;
+            el.driver.send_queues[ci as usize].shutdown_inflight = true;
+            let ud = UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g));
+            el.test_dispatch_cqe(ud.raw(), -libc::EPIPE, 0);
+            assert!(el.driver.send_queues[ci as usize].send_failed);
+            let pushed = el.driver.ring.pushed_sqes();
+            let bid: u16 = 3;
+            el.driver.provided_bufs.on_handout();
+            if case == "recv_cqe" {
+                el.driver.connections.get_mut(ci).unwrap().direct_echo = true;
+                el.driver.connections.get_mut(ci).unwrap().recv_mode = RecvMode::Multi;
+                let flags = 1 | 2 | ((bid as u32) << 16); // F_BUFFER | F_MORE | bid
+                let ud = UserData::encode(OpTag::RecvMulti, ci, g);
+                el.test_dispatch_cqe(ud.raw(), 4, flags);
+            } else {
+                let (buf_ptr, _) = el.driver.provided_bufs.get_buffer(bid);
+                el.driver.pending_recv_bufs[ci as usize] = Some(crate::backend::PendingRecvBuf {
+                    bid,
+                    len: 4,
+                    ptr: buf_ptr,
+                });
+                let conn = ConnCtx::new(ci, g);
+                let mut fut = std::pin::pin!(conn.run_direct_echo());
+                let waker = noop_waker();
+                with_driver_state(&mut el, || {
+                    let mut cx = std::task::Context::from_waker(&waker);
+                    let _ = fut.as_mut().poll(&mut cx);
+                });
+            }
+            assert_eq!(
+                el.driver.ring.pushed_sqes(),
+                pushed,
+                "{case}: an echo was submitted"
+            );
+            let state = &el.driver.send_queues[ci as usize];
+            assert!(state.queue.is_empty() && !state.in_flight, "{case}: queued");
+            assert!(
+                el.driver.pending_replenish.contains(&bid),
+                "{case}: the buffer is not returned"
+            );
+        }
+    }
+
+    /// A zero-length send (an empty `send_parts` batch) completes with 0. It
+    /// must count as complete: the send queued behind it still goes out,
+    /// and the connection is not ended.
+    #[test]
+    fn an_empty_send_completing_with_zero_keeps_the_queue() {
+        let mut el = make_test_loop();
+        let ci = accept_connection(&mut el);
+        let g = el.driver.connections.generation(ci);
+        let token = crate::handler::ConnToken::new(ci, g);
+        let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"").unwrap();
+        el.driver.send_queues[ci as usize].in_flight = true;
+        el.driver.make_ctx().send(token, b"behind").unwrap();
+        assert_eq!(el.driver.send_queues[ci as usize].queue.len(), 1);
+        let pushed = el.driver.ring.pushed_sqes();
+        let ud = UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g));
+        el.test_dispatch_cqe(ud.raw(), 0, 0);
+        let state = &el.driver.send_queues[ci as usize];
+        assert!(!state.send_failed && !state.close_pending);
+        assert!(state.in_flight, "the queued send was not submitted");
+        assert!(el.driver.ring.pushed_sqes() > pushed);
+    }
+
+    /// 0 for a send that still has bytes left is an error (`WriteZero`), not
+    /// a completion: the plain and the coalesced arm each end the
+    /// connection, refuse later sends, release the send queued behind and
+    /// wake the sender with the error.
+    #[test]
+    fn a_zero_result_for_a_send_with_bytes_left_ends_the_connection() {
+        for case in ["Send", "SendMsgCoalesced"] {
+            let mut el = make_test_loop();
+            let ci = accept_connection(&mut el);
+            let g = el.driver.connections.generation(ci);
+            let ud = if case == "Send" {
+                let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g))
+            } else {
+                let idx = alloc_coalesced_entry(&mut el, ci);
+                UserData::encode(OpTag::SendMsgCoalesced, ci, idx as u32)
+            };
+            let queued = built_copy_send(&mut el, ci, b"behind");
+            let queued_slot = queued.pool_slot;
+            el.driver.send_queues[ci as usize].queue.push_back(queued);
+            el.driver.send_queues[ci as usize].in_flight = true;
+            el.executor.send_waiters[ci as usize] = true;
+            el.test_dispatch_cqe(ud.raw(), 0, 0);
+            let state = &el.driver.send_queues[ci as usize];
+            assert!(state.send_failed, "{case}: later sends must be refused");
+            assert!(state.close_submitted, "{case}: the Close is committed");
+            assert!(state.queue.is_empty(), "{case}: the queue is dropped");
+            assert!(!el.driver.send_copy_pool.in_use(queued_slot), "{case}");
+            match &el.executor.io_results[ci as usize] {
+                Some(crate::runtime::IoResult::Send(Err(e))) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WriteZero, "{case}")
+                }
+                _ => panic!("{case}: the sender must get WriteZero"),
+            }
+        }
+    }
+
+    /// The coalesced arm's form of `an_empty_send_completing_with_zero_keeps_the_queue`:
+    /// an empty coalesced send completing with 0 is complete, and the send
+    /// queued behind it is submitted.
+    #[test]
+    fn an_empty_coalesced_send_completing_with_zero_keeps_the_queue() {
+        let mut el = make_test_loop();
+        let ci = accept_connection(&mut el);
+        let g = el.driver.connections.generation(ci);
+        let token = crate::handler::ConnToken::new(ci, g);
+        let (slot, ptr, len) = el.driver.send_copy_pool.copy_in(b"").unwrap();
+        let iov = [libc::iovec {
+            iov_base: ptr as *mut _,
+            iov_len: len as usize,
+        }];
+        let idx = el
+            .driver
+            .send_slab
+            .allocate_coalesced(ci, g, &iov, &[slot], len, true)
+            .unwrap()
+            .0;
+        assert_eq!(el.driver.send_slab.total_len(idx), 0);
+        el.driver.send_queues[ci as usize].in_flight = true;
+        el.driver.make_ctx().send(token, b"behind").unwrap();
+        assert_eq!(el.driver.send_queues[ci as usize].queue.len(), 1);
+        let pushed = el.driver.ring.pushed_sqes();
+        let ud = UserData::encode(OpTag::SendMsgCoalesced, ci, idx as u32);
+        el.test_dispatch_cqe(ud.raw(), 0, 0);
+        let state = &el.driver.send_queues[ci as usize];
+        assert!(!state.send_failed && !state.close_pending);
+        assert!(state.in_flight, "the queued send was not submitted");
+        assert!(el.driver.ring.pushed_sqes() > pushed);
+    }
+
+    /// With nothing outstanding, the end-of-iteration drain commits a close
+    /// `close_connection` registered.
+    #[test]
+    fn the_drain_commits_an_idle_close() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        el.driver.close_connection(conn_index);
+        el.finalize_pending_closes();
+        let state = &el.driver.send_queues[conn_index as usize];
+        assert!(state.close_submitted, "drain must commit the Close");
+        assert!(!state.close_pending);
+        assert!(el.driver.pending_finalize_closes.is_empty());
+    }
+
     /// A *proactive* close (peer has NOT sent a FIN, so the multishot recv is
     /// still armed) must clear the armed flag as part of finalizing the close —
     /// the code path that cancels the still-armed recv so the kernel drops its
@@ -8708,10 +9442,21 @@ mod tests {
             cs.recv_multishot_armed = true;
         }
 
-        // No queued sends (accept_connection leaves the send queue empty), so
-        // close_connection finalizes immediately (submits the recv-cancel +
-        // Close SQEs).
+        // No queued sends (accept_connection leaves the send queue empty).
+        // close_connection registers the close; the event loop's
+        // end-of-iteration drain finalizes it (submits the recv-cancel +
+        // Close SQEs), after the task's poll (#371). Run the drain here as
+        // the loop would.
         el.driver.close_connection(conn_index);
+        assert_eq!(
+            el.driver
+                .connections
+                .get(conn_index)
+                .map(|c| c.recv_multishot_armed),
+            Some(true),
+            "requesting the close must not touch the armed recv before the drain"
+        );
+        el.finalize_pending_closes();
 
         let armed = el
             .driver
@@ -10952,8 +11697,12 @@ mod tests {
         let generation = el.driver.connections.generation(owner);
         let ud = UserData::encode(OpTag::Close, owner, generation);
         el.test_dispatch_cqe(ud.raw(), 0, 0);
-        assert!(el.driver.send_queues[si].close_submitted);
+        // The close is requested before the slot is free; the event loop's
+        // end-of-iteration drain commits it (#371).
+        assert!(el.driver.send_queues[si].close_pending);
         assert!(el.driver.fin_deferred_outbound.is_empty());
+        el.finalize_pending_closes();
+        assert!(el.driver.send_queues[si].close_submitted);
     }
 
     /// A forward write resubmitted by its CQE is still queued when a `Close`
@@ -11049,6 +11798,11 @@ mod tests {
         el.test_dispatch_cqe(ud.raw(), -libc::ECANCELED, 0);
         assert!(el.driver.forward_write[ci].is_none());
         assert!(el.driver.pending_replenish.contains(&0));
+        assert!(
+            el.driver.pending_finalize_closes.contains(&conn_index),
+            "the write's CQE registers the close for the drain"
+        );
+        el.finalize_pending_closes();
         assert!(
             el.driver.send_queues[ci].close_submitted,
             "the close went out"
@@ -11909,6 +12663,52 @@ mod tests {
         let ud = UserData::encode(OpTag::HandshakeTimeout, 0, id);
         el.test_dispatch_cqe(ud.raw(), -62, 0);
         assert_eq!(el.driver.handshake_timers.len(), 1);
+    }
+
+    /// A handshake past its limit has no task to poll, so its close must
+    /// not wait for a task's poll window: `check_handshake_deadlines`
+    /// commits the Close itself, and the end-of-iteration drain that the
+    /// #371 backport added does not submit a second one.
+    #[test]
+    fn a_handshake_limit_close_is_committed_without_a_task_poll() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        if let Some(cs) = el.driver.connections.get_mut(conn_index) {
+            cs.established = false;
+        }
+        let max = el.driver.connections.max_slots();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert.cert)],
+                key.into(),
+            )
+            .unwrap();
+        let mut table = crate::tls::TlsTable::new(max, Some(std::sync::Arc::new(server)), None);
+        table.create(conn_index).unwrap();
+        table.arm_handshake_deadline_for_test(
+            conn_index,
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        );
+        el.driver.tls_table = Some(table);
+
+        let pushed = el.driver.ring.pushed_sqes();
+        el.check_handshake_deadlines();
+        let state = &el.driver.send_queues[conn_index as usize];
+        assert!(state.close_submitted, "the Close is committed at once");
+        assert!(!state.close_pending);
+        let after_check = el.driver.ring.pushed_sqes();
+        assert!(after_check > pushed, "a Close SQE is pushed");
+
+        el.finalize_pending_closes();
+        assert_eq!(
+            el.driver.ring.pushed_sqes(),
+            after_check,
+            "the drain submits no second Close"
+        );
+        assert!(el.driver.pending_finalize_closes.is_empty());
     }
 
     // ── UDP send error metric test ─────────────────────────────────
@@ -12855,10 +13655,11 @@ mod tests {
     }
 
     #[test]
-    fn submit_next_queued_empty_finalizes_deferred_close() {
-        // A close deferred behind an in-flight ZC/recv-forward send must
-        // finalize when the queue empties, even though those completion
-        // paths never call note_send_finalized.
+    fn submit_next_queued_empty_registers_deferred_close_for_the_drain() {
+        // A close deferred behind an in-flight ZC/recv-forward send must be
+        // registered for the end-of-iteration drain when the queue empties,
+        // even though those completion paths never call
+        // `defer_finalize_close` themselves.
         let mut el = make_test_loop();
         let conn_index = accept_connection(&mut el);
 
@@ -12871,8 +13672,11 @@ mod tests {
         );
 
         // The send's CQE path ends in submit_next_queued with an empty
-        // queue — this must fire the deferred close.
+        // queue: this registers the deferred close, and the drain commits it.
         el.driver.submit_next_queued(conn_index);
+        assert!(el.driver.send_queues[conn_index as usize].close_pending);
+        assert!(el.driver.pending_finalize_closes.contains(&conn_index));
+        el.finalize_pending_closes();
         assert!(
             !el.driver.send_queues[conn_index as usize].close_pending,
             "deferred close must finalize once the queue drains"
@@ -12880,7 +13684,7 @@ mod tests {
     }
 
     #[test]
-    fn drain_conn_send_queue_finalizes_deferred_close() {
+    fn drain_conn_send_queue_registers_deferred_close_for_the_drain() {
         let mut el = make_test_loop();
         let conn_index = accept_connection(&mut el);
 
@@ -12889,6 +13693,8 @@ mod tests {
         assert!(el.driver.send_queues[conn_index as usize].close_pending);
 
         el.driver.drain_conn_send_queue(conn_index);
+        assert!(el.driver.pending_finalize_closes.contains(&conn_index));
+        el.finalize_pending_closes();
         assert!(
             !el.driver.send_queues[conn_index as usize].close_pending,
             "deferred close must finalize when the queue is force-drained"
