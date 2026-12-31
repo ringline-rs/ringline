@@ -2071,13 +2071,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         self.driver.recv_slots_free.push(slot);
         let idx = conn_index as usize;
-        // A connection reading its socket after a failed send takes the bytes of
-        // the receives that read its socket (`abort_connection`).
-        let draining = self.driver.abort_drain_pending(conn_index);
-        let same_gen = self.is_live(conn_index, generation);
-        let open_or_draining = self.driver.connections.get(conn_index).is_some_and(|c| {
-            c.generation == generation && (matches!(c.lifecycle, Lifecycle::Open) || draining)
-        });
+        // One lookup of the connection gives what `is_live`,
+        // `Driver::abort_drain_pending` and the lifecycle check would each
+        // look up again. A connection reading its socket after a failed send
+        // takes the bytes of the receives that read its socket
+        // (`abort_connection`); `draining` is read only for the occupant
+        // with `generation`.
+        let (same_gen, draining, open) = match self.driver.connections.get(conn_index) {
+            Some(c) if c.generation == generation => (
+                true,
+                c.abort_draining,
+                matches!(c.lifecycle, Lifecycle::Open),
+            ),
+            _ => (false, false, false),
+        };
+        let open_or_draining = open || draining;
         if !open_or_draining || self.driver.backend_conns[idx].arm != (RecvArm::Recv { slot }) {
             metrics::RECV_DIRECT.increment(metrics::recv_direct::STALE);
             if same_gen && self.driver.backend_conns[idx].arm == (RecvArm::Recv { slot }) {
