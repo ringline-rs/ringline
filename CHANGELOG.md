@@ -2588,6 +2588,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   are closed, and later ones reach the workers still running; the stop is not
   reported as a worker exit (no `Signal::WorkerExited`). When the last worker
   stops itself the merged listeners are shut down, so a connect is refused.
+  As when a worker fails, a connection whose handshake is still in progress
+  when the worker's drain ends can stay open and silent until the runtime
+  shuts down.
   A stop during a whole-runtime shutdown is unchanged. The portable driver
   runs `AcceptMode::Merged` as the pool and was not affected (RINGLINE-210).
 

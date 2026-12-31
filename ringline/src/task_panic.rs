@@ -298,7 +298,7 @@ impl PanicReporter {
             && runtime.worker_stopped(worker)
         {
             self.stopped_itself = true;
-            log_guarded(|| log::info!("worker {worker} stopped on request; others continue"));
+            log_guarded(|| log::info!("worker {worker} stopped on request"));
         }
     }
 

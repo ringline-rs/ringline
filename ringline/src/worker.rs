@@ -668,7 +668,8 @@ pub(crate) struct RuntimeShutdown {
     /// [`Runtime::wait_on_signal`] polls it alongside the signal pipe.
     exit_read: OwnedFd,
     exit_write: OwnedFd,
-    /// The workers that stopped abnormally.
+    /// The workers that stopped, abnormally or on their own
+    /// `request_shutdown()`, while the runtime ran on.
     exited: std::sync::Mutex<Vec<usize>>,
     /// The accept rotation, set by `launch()`. See `Runtime::accepting`.
     accepting: std::sync::OnceLock<Arc<Vec<AtomicBool>>>,
@@ -1042,10 +1043,10 @@ impl RuntimeShutdown {
             .filter(|i| accepting[*i as usize].load(Ordering::Acquire))
             .collect();
         if live.is_empty() && !alive.is_empty() {
-            // On the worker's exit path (`report_worker_exit`), ahead of its
-            // drain.
+            // On the worker's exit path (`report_worker_exit`,
+            // `report_worker_stopped`), ahead of its drain.
             crate::task_panic::log_guarded(|| {
-                log::warn!("worker {worker} exited; returning {alive:?} to the accept rotation")
+                log::warn!("worker {worker} stopped; returning {alive:?} to the accept rotation")
             });
             for i in &alive {
                 accepting[*i as usize].store(true, Ordering::Release);
@@ -1070,7 +1071,9 @@ impl RuntimeShutdown {
     }
 
     /// Close what reached `worker`'s merged sockets while it drained: a
-    /// handshake that began before the steering can finish after it.
+    /// handshake that began before the steering can finish after it. One that
+    /// finishes after this call stays open and silent until the runtime shuts
+    /// down.
     pub(crate) fn worker_drained(&self, worker: usize) {
         #[cfg(target_os = "linux")]
         for (sockets, merged) in self

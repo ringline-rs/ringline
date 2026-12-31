@@ -1125,7 +1125,11 @@ impl Future for ResolveFuture {
 /// Stops the calling worker only. Its tasks stop as described under
 /// [`Runtime::shutdown`](crate::Runtime::shutdown): once the worker sees the
 /// request it polls no task again, so a task woken after the worker's last
-/// poll pass is dropped without running the code after its `.await`.
+/// poll pass is dropped without running the code after its `.await`. The
+/// runtime is not shut down, even when the last worker stops:
+/// [`Runtime::wait_on_signal`](crate::Runtime::wait_on_signal) keeps waiting,
+/// and [`Runtime::shutdown`](crate::Runtime::shutdown) is still the caller's
+/// to call.
 ///
 /// Returns `Err` if called outside the ringline async executor.
 pub fn request_shutdown() -> io::Result<()> {
