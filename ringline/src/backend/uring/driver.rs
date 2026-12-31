@@ -4084,13 +4084,13 @@ impl Driver {
 
         // Cancel this worker's multishot accept on each merged listener. When
         // this worker exits while others keep running, its socket stays
-        // listening (`worker_exited` shuts the merged sockets down only when
-        // no worker is left), and an accept left armed posts a completion,
-        // carrying an fd the kernel has installed in this process, for each
-        // connection it takes. In a full shutdown `SHUT_RD` ends the accept
-        // and the cancel finds nothing. The loop below waits for each
-        // accept's last completion (no `IORING_CQE_F_MORE`), so none can
-        // arrive after the final reap.
+        // listening (`worker_exited` and `worker_stopped` shut the merged
+        // sockets down only when no worker is left), and an accept left armed
+        // posts a completion, carrying an fd the kernel has installed in this
+        // process, for each connection it takes. In a full shutdown `SHUT_RD`
+        // ends the accept and the cancel finds nothing. The loop below waits
+        // for each accept's last completion (no `IORING_CQE_F_MORE`), so none
+        // can arrive after the final reap.
         let mut accept_cancels_to_retry: Vec<u64> = Vec::new();
         for (arm, &(listener_index, _)) in
             self.merged_accept_arms.iter().zip(&self.merged_listeners)

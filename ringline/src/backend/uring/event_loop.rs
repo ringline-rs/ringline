@@ -123,6 +123,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.panic_reporter.report_worker_exit(worker, cause);
     }
 
+    /// Whether this worker stopped on its own `request_shutdown()` while the
+    /// runtime ran on, and was taken out of the accept rotation.
+    pub(crate) fn stopped_itself(&self) -> bool {
+        self.driver.panic_reporter.stopped_itself()
+    }
+
     /// Report that this worker's drain has ended.
     pub(crate) fn report_worker_drained(&self, worker: usize) {
         self.driver.panic_reporter.report_worker_drained(worker);
@@ -525,6 +531,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         diag_wait_ns_max as f64 / 1_000_000.0,
                         diag_work_ns_max as f64 / 1_000_000.0,
                     );
+                }
+                if self.driver.shutdown_local {
+                    let worker = self.driver.worker_index;
+                    self.driver.panic_reporter.report_worker_stopped(worker);
                 }
                 self.driver.run_shutdown();
                 return Ok(());
