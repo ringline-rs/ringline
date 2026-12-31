@@ -439,6 +439,13 @@ pub(crate) struct Driver {
     pub(crate) tick_timeout_ts: Option<io_uring::types::Timespec>,
     /// Whether a tick timeout SQE is currently in-flight.
     pub(crate) tick_timeout_armed: bool,
+    /// In-flight `HandshakeTimeout` SQEs that wake the worker for a TLS
+    /// handshake deadline: (id, the deadline it was armed for, its
+    /// timespec). At most one is armed per deadline that was the earliest
+    /// when it was armed, so this stays a handful of entries. The
+    /// timespec is boxed so it stays where the SQE points until the CQE.
+    pub(crate) handshake_timers: Vec<(u32, std::time::Instant, Box<io_uring::types::Timespec>)>,
+    pub(crate) next_handshake_timer_id: u32,
     /// Monotonic tick counter for backoff-based retry scheduling.
     pub(crate) tick_count: u64,
     /// Whether the eventfd read SQE is currently armed.
@@ -732,6 +739,8 @@ impl Driver {
                 None
             },
             tick_timeout_armed: false,
+            handshake_timers: Vec::new(),
+            next_handshake_timer_id: 0,
             tick_count: 0,
             eventfd_armed: false,
             pending_zc_retries: Vec::new(),

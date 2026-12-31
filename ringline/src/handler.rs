@@ -1011,7 +1011,23 @@ impl<'a> DriverCtx<'a> {
     ) -> Result<ConnToken, crate::error::Error> {
         let token = self.connect_tls(addr, server_name)?;
         self.arm_connect_timeout(token.index, timeout_ms);
+        self.bound_handshake_by_connect_timeout(token.index, timeout_ms);
         Ok(token)
+    }
+
+    /// An outbound TLS connect's own timeout bounds its handshake too: once
+    /// TCP connects, the connect timeout stops counting, and without this a
+    /// server that accepted and then stayed silent held the connect for the
+    /// full handshake limit.
+    fn bound_handshake_by_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
+        if self.tls_table.is_null() {
+            return;
+        }
+        let tls_table = unsafe { &mut *self.tls_table };
+        tls_table.shorten_handshake_deadline(
+            conn_index,
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms),
+        );
     }
 
     /// Cancel pending operations on a connection.
@@ -2335,7 +2351,23 @@ impl<'a> DriverCtx<'a> {
         {
             *self.connect_pending += 1;
         }
+        self.bound_handshake_by_connect_timeout(token.index, timeout_ms);
         Ok(token)
+    }
+
+    /// An outbound TLS connect's own timeout bounds its handshake too: once
+    /// TCP connects, the connect timeout stops counting, and without this a
+    /// server that accepted and then stayed silent held the connect for the
+    /// full handshake limit.
+    fn bound_handshake_by_connect_timeout(&mut self, conn_index: u32, timeout_ms: u64) {
+        if self.tls_table.is_null() {
+            return;
+        }
+        let tls_table = unsafe { &mut *self.tls_table };
+        tls_table.shorten_handshake_deadline(
+            conn_index,
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms),
+        );
     }
 
     /// Open an NVMe device (not supported on mio backend).
