@@ -58,12 +58,22 @@ pub(crate) struct ConnSendState {
     pub close_submitted: bool,
     /// io_uring: a send of the current occupant failed, so the stream has a
     /// gap and every later send is refused, as after `close_submitted`.
-    /// Set by `Driver::end_after_send_error`, which also commits the Close
-    /// at once when nothing else is in the kernel; this covers the time a
-    /// chain, `Shutdown` or forward write still holds the commit off.
-    /// Cleared by `reset_send_state`.
+    /// Set by `Driver::end_after_send_error` (a send's completion failed or
+    /// its retry gave up), which also commits the Close at once when
+    /// nothing else is in the kernel; by `encrypt_tls_send` when the pool
+    /// runs out partway through sealing a TLS send, and by the TLS receive
+    /// error arm of `handle_recv_multi`, since both may drop sealed records.
+    /// For the last two the close is requested and the flag refuses sends
+    /// until it is committed. Cleared by `reset_send_state`.
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub send_failed: bool,
+    /// io_uring: the application asked for this connection's close
+    /// (`ConnCtx::close()`, `DriverCtx::close`, the connection task
+    /// returning or panicking), so the close is committed as soon as
+    /// nothing is outstanding rather than at the end-of-iteration drain
+    /// (`Driver::close_by_app`). Cleared by `reset_send_state`.
+    #[cfg_attr(not(has_io_uring), allow(dead_code))]
+    pub close_by_app: bool,
     /// Count of queued sends pushed during close. Each CQE decrements
     /// this; when it reaches zero, `try_finalize_close` fires.
     #[allow(dead_code)]
@@ -133,6 +143,7 @@ impl ConnSendState {
             close_deferred: false,
             close_submitted: false,
             send_failed: false,
+            close_by_app: false,
             close_send_count: 0,
             close_notify_deadline: None,
             acked_bytes: 0,
@@ -582,6 +593,12 @@ impl<'a> DriverCtx<'a> {
             if conn_state.generation != conn.generation {
                 return;
             }
+            // The application asked for this close: the completion that
+            // drains the last outstanding send commits it at once, as
+            // before the #371 backport (`Driver::close_by_app`). Set before
+            // the guard below, so it also takes over a close the peer's FIN
+            // registered for the end-of-iteration drain.
+            self.send_queues[conn.index as usize].close_by_app = true;
             // Already closing (e.g. a task-side close raced this one):
             // re-running would queue a duplicate close_notify and, after the
             // first finalize cleared close_pending, submit a duplicate Close

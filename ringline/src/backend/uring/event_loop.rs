@@ -657,7 +657,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     match result {
                         Ok(std::task::Poll::Ready(())) => {
                             // Task completed — connection handler is done.
-                            driver.close_connection(conn_index);
+                            driver.close_by_app(conn_index);
                             executor.remove_connection(conn_index);
                             driver.disown_forwarders(executor, conn_index);
                         }
@@ -674,7 +674,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             // connection but must not take the worker
                             // thread with it.
                             drop(fut);
-                            driver.close_connection(conn_index);
+                            driver.close_by_app(conn_index);
                             executor.remove_connection(conn_index);
                             driver.disown_forwarders(executor, conn_index);
                             eprintln!(

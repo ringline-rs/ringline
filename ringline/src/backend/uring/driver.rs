@@ -912,6 +912,7 @@ impl Driver {
         state.close_pending = false;
         state.close_submitted = false;
         state.send_failed = false;
+        state.close_by_app = false;
         // Defensive: the close now waits on this, so a slot should never be
         // reactivated with a Shutdown still outstanding. If the gate ever leaks,
         // the next occupant must not inherit the block (#518).
@@ -1273,8 +1274,11 @@ impl Driver {
         // the last send, chain, `Shutdown` or forward write registers it
         // (`defer_finalize_close`). Either way the event loop's
         // end-of-iteration drain commits it, after the task poll, so a send
-        // the woken task queues goes out first (#371, #771). Only
-        // `end_after_send_error` and `force_finalize_close` commit at once.
+        // the woken task queues goes out first (#371, #771). An
+        // application's close (`close_by_app`, `DriverCtx::close`) is
+        // committed at once instead, or by that completion;
+        // `end_after_send_error` and `force_finalize_close` also commit at
+        // once.
         let state = &mut self.send_queues[conn_index as usize];
         state.close_pending = true;
         if state.in_flight {
@@ -1404,6 +1408,26 @@ impl Driver {
         }
     }
 
+    /// A close the application asked for: `ConnCtx::close()`, or the
+    /// connection task returning or panicking. Committed as before the
+    /// #371 backport: at once when nothing is outstanding, otherwise by the
+    /// completion that ends the last outstanding send, chain, `Shutdown` or
+    /// forward write (`defer_finalize_close` sees `close_by_app`), before
+    /// any task is polled. What was queued before the close still drains
+    /// ahead of the Close. The deferral to the end-of-iteration drain is
+    /// for a close the peer or the runtime asked for, so that the task it
+    /// woke gets its poll; the application has already had its say, and
+    /// deferring its close let a task that loops on awaited sends keep the
+    /// connection open, each completion deferring the Close again.
+    ///
+    /// Also takes over a close the peer's FIN registered earlier in this
+    /// iteration: the task has now ended the connection itself.
+    pub(crate) fn close_by_app(&mut self, conn_index: u32) {
+        self.send_queues[conn_index as usize].close_by_app = true;
+        self.close_connection(conn_index);
+        self.try_finalize_close(conn_index);
+    }
+
     /// Register a connection whose close is pending on
     /// `pending_finalize_closes`, so the event loop's end-of-iteration drain
     /// runs `try_finalize_close` for it after this iteration's task poll.
@@ -1411,10 +1435,15 @@ impl Driver {
     /// handlers once the queue state has been updated, in place of
     /// committing the Close there: when the last of these CQEs lands in the
     /// same batch as the peer's FIN, the task the FIN woke is polled, and a
-    /// reply it sends drains, before the Close (backport of #771). Does
-    /// nothing for a connection whose close is not pending.
+    /// reply it sends drains, before the Close (backport of #771). An
+    /// application's close (`close_by_app`) is committed here at once
+    /// instead. Does nothing for a connection whose close is not pending.
     pub(crate) fn defer_finalize_close(&mut self, conn_index: u32) {
         if !self.send_queues[conn_index as usize].close_pending {
+            return;
+        }
+        if self.send_queues[conn_index as usize].close_by_app {
+            self.try_finalize_close(conn_index);
             return;
         }
         if !self.pending_finalize_closes.contains(&conn_index) {
