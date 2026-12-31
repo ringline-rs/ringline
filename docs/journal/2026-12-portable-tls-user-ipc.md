@@ -8,7 +8,7 @@
   `experiments/ringline-204-exp2-analysis.md` · SystemsLab context
   `01a2cc3e-aa95-701e-0ead-778437d2ed78`, experiments
   `01a2cc3e-e2ed-71ce-002f-09dddaf0c2c3` and `01a2ccbb-e764-71fc-57b8-f800a88a8caf`
-- **Doc:** autobahn `experiments/RINGLINE-204-portable-tls-user-ipc` (this entry carries its full text)
+- **Doc:** autobahn `experiments/ringline-204-portable-tls-user-ipc` (this entry carries its full text)
 - **Follows:** RINGLINE-168 (autobahn `experiments/ringline-168-gate-cells-profile` v5)
 
 
