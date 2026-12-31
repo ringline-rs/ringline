@@ -31,6 +31,8 @@ const LARGE: usize = 4 * 1024 * 1024;
 static REPLY_LEN: AtomicUsize = AtomicUsize::new(0);
 /// Sends the task's reply was refused or failed.
 static SEND_FAILURES: AtomicUsize = AtomicUsize::new(0);
+/// Connection tasks that have started (on TLS, after the handshake).
+static ACCEPTED: AtomicUsize = AtomicUsize::new(0);
 /// Connection tasks that have returned.
 static RETURNED: AtomicUsize = AtomicUsize::new(0);
 
@@ -57,6 +59,7 @@ struct ReplyAtEof;
 impl AsyncEventHandler for ReplyAtEof {
     fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
         async move {
+            ACCEPTED.fetch_add(1, Ordering::SeqCst);
             let _guard = CountReturn;
             let mut request = Vec::new();
             loop {
@@ -171,10 +174,15 @@ fn plaintext_large_reply_after_fin_is_delivered() {
     plaintext(LARGE);
 }
 
-fn tls(reply_len: usize, fin: bool) {
+/// With `settled`, the client's last handshake message goes out on its own
+/// and the client waits until the server has finished the handshake and
+/// started the task before it sends the request, so the end of stream is
+/// read by an established connection, not with the handshake's end.
+fn tls(reply_len: usize, fin: bool, settled: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     REPLY_LEN.store(reply_len, Ordering::SeqCst);
     SEND_FAILURES.store(0, Ordering::SeqCst);
+    ACCEPTED.store(0, Ordering::SeqCst);
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
     let cert = rustls::pki_types::CertificateDer::from(cert.cert);
@@ -216,9 +224,17 @@ fn tls(reply_len: usize, fin: bool) {
                     tls.process_new_packets().map_err(std::io::Error::other)?;
                 }
             }
+            if settled {
+                while tls.wants_write() {
+                    tls.write_tls(&mut sock)?;
+                }
+                wait_until(&format!("run {i}'s handshake to finish"), || {
+                    ACCEPTED.load(Ordering::SeqCst) > i
+                });
+            }
             // The request, close_notify and (optionally) the FIN, in one
-            // write with the client's last handshake message, so the server
-            // may read them in one pass.
+            // write (unless settled, with the client's last handshake
+            // message, so the server may read them in one pass).
             tls.writer().write_all(request)?;
             tls.send_close_notify();
             let mut records = Vec::new();
@@ -247,7 +263,8 @@ fn tls(reply_len: usize, fin: bool) {
     stop(runtime, handles);
     assert!(
         failures.is_empty(),
-        "{} of {RUNS} TLS replies of {reply_len} bytes lost (fin: {fin}, {} sends failed): {:?}",
+        "{} of {RUNS} TLS replies of {reply_len} bytes lost (fin: {fin}, settled: {settled}, \
+         {} sends failed): {:?}",
         failures.len(),
         SEND_FAILURES.load(Ordering::SeqCst),
         &failures[..failures.len().min(5)]
@@ -257,22 +274,44 @@ fn tls(reply_len: usize, fin: bool) {
 
 #[test]
 fn tls_small_reply_after_close_notify_is_delivered() {
-    tls(0, false);
+    tls(0, false, false);
 }
 
 #[test]
 fn tls_small_reply_after_close_notify_and_fin_is_delivered() {
-    tls(0, true);
+    tls(0, true, false);
 }
 
 #[test]
 fn tls_large_reply_after_close_notify_is_delivered() {
-    tls(LARGE, false);
+    tls(LARGE, false, false);
 }
 
 #[test]
 fn tls_large_reply_after_close_notify_and_fin_is_delivered() {
-    tls(LARGE, true);
+    tls(LARGE, true, false);
+}
+
+/// The server has finished the handshake before the client sends: the
+/// close_notify is read by an established connection.
+#[test]
+fn tls_small_reply_after_close_notify_on_an_established_connection_is_delivered() {
+    tls(0, false, true);
+}
+
+#[test]
+fn tls_small_reply_after_close_notify_and_fin_on_an_established_connection_is_delivered() {
+    tls(0, true, true);
+}
+
+#[test]
+fn tls_large_reply_after_close_notify_on_an_established_connection_is_delivered() {
+    tls(LARGE, false, true);
+}
+
+#[test]
+fn tls_large_reply_after_close_notify_and_fin_on_an_established_connection_is_delivered() {
+    tls(LARGE, true, true);
 }
 
 /// 5,000 connections, each closed first by its peer (alternately a full
