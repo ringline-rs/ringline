@@ -4027,8 +4027,17 @@ pub(crate) fn release_connect(
     let idx = conn_index as usize;
     executor.connect_waiters[idx] = false;
     executor.io_results[idx] = None;
-    let connecting = match driver.connections.get(conn_index) {
-        Some(c) => matches!(c.recv_mode, crate::connection::RecvMode::Connecting),
+    let connecting = match driver.connections.get_mut(conn_index) {
+        Some(c) => {
+            let connecting = matches!(c.recv_mode, crate::connection::RecvMode::Connecting);
+            // mio's completion handler closes only a connect marked
+            // abandoned; one with no future (`DriverCtx::connect`) stays open.
+            #[cfg(not(has_io_uring))]
+            if connecting {
+                c.connect_abandoned = true;
+            }
+            connecting
+        }
         None => return,
     };
     if !connecting {

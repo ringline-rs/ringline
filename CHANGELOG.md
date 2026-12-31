@@ -290,9 +290,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   io_uring the guard that closes an abandoned connect let the connection
   through, and it stayed open with no owner until the peer closed it; mio
   had no such guard. A `ConnectFuture` dropped unresolved (at teardown or
-  in a task poll) now closes a connection that has connected, and on both
-  backends a connect that completes with no future waiting is closed.
-  Backport of the connect part of #578.
+  in a task poll) now closes a connection that has connected, or, while
+  the connect is in flight, the connection is closed when the connect
+  completes. On mio a connect made with `DriverCtx::connect` (no future)
+  still stays open when it completes; io_uring closes such a connect, as
+  before. Backport of the connect part of #578.
 - `ringline` (io_uring): a `Child::wait` future dropped with its
   connection's task leaves no waiter behind, and an exit completion that
   arrives with no waiter is no longer stored. The task is dropped at

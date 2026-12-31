@@ -761,11 +761,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if result.is_ok() {
                 cs.recv_mode = RecvMode::Multi;
 
-                // No `ConnectFuture` is waiting: it was dropped while the
-                // connect was in flight, so no task will use the connection.
-                // Close it, plain or TLS, rather than leave it established
-                // with no owner.
-                if !self.executor.connect_waiters[idx] {
+                // The `ConnectFuture` was dropped while the connect was in
+                // flight, so no task will use the connection. Close it,
+                // plain or TLS, rather than leave it established with no
+                // owner. A connect with no future at all (`DriverCtx`) is
+                // not marked and stays open.
+                if cs.connect_abandoned {
                     self.driver.close_connection(conn_index);
                     return;
                 }

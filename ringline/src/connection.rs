@@ -90,6 +90,13 @@ pub struct ConnectionState {
     /// `RecvMsgMulti` path.)
     #[cfg(has_io_uring)]
     pub recv_multishot_armed: bool,
+    /// The outbound connect's `ConnectFuture` was dropped while the connect
+    /// was in progress, so the connect completion closes the connection.
+    /// Distinguishes an abandoned connect from one made with
+    /// `DriverCtx::connect`, which has no future and must stay open. (The
+    /// io_uring backend closes any connect that completes with no waiter.)
+    #[cfg(not(has_io_uring))]
+    pub connect_abandoned: bool,
 }
 
 impl Default for ConnectionState {
@@ -115,12 +122,18 @@ impl ConnectionState {
             direct_echo: false,
             #[cfg(has_io_uring)]
             recv_multishot_armed: false,
+            #[cfg(not(has_io_uring))]
+            connect_abandoned: false,
         }
     }
 
     pub fn activate(&mut self) {
         self.active = true;
         self.recv_mode = RecvMode::Multi;
+        #[cfg(not(has_io_uring))]
+        {
+            self.connect_abandoned = false;
+        }
     }
 
     /// Activate as an outbound (connect) connection.
@@ -129,6 +142,10 @@ impl ConnectionState {
         self.outbound = true;
         self.established = false;
         self.recv_mode = RecvMode::Connecting;
+        #[cfg(not(has_io_uring))]
+        {
+            self.connect_abandoned = false;
+        }
     }
 
     pub fn deactivate(&mut self) {
@@ -147,6 +164,10 @@ impl ConnectionState {
         {
             self.direct_echo = false;
             self.recv_multishot_armed = false;
+        }
+        #[cfg(not(has_io_uring))]
+        {
+            self.connect_abandoned = false;
         }
         self.generation = self.generation.wrapping_add(1);
     }
