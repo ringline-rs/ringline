@@ -1718,9 +1718,11 @@ impl ConfigBuilder {
     /// change a larger one. At the default 16448-byte slot
     /// ([`send_pool`](Self::send_pool)) that covers a 16 KiB guard send and
     /// not one of 32 to 64 KiB, which stays zero-copy either way. The fallback
-    /// also acts on TLS runs and, in a `--cfg ringline_uring_backend` build, on
-    /// [`forward_to_conn`](crate::RecvHalf::forward_to_conn) chunks; the
-    /// figures below are for plaintext guard sends only.
+    /// also acts on TLS runs and on
+    /// [`forward_to_conn`](crate::RecvHalf::forward_to_conn) chunks (on the
+    /// io_uring driver by the same slot rule, in a
+    /// `--cfg ringline_uring_backend` build whatever their size). The figures
+    /// below are for plaintext guard sends only.
     ///
     /// On the rig above (1 worker, 8 connections, paced at 1.2 GB/s, a
     /// 66560-byte slot, a 65535-entry slab and no hold cap, 8 rounds a size),
@@ -1732,10 +1734,11 @@ impl ConfigBuilder {
     /// The slab it needs. A connection kept zero-copy holds each guard in the
     /// send slab until its notification arrives, after the peer's
     /// acknowledgement. In those runs up to 25,605 guards (at 32 KiB) were
-    /// held at once after the first 2 s. An unpaced start can hold more: in 14
-    /// of 16 runs at 16 KiB the whole slab filled and refused sends before the
-    /// 2 s mark. The default [`send_slab_slots`](Self::send_slab_slots) of 512
-    /// and [`zero_copy_hold_cap`](Self::zero_copy_hold_cap) of 16 refuse far
+    /// held at once after the first 2 s. Before that, most likely in the first
+    /// half second, which was not paced, the whole slab filled and refused
+    /// sends in 14 of 16 runs at 16 KiB. The default
+    /// [`send_slab_slots`](Self::send_slab_slots) of 512 and
+    /// [`zero_copy_hold_cap`](Self::zero_copy_hold_cap) of 16 refuse far
     /// below that, so before turning the fallback off, size the slab for the
     /// peak your senders reach and raise or turn off the cap.
     ///
