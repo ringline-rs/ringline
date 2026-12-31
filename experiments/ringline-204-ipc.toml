@@ -1,0 +1,1052 @@
+# RINGLINE-204: which code carries the portable driver's extra user cycles
+# per op in tls:512:16384 (user IPC about 4.5% lower than the io_uring
+# driver's in RINGLINE-168), and is it a cache, TLB or other stall? Adapted
+# from portable-cpu-split.toml (task/ringline-168 at 7052f573); only the
+# cells, the modes, the miss-event checks and the reports differ. Echo server
+# guest on hv02 (vPMU), client guest on hv01, image debian-13-7.3-zcfix, 8
+# server workers, 16 client threads, 5 s warm-up and 20 s measured period,
+# NIC queue interrupts bound one per vCPU. Arms come from
+# portable-cpu-split-build.toml: uring, uring2 (a copy of uring, for the
+# A-vs-A floor) and portable. The load generator is out/{client_arm}/bench-client
+# for every arm. Cells: tls:512:16384 (the question) and fwd:2048:1024 (the
+# no-effect control, where RINGLINE-168 measured user IPC equal).
+#
+# - The server guest has a vPMU (vpmu = true); its rezolus and NMI watchdog
+#   are stopped so perf has the PMU counters (6 generic, no fixed, Zen 1).
+# - Each round of a cell runs every arm once in that round's mode (the arms
+#   rotated by round, reversed on alternate passes). The modes are described
+#   above perf() in ctl.py: hwc (user/kernel cycles and instructions), miss1
+#   and miss2 (user-mode miss counters), rs, r1 and rc (perf record beside a
+#   perf stat of the same window). perf runs for perf_s seconds from one
+#   second after warm-up; its start and exit times go to
+#   perf/<n>-<mode>.times (monotonic ns).
+# - Each run writes bench-server's counters (--metrics-out) and two snapshots
+#   of per-thread utime/stime/schedstat and /proc/stat (snap/<n>-a.json and
+#   -b.json at the window's ends); the server-logs artifact carries them with
+#   perf's output.
+# - Cells are kind:conns:size[@arm,arm,...]; arms default to {arms}. Kinds:
+#   tcp (--echo-mode copy), fwd (--echo-mode forward), tls (--echo-mode copy
+#   --tls; client --tls), region (--echo-mode copy --registered-region
+#   --msg-size <size>).
+# - Every echo server runs with --zc-copied-fallback off, so zero-copy sends
+#   (forwarded chunks at or above send_zc_threshold, region guards) stay
+#   zero-copy after the kernel reports a copy, as builds before the fallback
+#   existed did.
+# - No repeats of invalid runs; merge.py marks Little's-law and funnel
+#   failures. The client's last step fails the job unless every planned run
+#   produced a result with client, server and perf exit status 0 and no
+#   rig_invalid mark (/home/anvil/verdict); it runs after the server has
+#   uploaded its logs and profiles, so a failed job still carries them.
+name = "ringline-204 ipc {label}"
+
+[params]
+bins_artifact  = "set-me"
+label          = ""
+cells          = "tls:512:16384 fwd:2048:1024"
+arms           = "uring uring2 portable"
+modes          = "hwc miss1 miss2 rs hwc miss1 miss2 rs r1 hwc miss1 miss2 rs rc hwc miss1 miss2 rs r1 hwc miss1 miss2 rs hwc miss1 miss2 rs r1 hwc miss1 miss2 rs rc hwc miss1 miss2 rs"
+client_arm     = "uring"
+image          = "debian-13-7.3-zcfix"
+server_ip      = "172.31.0.1"
+client_ip      = "172.31.0.2"
+server_workers = "8"
+client_threads = "16"
+udp_client_cpus = "auto"
+udp_port_seed  = "1"
+warmup         = "5"
+duration       = "20"
+perf_s         = "16"
+budget_s       = "11000"
+
+# ── server: hv02 ───────────────────────────────────────────────────────────
+
+[[jobs]]
+name = "server"
+tags = ["z1.baremetal"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "start"
+shape = "z1.c"
+image = "{image}"
+gpu = false
+vpmu = true
+data_address = "{server_ip}/24"
+boot_timeout = 600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "unpack binaries, perf, control service"
+inputs = [{ artifact = "{bins_artifact}", name = "bins.tgz", dest = "/home/anvil" }]
+payload = '''
+set -uo pipefail
+cd /home/anvil && tar xzf bins.tgz && chmod +x out/*/*
+cat out/COMMITS
+cat /etc/anvil-instance.json; uname -r; nproc
+sudo sysctl -w net.core.somaxconn=65535 net.ipv4.tcp_max_syn_backlog=65535 net.core.rmem_max=134217728 net.core.wmem_max=134217728 net.core.rmem_default=8388608 net.core.wmem_default=8388608
+sudo sysctl -w kernel.nmi_watchdog=0 kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+sudo systemctl stop rezolus 2>/dev/null; echo "guest rezolus: $(systemctl is-active rezolus 2>&1)"
+ip -4 -brief addr show
+sha256sum out/*/*
+for a in {arms}; do echo "$a: $(out/$a/bench-server --print-backend)"; done
+command -v perf > /dev/null || { sudo apt-get update -q > apt.log 2>&1; sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q linux-perf >> apt.log 2>&1; } || { tail -20 apt.log; echo "NO PERF"; exit 1; }
+command -v perf > /dev/null || { tail -20 apt.log; echo "NO PERF"; exit 1; }
+perf version
+ls /sys/bus/event_source/devices/
+sudo perf stat -a -x, -e cycles:u,cycles:k,instructions:u,instructions:k -- sleep 1 2> pmucheck.txt; cat pmucheck.txt
+grep -q "not supported\|not counted" pmucheck.txt && { echo "PMU CHECK FAILED"; exit 1; }
+awk -F, '$1 == "0" { bad = 1 } END { exit bad }' pmucheck.txt || { echo "PMU CHECK: an event read 0"; exit 1; }
+tp="raw_syscalls:sys_enter,syscalls:sys_enter_io_uring_enter,sched:sched_wakeup"
+for e in io_uring_submit_req io_uring_complete io_uring_task_add io_uring_local_work_run; do
+  sudo test -d /sys/kernel/tracing/events/io_uring/$e && tp="$tp,io_uring:$e"
+done
+echo "$tp" > tp_events
+echo "tracepoints: $tp"
+sudo perf stat -a -x, -e "instructions:u,instructions:k,context-switches,$tp" -- sleep 1 2> tpcheck.txt; cat tpcheck.txt
+grep -q "not supported\|event syntax error\|unknown tracepoint" tpcheck.txt && { echo "TRACEPOINT CHECK FAILED"; exit 1; }
+# Miss counters (RINGLINE-204), raw Zen 1 (family 17h model 01h) encodings,
+# user mode only; each list fills the four generic counters left beside
+# cycles:u and instructions:u.
+#   l1d_miss      PMCx060 umask 0xc8  L2 requests from data cache misses
+#   l2d_miss      PMCx064 umask 0x08  L2 misses from data cache misses
+#   dram_refill   PMCx043 umask 0x48  data cache refills from local and remote DRAM
+#   dtlb_l1_miss  PMCx045 umask 0xff  L1 DTLB misses (L2 TLB hits and misses)
+#   dtlb_l2_miss  PMCx045 umask 0xf0  L1 DTLB misses that also miss the L2 TLB
+#   ic_l2_req     PMCx060 umask 0x10  L2 requests from instruction cache misses
+#   itlb_l1_miss  PMCx084             L1 ITLB misses that hit the L2 ITLB
+#   br_misp       PMCx0c3             retired mispredicted branches
+echo "cpu/event=0x60,umask=0xc8,name=l1d_miss/u,cpu/event=0x64,umask=0x08,name=l2d_miss/u,cpu/event=0x43,umask=0x48,name=dram_refill/u,cpu/event=0x45,umask=0xff,name=dtlb_l1_miss/u" > miss1_events
+echo "cpu/event=0x45,umask=0xf0,name=dtlb_l2_miss/u,cpu/event=0x60,umask=0x10,name=ic_l2_req/u,cpu/event=0x84,name=itlb_l1_miss/u,cpu/event=0xc3,name=br_misp/u" > miss2_events
+cat > statcheck.py <<'PY'
+# perf stat -a -A -x, output: exit 1 if an event is unsupported or ran less
+# than 100% of its enabled time on any vCPU (multiplexed).
+import sys
+bad = 0
+for line in open(sys.argv[1]):
+    f = line.strip().split(",")
+    if len(f) < 6 or line.startswith("#"):
+        continue
+    if not f[1] or f[1].startswith("<"):
+        print("unsupported or not counted: " + line.strip()); bad = 1
+    elif f[5] and float(f[5]) < 100:
+        print("multiplexed: " + line.strip()); bad = 1
+sys.exit(bad)
+PY
+for m in miss1 miss2; do
+  sudo perf stat -a -A -x, -e "cycles:u,instructions:u,$(cat ${m}_events)" -- sleep 1 2> ${m}check.txt
+  awk -F, '{ s[$4] += $2 } END { for (e in s) print "'$m' total", e, s[e] }' ${m}check.txt
+  python3 statcheck.py ${m}check.txt || { cat ${m}check.txt; echo "MISS EVENT CHECK FAILED: $m"; exit 1; }
+done
+# A record mode's counters beside its stat: rs is the widest (3 + 2).
+mkdir -p perfcheck
+sudo perf record -q -a -e cycles:u,cycles:k,instructions:u -c 4000037 -o perfcheck/rs.data -- sleep 2 > perfcheck/rec.log 2>&1 &
+rp=$!
+sudo perf stat -a -A -x, -e cycles:u,cycles:k -o perfcheck/rs.csv -- sleep 1
+wait $rp; echo "rs check record exit $?"
+python3 statcheck.py perfcheck/rs.csv || { cat perfcheck/rs.csv; echo "RS COUNTER CHECK FAILED"; exit 1; }
+sudo rm -rf perfcheck
+cat > nicirq.py <<'PY'
+# Placement of the NIC queue interrupts (the TxRx lines of /proc/interrupts).
+#   bind         when any queue interrupt may run on more than one vCPU, bind
+#                queue k of every port to vCPU k; change nothing when each is
+#                already bound to one vCPU. Stop irqbalance if it runs, in
+#                both cases. A binding can still show the old affinity when
+#                read at once (1 of 16 on the 6.12 client, within 35 ms of
+#                the write; a lost or a late write), so each is read back
+#                0.5 s later and repeated, at most TRIES times. Exit 1 when
+#                a binding still did not take.
+#   client-cpus  the vCPUs that share an L3 with the interrupts' vCPUs, minus
+#                those vCPUs
+#   show LABEL   each interrupt's affinity and its count per vCPU since boot
+import glob, os, re, subprocess, sys, time
+ROOT = os.environ.get("NICIRQ_ROOT", "")
+TRIES = 10
+def read(path):
+    with open(ROOT + path) as f:
+        return f.read().strip()
+def write(path, value):
+    with open(ROOT + path, "w") as f:
+        f.write(value)
+def expand(text):
+    # A kernel CPU list: single numbers and ranges, "0-3,8".
+    out = set()
+    for part in text.strip().strip(",").split(","):
+        if "-" in part:
+            a, b = part.split("-")
+            out.update(range(int(a), int(b) + 1))
+        elif part:
+            out.add(int(part))
+    return out
+def irqs():
+    # (irq, name, queue, counts by vCPU), in interrupt order
+    lines = read("/proc/interrupts").splitlines()
+    cpus = [int(c[3:]) for c in lines[0].split()]
+    out = []
+    for line in lines[1:]:
+        f = line.split()
+        m = re.search(r"TxRx-(\d+)$", f[-1]) if f else None
+        if m:
+            counts = dict(zip(cpus, (int(x) for x in f[1:1 + len(cpus)])))
+            out.append((int(f[0].rstrip(":")), f[-1], int(m.group(1)), counts))
+    return out
+def affinity(irq):
+    return read("/proc/irq/%d/smp_affinity_list" % irq)
+def plan(found):
+    # found: (irq, queue, affinity list). The bindings to make, or none.
+    if all(len(expand(a)) == 1 for _, _, a in found):
+        return []
+    return [(irq, q) for irq, q, a in found if expand(a) != set([q])]
+def balancer_active():
+    return subprocess.call(["systemctl", "is-active", "--quiet", "irqbalance"]) == 0
+def stop_balancer():
+    subprocess.check_call(["systemctl", "stop", "irqbalance"])
+def bind():
+    # Stopped first, so it cannot move an interrupt after the read.
+    if balancer_active():
+        stop_balancer()
+        print("stopped irqbalance")
+    found = [(irq, q, affinity(irq)) for irq, _, q, _ in irqs()]
+    if not found:
+        print("NO NIC QUEUE INTERRUPTS")
+        return 1
+    todo = plan(found)
+    if not todo:
+        print("NIC queue interrupts: %d, each already bound to one vCPU; no affinity changed" % len(found))
+        return 0
+    bad = [(irq, q, "") for irq, q in todo]
+    for k in range(1, TRIES + 1):
+        for irq, q, _ in bad:
+            try:
+                write("/proc/irq/%d/smp_affinity_list" % irq, str(q))
+            except OSError as e:
+                print("irq %d: %s" % (irq, e))
+        time.sleep(0.5)
+        now = [(irq, q, affinity(irq)) for irq, q, _ in found]
+        bad = [b for b in now if expand(b[2]) != set([b[1]])]
+        if not bad:
+            break
+        print("bind try %d of %d did not take: %s" % (k, TRIES, ", ".join("irq %d is %s" % (b[0], b[2]) for b in bad)))
+    for b in bad:
+        print("NIC IRQ BIND FAILED: irq %d, wanted vCPU %d, affinity is %s" % b)
+    if not bad:
+        print("NIC queue interrupts: %d, bound %d of them, queue k to vCPU k" % (len(found), len(todo)))
+    return 1 if bad else 0
+def client_cpus():
+    on = set()
+    for irq, _, _, _ in irqs():
+        on |= expand(affinity(irq))
+    if not on:
+        return 1
+    l3 = read("/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list" % min(on))
+    sys.stderr.write("NIC IRQ vCPUs: %s; their L3: %s\n" % (",".join(str(c) for c in sorted(on)), l3))
+    print(",".join(str(c) for c in sorted(expand(l3) - on)))
+    return 0
+def show(label):
+    for irq, name, _, counts in irqs():
+        try:
+            eff = read("/proc/irq/%d/effective_affinity_list" % irq)
+        except OSError:
+            eff = "?"
+        hit = ",".join("%d:%d" % (c, n) for c, n in sorted(counts.items()) if n)
+        print("nicirq %s irq=%d %s affinity=%s effective=%s counts=%s" % (label, irq, name, affinity(irq), eff, hit))
+    return 0
+def queues():
+    # Steering that is not an interrupt affinity: logged, not changed.
+    for d in sorted(glob.glob(ROOT + "/sys/class/net/data*/queues")):
+        for kind, attr in (("rx", "rps_cpus"), ("tx", "xps_cpus")):
+            vals = []
+            for q in sorted(glob.glob(d + "/" + kind + "-*")):
+                try:
+                    vals.append(open(q + "/" + attr).read().strip())
+                except OSError:
+                    vals.append("?")
+            print("nicqueues %s %s=%d %s=%s" % (d.split("/")[-2], kind, len(vals), attr, " ".join(vals)))
+    return 0
+if __name__ == "__main__":
+    cmd = sys.argv[1]
+    if cmd == "bind":
+        sys.exit(bind())
+    elif cmd == "client-cpus":
+        sys.exit(client_cpus())
+    elif cmd == "show":
+        sys.exit(show(sys.argv[2]))
+    elif cmd == "queues":
+        sys.exit(queues())
+    sys.exit("unknown command " + cmd)
+PY
+python3 nicirq.py show before-bind
+python3 nicirq.py queues
+echo "irqbalance: $(systemctl is-active irqbalance 2>&1)"
+sudo python3 nicirq.py bind || exit 1
+cat > ctl.py <<'PY'
+# Control service on the server guest (port 9100), one command per line:
+#   start ARM KIND SIZE N   start the server under test for run N
+#   cpu                     schedstat CPU of its threads, monotonic ns, busy ticks per vCPU
+#   snap N LABEL            per-thread utime/stime/schedstat and /proc/stat -> snap/N-LABEL.json
+#   perf N MODE SECS [PERIOD] start perf for SECS s (hw: per-thread user/kernel cycles and
+#                           instructions of the server; tp: guest-wide user/kernel instructions,
+#                           context switches, syscalls and io_uring tracepoints; rec: guest-wide
+#                           instruction samples with call graphs; none)
+#   perfwait                wait for that perf to end
+#   stop                    SIGINT the server, wait, return its exit status
+import json, os, signal, socket, subprocess, sys, threading, time
+ip = sys.argv[1]
+workers = sys.argv[2]
+HOME = "/home/anvil"
+TP = open(HOME + "/tp_events").read().strip()
+for d in ("snap", "perf", "metrics"):
+    os.makedirs(HOME + "/" + d, exist_ok=True)
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind((ip, 9100))
+srv.listen(4)
+proc = None
+perfp = None
+perfp2 = None
+log = None
+logpath = None
+
+def cpu_ns(pid):
+    total = 0
+    base = "/proc/%d/task" % pid
+    for tid in os.listdir(base):
+        try:
+            with open(base + "/" + tid + "/schedstat") as f:
+                total += int(f.read().split()[0])
+        except OSError:
+            pass
+    return total
+
+def stat_lines():
+    out = {}
+    with open("/proc/stat") as f:
+        for line in f:
+            if line.startswith("cpu"):
+                p = line.split()
+                out[p[0]] = [int(x) for x in p[1:]]
+    return out
+
+def percpu():
+    # Busy ticks per vCPU: user + nice + system + irq + softirq.
+    s = stat_lines()
+    n = len([k for k in s if k != "cpu"])
+    return ",".join(str(sum(s["cpu%d" % i][j] for j in (0, 1, 2, 5, 6))) for i in range(n))
+
+def threads(pid):
+    out = []
+    base = "/proc/%d/task" % pid
+    for tid in os.listdir(base):
+        try:
+            comm = open(base + "/" + tid + "/comm").read().strip()
+            st = open(base + "/" + tid + "/stat").read()
+            f = st[st.rindex(")") + 2:].split()
+            rt = int(open(base + "/" + tid + "/schedstat").read().split()[0])
+            out.append(dict(tid=int(tid), comm=comm, utime=int(f[11]), stime=int(f[12]),
+                            cpu=int(f[36]), run_ns=rt))
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+def ksoftirqd():
+    # Every ksoftirqd/N thread: softirq work the kernel moved off the
+    # interrupted task is charged here, not to the server.
+    out = []
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            comm = open("/proc/%s/comm" % pid).read().strip()
+            if not comm.startswith("ksoftirqd/"):
+                continue
+            st = open("/proc/%s/stat" % pid).read()
+            f = st[st.rindex(")") + 2:].split()
+            rt = int(open("/proc/%s/schedstat" % pid).read().split()[0])
+            out.append(dict(tid=int(pid), comm=comm, utime=int(f[11]), stime=int(f[12]),
+                            cpu=int(f[36]), run_ns=rt))
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+def snap(n, label):
+    d = dict(mono_ns=time.monotonic_ns(), clk_tck=os.sysconf("SC_CLK_TCK"),
+             threads=threads(proc.pid), ksoftirqd=ksoftirqd(), stat=stat_lines())
+    with open("%s/snap/%s-%s.json" % (HOME, n, label), "w") as f:
+        json.dump(d, f)
+    return "ok"
+
+# Modes (RINGLINE-204). Every mode except none writes perf stat -a -A
+# counts to perf/<n>-<mode>.csv; the record modes run perf record beside
+# that stat, so each profile has its own counter totals over the same window.
+#   hwc    stat cycles:u,cycles:k,instructions:u,instructions:k
+#   miss1  stat cycles:u,instructions:u + the miss1_events list (user only)
+#   miss2  stat cycles:u,instructions:u + the miss2_events list (user only)
+#   rs     record -e cycles:u,cycles:k,instructions:u -c PERIOD (no -g);
+#          stat cycles:u,cycles:k
+#   r1     record -e cycles:u -c 1000003 (one event, a shorter period, no
+#          -g); stat cycles:u,cycles:k,instructions:u,instructions:k
+#   rc     record -g -e cycles,instructions -c PERIOD (RINGLINE-168's setup);
+#          stat cycles:u,cycles:k,instructions:u,instructions:k
+# At most 6 counters are open at once (the guest's 6 generic counters, no
+# fixed ones); the analysis drops a run whose stat counters were multiplexed.
+HWC = "cycles:u,cycles:k,instructions:u,instructions:k"
+def ev_file(name):
+    return open(HOME + "/" + name).read().strip()
+
+def perf(n, mode, secs, period="4000037"):
+    global perfp, perfp2
+    pre = ["sudo", "perf"]
+    csv_out = "%s/perf/%s-%s.csv" % (HOME, n, mode)
+    stat = lambda evs: pre + ["stat", "-a", "-A", "-x,", "-e", evs, "-o", csv_out, "--", "sleep", secs]
+    data = "%s/perf/%s-%s.data" % (HOME, n, mode)
+    rec = None
+    if mode == "hwc":
+        args = stat(HWC)
+    elif mode == "miss1":
+        args = stat("cycles:u,instructions:u," + ev_file("miss1_events"))
+    elif mode == "miss2":
+        args = stat("cycles:u,instructions:u," + ev_file("miss2_events"))
+    elif mode == "rs":
+        args = stat("cycles:u,cycles:k")
+        rec = pre + ["record", "-q", "-a", "-e", "cycles:u,cycles:k,instructions:u", "-c", period,
+                     "-o", data, "--", "sleep", secs]
+    elif mode == "r1":
+        args = stat(HWC)
+        rec = pre + ["record", "-q", "-a", "-e", "cycles:u", "-c", "1000003",
+                     "-o", data, "--", "sleep", secs]
+    elif mode == "rc":
+        args = stat(HWC)
+        rec = pre + ["record", "-q", "-a", "-g", "-e", "cycles,instructions", "-c", period,
+                     "-o", data, "--", "sleep", secs]
+    else:
+        return "ok none"
+    plog = open("%s/perf/%s-%s.log" % (HOME, n, mode), "w")
+    plog.write("args: %s\n" % " ".join(args))
+    if rec:
+        plog.write("record args: %s\n" % " ".join(rec))
+    plog.flush()
+    t0 = time.monotonic_ns()
+    # The record starts first so the stat's window lies inside the profile's.
+    perfp2 = subprocess.Popen(rec, stdout=plog, stderr=subprocess.STDOUT) if rec else None
+    perfp = subprocess.Popen(args, stdout=plog, stderr=subprocess.STDOUT)
+    # perf's start and end on the monotonic clock (end = when the last perf
+    # exits) and the first nonzero exit status of the two.
+    def waiter(p=perfp, p2=perfp2, path="%s/perf/%s-%s.times" % (HOME, n, mode)):
+        rc = p.wait()
+        rc2 = p2.wait() if p2 else 0
+        with open(path, "w") as f:
+            f.write("%d %d %d\n" % (t0, time.monotonic_ns(), rc or rc2))
+    threading.Thread(target=waiter, daemon=True).start()
+    return "ok %d" % perfp.pid
+
+def perfwait():
+    global perfp, perfp2
+    if perfp is None:
+        return "ok none"
+    rcs = []
+    for p in (perfp, perfp2):
+        if p is None:
+            continue
+        try:
+            rcs.append(p.wait(60))
+        except subprocess.TimeoutExpired:
+            subprocess.call(["sudo", "pkill", "-INT", "-f", "perf (stat|record)"])
+            rcs.append(p.wait())
+    perfp = perfp2 = None
+    return "ok %d" % next((r for r in rcs if r), 0)
+
+def ready(kind):
+    end = time.time() + 60
+    while time.time() < end:
+        if proc.poll() is not None:
+            return False
+        if kind == "udp":
+            with open(logpath) as f:
+                if "udp-server: ready" in f.read():
+                    return True
+        else:
+            try:
+                socket.create_connection((ip, 7878), 0.5).close()
+                return True
+            except OSError:
+                pass
+        time.sleep(0.1)
+    return False
+
+def start(arm, kind, size, n):
+    global proc, log, logpath
+    logpath = "%s/server-%s-%s-%s.log" % (HOME, n, kind, arm)
+    log = open(logpath, "w")
+    if kind == "udp":
+        args = ["%s/out/%s/ringline-benchmarks" % (HOME, arm), "--udp-server", ip + ":9000",
+                "--udp-control", ip + ":9001", "--workers", workers, "--sizes", size]
+    else:
+        args = ["%s/out/%s/bench-server" % (HOME, arm), "--runtime", "ringline", "--addr",
+                ip + ":7878", "--workers", workers,
+                "--echo-mode", "forward" if kind == "fwd" else "copy",
+                "--metrics-out", "%s/metrics/%s.json" % (HOME, n)]
+        # --zc-copied-fallback off: keep zero-copy sends (forwarded chunks
+        # at or above the threshold, region guards) zero-copy after the
+        # kernel reports a copy, as builds before the fallback existed did.
+        args += ["--zc-copied-fallback", "off"]
+        if kind == "tls":
+            args.append("--tls")
+        elif kind == "region":
+            args += ["--registered-region", "--msg-size", size]
+    log.write("args: %s\n" % " ".join(args))
+    log.flush()
+    proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+    if ready(kind):
+        return "ok %d" % proc.pid
+    try:
+        tail = open(logpath).read().strip().splitlines()[-1:]
+    except OSError:
+        tail = []
+    return "fail " + (tail[0].replace(" ", "~") if tail else "")
+
+def stop():
+    global proc
+    perfwait()
+    if proc is None:
+        return "ok none"
+    proc.send_signal(signal.SIGINT)
+    try:
+        rc = proc.wait(15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        rc = proc.wait()
+    proc = None
+    log.close()
+    return "ok %d" % rc
+
+while True:
+    conn, _ = srv.accept()
+    f = conn.makefile("rw")
+    for line in f:
+        cmd = line.split()
+        if not cmd:
+            continue
+        try:
+            if cmd[0] == "start":
+                out = start(cmd[1], cmd[2], cmd[3], cmd[4])
+            elif cmd[0] == "cpu":
+                out = "%d %d %s" % (cpu_ns(proc.pid), time.monotonic_ns(), percpu())
+            elif cmd[0] == "snap":
+                out = snap(cmd[1], cmd[2])
+            elif cmd[0] == "perf":
+                out = perf(*cmd[1:5])
+            elif cmd[0] == "perfwait":
+                out = perfwait()
+            elif cmd[0] == "stop":
+                out = stop()
+            elif cmd[0] == "irq":
+                out = subprocess.check_output([sys.executable, HOME + "/nicirq.py", "show", cmd[1]])
+                out = out.decode().strip().replace("\n", "; ")
+            else:
+                out = "err"
+        except Exception as e:
+            out = "err " + repr(e).replace("\n", " ")
+        f.write(out + "\n")
+        f.flush()
+    conn.close()
+PY
+python3 -c "import ast; ast.parse(open('ctl.py').read())" && echo "ctl.py ok"
+'''
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "control service"
+detach = true
+unit = "ab-ctl"
+payload = "sudo prlimit --pid $$ --memlock=unlimited:unlimited --nofile=1048576:1048576; exec python3 /home/anvil/ctl.py {server_ip} {server_workers}"
+
+[[jobs.steps]]
+type = "barrier"
+name = "server-ready"
+timeout = 1800
+
+[[jobs.steps]]
+type = "barrier"
+name = "bench-done"
+timeout = 12600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "perf reports, server logs"
+upload = true
+payload_timeout = 3600
+artifacts = ["/home/anvil/server-logs.tgz", "/home/anvil/perf-data.tgz"]
+payload = '''
+cd /home/anvil
+# Reports per profile run (perf/<n>-<mode>.*, modes rs, r1, rc):
+#   header.txt  perf report --header-only (event, period, kernel, cpu, cmdline)
+#   sym.txt     --sort comm,dso,sym: per-thread symbol shares, so worker and
+#               softirq threads can be told apart
+#   comm.txt    --sort comm,dso
+#   cg.txt      caller call graphs by symbol, rc runs only (the one -g mode;
+#               kernel chains; user chains are not reliable: the bins have
+#               no frame pointers)
+#   src.txt     server samples by symbol and source line (srcline, from the
+#               line-tables-only debug info; inlined frames are resolved to
+#               their source line); rs runs of tls cells only, 180 s a run
+#               at most, 20 min for all runs, and none for the runs after
+#               one that hits its limit
+# The perf.data files and /proc/kallsyms go up as perf-data.tgz so the profile
+# can be re-reported offline. It and a first server-logs.tgz are written before
+# the reports: a step that times out still uploads its artifacts. The perf.data
+# files stay owned by root until the reports are done, since perf run as root
+# refuses a file another user owns.
+sudo cat /proc/kallsyms > kallsyms.txt
+pack_logs() {
+  ls -d server-*.log snap metrics perf/*.csv perf/*.log perf/*.txt perf/*.times tp_events pmucheck.txt tpcheck.txt miss1_events miss2_events miss1check.txt miss2check.txt .anvil-vm/ab-ctl.log 2>/dev/null > logfiles || true
+  sudo tar czf server-logs.new -T logfiles; sudo chown anvil server-logs.new; mv -f server-logs.new server-logs.tgz
+}
+if ls perf/*.data > /dev/null 2>&1; then
+  sudo tar czf perf-data.tgz perf/*.data kallsyms.txt; sudo chown anvil perf-data.tgz
+else
+  echo "no profile runs" > perf-data.txt; tar czf perf-data.tgz perf-data.txt
+fi
+pack_logs
+ls -la server-logs.tgz perf-data.tgz
+src_end=$(( $(date +%s) + 1200 ))
+for f in perf/*.data; do
+  [ -e "$f" ] || continue
+  b=$(echo "$f" | sed 's/\.data$//')
+  sudo perf report -i $f --header-only > $b.header.txt 2>&1
+  sudo perf report -i $f --stdio --no-children -g none --sort comm,dso,sym --percent-limit 0.01 > $b.sym.txt 2>&1
+  sudo perf report -i $f --stdio --no-children -g none --sort comm,dso --percent-limit 0.01 > $b.comm.txt 2>&1
+  n=$(basename $f | cut -d- -f1); mode=$(basename $b | cut -d- -f2)
+  [ $mode = rc ] && sudo perf report -i $f --stdio --no-children -g caller,0.5,callee --sort sym --percent-limit 1 > $b.cg.txt 2>&1
+  left=$(( src_end - $(date +%s) )); [ $left -gt 180 ] && left=180
+  if [ $mode = rs ] && ls server-$n-tls-*.log > /dev/null 2>&1 && [ -z "${srcline_off:-}" ] && [ $left -gt 0 ]; then
+    rc=0; sudo timeout $left perf report -i $f --stdio --no-children -g none --dsos bench-server --sort sym,srcline --percent-limit 0.05 > $b.src.txt 2>&1 || rc=$?
+    if [ $rc = 124 ]; then srcline_off=1; echo "$f: srcline report timed out; no srcline reports for later runs"; fi
+  fi
+  sudo perf buildid-list -i $f > $b.buildids.txt 2>&1 || true
+  echo "$f: $(grep -m1 '^# Samples' $b.sym.txt)"
+done
+sudo chown -R anvil perf snap metrics 2>/dev/null
+pack_logs
+tail -5 .anvil-vm/ab-ctl.log; ls server-*.log | wc -l; ls -la server-logs.tgz perf-data.tgz
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "reports-done"
+timeout = 4200
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "stop"
+
+# ── client: hv01 ───────────────────────────────────────────────────────────
+
+[[jobs]]
+name = "client"
+tags = ["z2.baremetal"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "start"
+shape = "z2.c"
+image = "{image}"
+gpu = false
+data_address = "{client_ip}/24"
+boot_timeout = 600
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "unpack binaries"
+inputs = [{ artifact = "{bins_artifact}", name = "bins.tgz", dest = "/home/anvil" }]
+payload = '''
+set -uo pipefail
+cd /home/anvil && tar xzf bins.tgz && chmod +x out/*/*
+cat out/COMMITS
+echo "load generator: out/{client_arm}"
+cat /etc/anvil-instance.json; uname -r; nproc
+# tcp_tw_reuse=1: with udp_port_seed and 1 client, one ephemeral port is
+# free and the UDP client's TCP control connect needs it; without reuse, a
+# connect within 60 s of the previous run's close can fail with
+# EADDRNOTAVAIL.
+sudo sysctl -w net.core.rmem_max=134217728 net.core.wmem_max=134217728 net.core.rmem_default=8388608 net.core.wmem_default=8388608 net.ipv4.ip_local_port_range="1024 65535" net.ipv4.tcp_tw_reuse=1
+ip -4 -brief addr show
+cat > nicirq.py <<'PY'
+# Placement of the NIC queue interrupts (the TxRx lines of /proc/interrupts).
+#   bind         when any queue interrupt may run on more than one vCPU, bind
+#                queue k of every port to vCPU k; change nothing when each is
+#                already bound to one vCPU. Stop irqbalance if it runs, in
+#                both cases. A binding can still show the old affinity when
+#                read at once (1 of 16 on the 6.12 client, within 35 ms of
+#                the write; a lost or a late write), so each is read back
+#                0.5 s later and repeated, at most TRIES times. Exit 1 when
+#                a binding still did not take.
+#   client-cpus  the vCPUs that share an L3 with the interrupts' vCPUs, minus
+#                those vCPUs
+#   show LABEL   each interrupt's affinity and its count per vCPU since boot
+import glob, os, re, subprocess, sys, time
+ROOT = os.environ.get("NICIRQ_ROOT", "")
+TRIES = 10
+def read(path):
+    with open(ROOT + path) as f:
+        return f.read().strip()
+def write(path, value):
+    with open(ROOT + path, "w") as f:
+        f.write(value)
+def expand(text):
+    # A kernel CPU list: single numbers and ranges, "0-3,8".
+    out = set()
+    for part in text.strip().strip(",").split(","):
+        if "-" in part:
+            a, b = part.split("-")
+            out.update(range(int(a), int(b) + 1))
+        elif part:
+            out.add(int(part))
+    return out
+def irqs():
+    # (irq, name, queue, counts by vCPU), in interrupt order
+    lines = read("/proc/interrupts").splitlines()
+    cpus = [int(c[3:]) for c in lines[0].split()]
+    out = []
+    for line in lines[1:]:
+        f = line.split()
+        m = re.search(r"TxRx-(\d+)$", f[-1]) if f else None
+        if m:
+            counts = dict(zip(cpus, (int(x) for x in f[1:1 + len(cpus)])))
+            out.append((int(f[0].rstrip(":")), f[-1], int(m.group(1)), counts))
+    return out
+def affinity(irq):
+    return read("/proc/irq/%d/smp_affinity_list" % irq)
+def plan(found):
+    # found: (irq, queue, affinity list). The bindings to make, or none.
+    if all(len(expand(a)) == 1 for _, _, a in found):
+        return []
+    return [(irq, q) for irq, q, a in found if expand(a) != set([q])]
+def balancer_active():
+    return subprocess.call(["systemctl", "is-active", "--quiet", "irqbalance"]) == 0
+def stop_balancer():
+    subprocess.check_call(["systemctl", "stop", "irqbalance"])
+def bind():
+    # Stopped first, so it cannot move an interrupt after the read.
+    if balancer_active():
+        stop_balancer()
+        print("stopped irqbalance")
+    found = [(irq, q, affinity(irq)) for irq, _, q, _ in irqs()]
+    if not found:
+        print("NO NIC QUEUE INTERRUPTS")
+        return 1
+    todo = plan(found)
+    if not todo:
+        print("NIC queue interrupts: %d, each already bound to one vCPU; no affinity changed" % len(found))
+        return 0
+    bad = [(irq, q, "") for irq, q in todo]
+    for k in range(1, TRIES + 1):
+        for irq, q, _ in bad:
+            try:
+                write("/proc/irq/%d/smp_affinity_list" % irq, str(q))
+            except OSError as e:
+                print("irq %d: %s" % (irq, e))
+        time.sleep(0.5)
+        now = [(irq, q, affinity(irq)) for irq, q, _ in found]
+        bad = [b for b in now if expand(b[2]) != set([b[1]])]
+        if not bad:
+            break
+        print("bind try %d of %d did not take: %s" % (k, TRIES, ", ".join("irq %d is %s" % (b[0], b[2]) for b in bad)))
+    for b in bad:
+        print("NIC IRQ BIND FAILED: irq %d, wanted vCPU %d, affinity is %s" % b)
+    if not bad:
+        print("NIC queue interrupts: %d, bound %d of them, queue k to vCPU k" % (len(found), len(todo)))
+    return 1 if bad else 0
+def client_cpus():
+    on = set()
+    for irq, _, _, _ in irqs():
+        on |= expand(affinity(irq))
+    if not on:
+        return 1
+    l3 = read("/sys/devices/system/cpu/cpu%d/cache/index3/shared_cpu_list" % min(on))
+    sys.stderr.write("NIC IRQ vCPUs: %s; their L3: %s\n" % (",".join(str(c) for c in sorted(on)), l3))
+    print(",".join(str(c) for c in sorted(expand(l3) - on)))
+    return 0
+def show(label):
+    for irq, name, _, counts in irqs():
+        try:
+            eff = read("/proc/irq/%d/effective_affinity_list" % irq)
+        except OSError:
+            eff = "?"
+        hit = ",".join("%d:%d" % (c, n) for c, n in sorted(counts.items()) if n)
+        print("nicirq %s irq=%d %s affinity=%s effective=%s counts=%s" % (label, irq, name, affinity(irq), eff, hit))
+    return 0
+def queues():
+    # Steering that is not an interrupt affinity: logged, not changed.
+    for d in sorted(glob.glob(ROOT + "/sys/class/net/data*/queues")):
+        for kind, attr in (("rx", "rps_cpus"), ("tx", "xps_cpus")):
+            vals = []
+            for q in sorted(glob.glob(d + "/" + kind + "-*")):
+                try:
+                    vals.append(open(q + "/" + attr).read().strip())
+                except OSError:
+                    vals.append("?")
+            print("nicqueues %s %s=%d %s=%s" % (d.split("/")[-2], kind, len(vals), attr, " ".join(vals)))
+    return 0
+if __name__ == "__main__":
+    cmd = sys.argv[1]
+    if cmd == "bind":
+        sys.exit(bind())
+    elif cmd == "client-cpus":
+        sys.exit(client_cpus())
+    elif cmd == "show":
+        sys.exit(show(sys.argv[2]))
+    elif cmd == "queues":
+        sys.exit(queues())
+    sys.exit("unknown command " + cmd)
+PY
+python3 nicirq.py show before-bind
+python3 nicirq.py queues
+echo "irqbalance: $(systemctl is-active irqbalance 2>&1)"
+sudo python3 nicirq.py bind || exit 1
+cpus="{udp_client_cpus}"
+[ "$cpus" = auto ] && cpus=$(python3 nicirq.py client-cpus)
+[ -n "$cpus" ] || { echo "NO UDP CLIENT CPUS"; exit 1; }
+echo "$cpus" > /home/anvil/udp-client-cpus
+echo "udp client pinned to vCPUs $cpus"
+cat > /home/anvil/ports.py <<'PY'
+import random, sys
+seed, n = sys.argv[1], int(sys.argv[2])
+ports = sorted(random.Random(int(seed)).sample(range(10000, 61000), n))
+if sys.argv[3] == "list":
+    print(" ".join(map(str, ports)))
+else:
+    out, lo = [], 1024
+    for p in ports:
+        if p > lo:
+            out.append("%d-%d" % (lo, p - 1))
+        lo = p + 1
+    out.append("%d-65535" % lo)
+    print(",".join(out))
+PY
+if [ -n "{udp_port_seed}" ]; then
+  # For each udp connection count in the cells: print the ports, then check
+  # that with the reservation in place that many connected UDP sockets bound
+  # to port 0 get exactly those ports, and that clearing it leaves nothing.
+  for c in $(echo {cells} | tr ' ' '\n' | grep '^udp:' | cut -d: -f2 | sort -un); do
+    want=$(python3 /home/anvil/ports.py {udp_port_seed} $c list)
+    echo "udp client source ports ($c connections, seed {udp_port_seed}): $want"
+    sudo sysctl -q -w net.ipv4.ip_local_reserved_ports="$(python3 /home/anvil/ports.py {udp_port_seed} $c reserved)"
+    got=$(python3 -c "
+import socket, sys
+ss = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(int(sys.argv[1]))]
+for s in ss: s.connect(('{server_ip}', 9000))
+print(' '.join(str(p) for p in sorted(s.getsockname()[1] for s in ss)))" $c)
+    echo | sudo tee /proc/sys/net/ipv4/ip_local_reserved_ports > /dev/null
+    left=$(cat /proc/sys/net/ipv4/ip_local_reserved_ports)
+    echo "self-test ports: $got; reserved after clear: '$left'"
+    [ "$got" = "$want" ] && [ -z "$left" ] || { echo "PORT SELF-TEST FAILED"; exit 1; }
+  done
+else
+  echo "udp client source ports: random"
+fi
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "server-ready"
+timeout = 1800
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "runs"
+upload = true
+payload_timeout = 11700
+artifacts = ["/home/anvil/runs.jsonl", "/home/anvil/client.log", "/home/anvil/raw.tgz"]
+payload = '''
+set -uo pipefail
+cd /home/anvil
+sudo prlimit --pid $$ --nofile=1048576:1048576 --memlock=unlimited:unlimited
+mkdir -p raw
+: > runs.jsonl
+for i in $(seq 1 120); do
+  (exec 3<>/dev/tcp/{server_ip}/9100) 2>/dev/null && { exec 3>&-; echo "control reachable after $i s"; break; }
+  sleep 1
+done
+exec 4<>/dev/tcp/{server_ip}/9100 || { echo "NO CONTROL"; exit 1; }
+reply=""
+ctl() {
+  echo "$*" >&4
+  if ! read -r -t 120 reply <&4; then
+    reply="timeout"
+    exec 4<&- ; exec 4<>/dev/tcp/{server_ip}/9100 || echo "CONTROL RECONNECT FAILED" >&2
+  fi
+}
+cat > merge.py <<'PY'
+# One runs.jsonl line per run. Exit 3 when the run produced no result.
+import json, os, sys
+def main(a):
+    (kind, cell, arm, mode, idx, rc, c1, m1, b1, c2, m2, b2, path, n, stop, perf_s, perf_rc) = a[1:18]
+    f = cell.split(":")
+    conns = int(f[1])
+    out = dict(n=int(n), cell=cell, kind=kind, arm=arm, mode=mode, idx=int(idx), client_rc=int(rc),
+               perf_s=int(perf_s), server_stop=stop, perf_wait=perf_rc)
+    if path == "START_FAILED":
+        out["error"] = "server did not start: " + stop
+        print(json.dumps(out)); sys.exit(3)
+    try:
+        d = [int(y) - int(x) for x, y in zip(b1.split(","), b2.split(","))]
+        win = int(m2) - int(m1)
+        out.update(vcpu_busy_ticks=d, window_ns=win, funnel=max(d) / sum(d) if sum(d) else None,
+                   busy_cores=sum(d) / os.sysconf("SC_CLK_TCK") / (win / 1e9))
+        util = (int(c2) - int(c1)) / win
+        out["util"] = util
+    except (ValueError, ZeroDivisionError) as e:
+        out["error"] = "ctl cpu: %s" % e
+        print(json.dumps(out)); sys.exit(3)
+    try:
+        r = json.load(open(path))
+    except Exception as e:
+        out["error"] = "client json: %s" % e
+        print(json.dumps(out)); sys.exit(3)
+    if kind == "udp":
+        r = r[0] if isinstance(r, list) else r
+        ops = r["ops_per_sec"]
+        out.update(ops_per_sec=ops, p50_ns=r["latency"]["p50_ns"], p99_ns=r["latency"]["p99_ns"],
+                   udp_cpu_ns_per_op=r["server_cpu_ns_per_op"], udp_util=r["server_cpu_utilization"],
+                   loss=r["loss_fraction"], valid=bool(r["valid"]))
+    else:
+        ops = r["ops_per_sec"]
+        out.update(ops_per_sec=ops, p50_ns=r["p50_ns"], p99_ns=r["p99_ns"], mean_ns=r["mean_ns"],
+                   little=ops * r["mean_ns"] / 1e9)
+        if abs(out["little"] - conns) > 0.15 * conns:
+            out["rig_invalid"] = "Little's law"
+    out["cpu_ns_per_op"] = util * 1e9 / ops if ops else None
+    if out.get("busy_cores", 0) >= 1.2 and (out.get("funnel") or 0) >= 0.6:
+        out["rig_invalid"] = "funnel"
+    print(json.dumps(out))
+main(sys.argv)
+PY
+n=0
+fails=0
+one_run() {  # cell arm mode idx
+  local cell=$1 arm=$2 mode=$3 idx=$4 kind conns size
+  kind=$(echo $cell | cut -d: -f1); conns=$(echo $cell | cut -d: -f2); size=$(echo $cell | cut -d: -f3)
+  n=$((n + 1))
+  local raw="raw/$n-$kind-$conns-$arm-$mode-$idx.json" st c1="" m1="" b1="" c2="" m2="" b2="" rc=0 stp pid upid prc period=4000037
+  [ "$conns" = 1 ] && period=1000003
+  ctl start $arm $kind $size $n; st=$reply
+  case "$st" in
+    ok*) ;;
+    *) echo "START FAILED $cell $arm: $st"; ctl stop
+       python3 merge.py "$kind" "$cell" "$arm" "$mode" "$idx" 0 0 0 0 0 0 0 START_FAILED "$n" "$st" {perf_s} none | tee -a runs.jsonl
+       fails=$((fails + 1)); return ;;
+  esac
+  if [ "$kind" = udp ]; then
+    sudo sysctl -q -w net.ipv4.ip_local_reserved_ports="$(python3 ports.py {udp_port_seed} $conns reserved)"
+    taskset -c $(cat udp-client-cpus) ./out/{client_arm}/ringline-benchmarks --udp-target {server_ip}:9000 --udp-control {server_ip}:9001 \
+      --clients $conns --sizes $size --warmup {warmup} --duration {duration} --json $raw > raw/$n.err 2>&1 &
+  else
+    local flags=""
+    [ "$kind" = tls ] && flags="--tls --tls-handshake-timeout 60"
+    ./out/{client_arm}/bench-client --runtime ringline --addr {server_ip}:7878 --clients $conns --msg-size $size \
+      --threads {client_threads} --warmup {warmup} --duration {duration} $flags > $raw 2> raw/$n.err &
+  fi
+  pid=$!
+  sleep $(({warmup} + 1))
+  ctl cpu; read -r c1 m1 b1 <<< "$reply"
+  ctl perf $n $mode {perf_s} $period; echo "run $n $cell $arm $mode $idx perf: $reply"
+  ctl snap $n a
+  sleep $(({duration} - 2))
+  ctl snap $n b
+  ctl cpu; read -r c2 m2 b2 <<< "$reply"
+  ctl perfwait; echo "run $n perfwait: $reply"; prc=$(echo "$reply" | tr ' ' '~')
+  wait $pid
+  rc=$?
+  [ "$kind" = udp ] && { echo | sudo tee /proc/sys/net/ipv4/ip_local_reserved_ports > /dev/null; }
+  ctl stop; stp=$(echo "$reply" | tr ' ' '~')
+  python3 merge.py "$kind" "$cell" "$arm" "$mode" "$idx" "$rc" "$c1" "$m1" "$b1" "$c2" "$m2" "$b2" "$raw" "$n" "$stp" {perf_s} "$prc" > raw/$n-line.json
+  if [ $? = 0 ]; then fails=0; else fails=$((fails + 1)); fi
+  tee -a runs.jsonl < raw/$n-line.json
+  sleep 2
+}
+start_s=$(date +%s)
+in_budget() { [ $(( $(date +%s) - start_s )) -lt {budget_s} ]; }
+order() {  # round arm... : rotations of the arms, reversed on alternate passes
+  python3 -c "import sys; a = sys.argv[2:]; i = int(sys.argv[1]) - 1; k = i % len(a); r = a[k:] + a[:k]; print(' '.join(r if (i // len(a)) % 2 == 0 else r[::-1]))" "$@"
+}
+stop=0
+for tok in {cells}; do
+  cell=$(echo $tok | cut -d@ -f1)
+  arms="{arms}"
+  case "$tok" in *@*) arms=$(echo $tok | cut -d@ -f2 | tr , ' ') ;; esac
+  echo "== cell $cell arms $arms $(date -u +%T)"
+  python3 nicirq.py show client-start
+  ctl irq server-start; echo "$reply" | sed 's/; /\n/g'
+  i=0
+  for mode in {modes}; do
+    i=$((i + 1))
+    for a in $(order $i $arms); do
+      in_budget || { stop=2; break 2; }
+      one_run $cell $a $mode $i
+      [ $fails -ge 4 ] && { stop=1; break 2; }
+    done
+  done
+  python3 nicirq.py show client-end
+  ctl irq server-end; echo "$reply" | sed 's/; /\n/g'
+  [ $stop = 1 ] && { echo "STOPPED: 4 consecutive runs with no result"; break; }
+  [ $stop = 2 ] && { echo "STOPPED: time budget of {budget_s} s used at cell $cell"; break; }
+done 2>&1 | tee client.log
+tar czf raw.tgz raw
+echo "runs=$(wc -l < runs.jsonl)"
+cat > verdict.py <<'PY'
+# Writes "ok" when every planned run (cells x modes x arms) has a result with
+# client exit 0, server exit 0, perf exit 0 (or no perf) and no rig_invalid
+# mark; otherwise one line per problem.
+import json, sys
+cells, arms, modes = sys.argv[1].split(), sys.argv[2].split(), sys.argv[3].split()
+want = {}
+for tok in cells:
+    cell, _, a = tok.partition("@")
+    want[cell] = len(modes) * len(a.split(",") if a else arms)
+rows = [json.loads(l) for l in open("runs.jsonl") if l.strip()]
+bad = []
+for cell, k in want.items():
+    got = sum(1 for r in rows if r["cell"] == cell)
+    if got != k:
+        bad.append("%s: %d of %d runs" % (cell, got, k))
+for r in rows:
+    tag = "run %d %s %s %s" % (r["n"], r["cell"], r["arm"], r["mode"])
+    for why in ("error", "rig_invalid"):
+        if why in r:
+            bad.append("%s: %s %s" % (tag, why, r[why]))
+    if r.get("client_rc") != 0:
+        bad.append("%s: client_rc %s" % (tag, r.get("client_rc")))
+    if r.get("server_stop") != "ok~0":
+        bad.append("%s: server_stop %s" % (tag, r.get("server_stop")))
+    if r.get("perf_wait") not in ("ok~0", "ok~none"):
+        bad.append("%s: perf_wait %s" % (tag, r.get("perf_wait")))
+print("\n".join(bad) if bad else "ok")
+PY
+python3 verdict.py "{cells}" "{arms}" "{modes}" > verdict 2>&1 || echo "verdict.py failed" >> verdict
+echo "verdict:"; cat verdict
+exit 0
+'''
+
+[[jobs.steps]]
+type = "barrier"
+name = "bench-done"
+timeout = 12600
+
+[[jobs.steps]]
+type = "barrier"
+name = "reports-done"
+timeout = 4200
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "exec"
+label = "verdict"
+payload = "cat /home/anvil/verdict; grep -qx ok /home/anvil/verdict"
+
+[[jobs.steps]]
+type = "anvil-vm"
+mode = "stop"
