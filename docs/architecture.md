@@ -97,7 +97,8 @@ The io_uring loop in `backend/uring/event_loop.rs`:
 
 1. Collects pending task wakes and replenishes returned receive buffers.
 2. Submits pending SQEs and waits for a completion only if no task is already
-   ready (`min_complete` is zero for runnable work and one otherwise).
+   ready, no close waits for the end-of-iteration drain, and no shutdown is
+   pending (`min_complete` is one then and zero otherwise).
 3. Drains CQEs, decodes `UserData`/`OpTag`, and dispatches receive, send,
    connect, timer, wake, and subsystem completions.
 4. Drains control and retry queues, checks TLS close deadlines, collects wakes,

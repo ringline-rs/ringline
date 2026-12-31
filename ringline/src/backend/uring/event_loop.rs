@@ -497,7 +497,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// drain, nor once a shutdown is pending. A task's `request_shutdown()`
     /// only sets `shutdown_local`, and nothing wakes the ring for it, so with
     /// `tick_timeout_us(0)` an idle worker blocked here would not reach the
-    /// shutdown check after the wait.
+    /// shutdown check after the wait. `ShutdownHandle::shutdown()` sets
+    /// `shutdown_flag` and writes the eventfd, but the loop may already have
+    /// taken that wake, and it does not re-arm the eventfd read once the flag
+    /// is set.
     fn may_block(&self) -> bool {
         let shutting_down =
             self.driver.shutdown_local || self.driver.shutdown_flag.load(Ordering::Relaxed);
