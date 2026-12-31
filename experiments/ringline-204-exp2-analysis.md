@@ -198,6 +198,8 @@ Runs: 96, dropped 0.
 
 ## Rule 8: round class by D's `_aesni_ctr32_ghash_6x` cycles:u row (late at >= 42000 per op)
 
+The cut-off was derived from the cipher group, not this row, so the class cannot flag a late round; see the journal entry.
+
 | mode | slot | D cipher cycles:u per op | class |
 |---|---|---|---|
 | rm1 | 1 | 23701 | normal |
@@ -450,7 +452,7 @@ claimed rows: 69; claimed sum per round 10, 8, 9, 7, 6, 11, 9, 9 (median 9); rem
 | other dso: ld-linux-x86-64.so.2 | 0 | 0 | -0, 0, 0, 0, 0, -0, 0, 0 | 0 | 0 | 0 |
 | other dso: dbus-daemon | 0 | 0 | 0, 0, 0, 0, 0, -0, 0, 0 | 0 | 0 | 0 |
 
-per round (slot: counted gap; driver share; payload share; majority): 1: 10; 95%; -61%; driver; 3: 9; 71%; 36%; driver; 5: 8; 108%; -20%; driver; 7: 7; 88%; -22%; driver; 9: 9; 58%; 92%; driver; 11: 9; 124%; -213%; driver; 13: 10; 101%; -22%; driver; 15: 10; 101%; -15%; driver
+per round (slot: counted gap; driver share; payload share; majority): 1: 10; 95%; -61%; driver; 3: 9; 71%; 36%; driver; 5: 8; 108%; -20%; driver; 7: 7; 88%; -22%; driver; 9: 9; 58%; 92%; both; 11: 9; 124%; -213%; driver; 13: 10; 101%; -22%; driver; 15: 10; 101%; -15%; driver
 
 | class | dso | symbol | group | uring | uring2 | portable | portable - uring (per round) | floor | claimed |
 |---|---|---|---|---|---|---|---|---|---|
@@ -553,7 +555,7 @@ claimed rows: 80; claimed sum per round 3503, 3874, 2573, 3832, 3485, 4232, 3483
 | other dso: ld-linux-x86-64.so.2 | 0 | 0 | 0, 0, 0, 0, 2, 0, 0, 0 | 0 | 0 | 0 |
 | other dso: libglib-2.0.so.0.8400.4 | 0 | 0 | 0, 0, 0, 0, 0, 0, 0, 0 | 0 | 2 | 0 |
 
-per round (slot: counted gap; driver share; payload share; majority): 2: 4630; 72%; 14%; driver; 4: 4089; 100%; -3%; driver; 6: 4007; 47%; 67%; payload; 8: 4148; 95%; -9%; driver; 10: 2943; 110%; -26%; driver; 12: 4244; 100%; 2%; driver; 14: 3802; 92%; 16%; driver; 16: 3963; 52%; 54%; driver
+per round (slot: counted gap; driver share; payload share; majority): 2: 4630; 72%; 14%; driver; 4: 4089; 100%; -3%; driver; 6: 4007; 47%; 67%; payload; 8: 4148; 95%; -9%; driver; 10: 2943; 110%; -26%; driver; 12: 4244; 100%; 2%; driver; 14: 3802; 92%; 16%; driver; 16: 3963; 52%; 54%; both
 
 | class | dso | symbol | group | uring | uring2 | portable | portable - uring (per round) | floor | claimed |
 |---|---|---|---|---|---|---|---|---|---|
@@ -939,7 +941,7 @@ claimed rows: 69; claimed sum per round 10, 8, 9, 7, 6, 11, 9, 9 (median 9); rem
 | other dso: ld-linux-x86-64.so.2 | 0 | 0 | -0, 0, 0, 0, 0, -0, 0, 0 | 0 | 0 | 0 |
 | other dso: dbus-daemon | 0 | 0 | 0, 0, 0, 0, 0, -0, 0, 0 | 0 | 0 | 0 |
 
-per round (slot: counted gap; driver share; payload share; majority): 1: 10; 95%; -61%; driver; 3: 9; 71%; 36%; driver; 5: 8; 108%; -20%; driver; 7: 7; 88%; -22%; driver; 9: 9; 58%; 92%; driver; 11: 9; 124%; -213%; driver; 13: 10; 101%; -22%; driver; 15: 10; 101%; -15%; driver
+per round (slot: counted gap; driver share; payload share; majority): 1: 10; 95%; -61%; driver; 3: 9; 71%; 36%; driver; 5: 8; 108%; -20%; driver; 7: 7; 88%; -22%; driver; 9: 9; 58%; 92%; both; 11: 9; 124%; -213%; driver; 13: 10; 101%; -22%; driver; 15: 10; 101%; -15%; driver
 
 | class | dso | symbol | group | uring | uring2 | portable | portable - uring (per round) | floor | claimed |
 |---|---|---|---|---|---|---|---|---|---|
@@ -1042,7 +1044,7 @@ claimed rows: 80; claimed sum per round 3503, 3874, 2573, 3832, 3485, 4232, 3483
 | other dso: ld-linux-x86-64.so.2 | 0 | 0 | 0, 0, 0, 0, 2, 0, 0, 0 | 0 | 0 | 0 |
 | other dso: libglib-2.0.so.0.8400.4 | 0 | 0 | 0, 0, 0, 0, 0, 0, 0, 0 | 0 | 2 | 0 |
 
-per round (slot: counted gap; driver share; payload share; majority): 2: 4630; 72%; 14%; driver; 4: 4089; 100%; -3%; driver; 6: 4007; 47%; 67%; payload; 8: 4148; 95%; -9%; driver; 10: 2943; 110%; -26%; driver; 12: 4244; 100%; 2%; driver; 14: 3802; 92%; 16%; driver; 16: 3963; 52%; 54%; driver
+per round (slot: counted gap; driver share; payload share; majority): 2: 4630; 72%; 14%; driver; 4: 4089; 100%; -3%; driver; 6: 4007; 47%; 67%; payload; 8: 4148; 95%; -9%; driver; 10: 2943; 110%; -26%; driver; 12: 4244; 100%; 2%; driver; 14: 3802; 92%; 16%; driver; 16: 3963; 52%; 54%; both
 
 | class | dso | symbol | group | uring | uring2 | portable | portable - uring (per round) | floor | claimed |
 |---|---|---|---|---|---|---|---|---|---|

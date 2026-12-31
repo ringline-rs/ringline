@@ -386,8 +386,11 @@ def main(argv):
         # D's (uring arm's) sampled `_aesni_ctr32_ghash_6x` cycles:u row,
         # [.] mode, unscaled: at or above LATE_CUT cycles per op is "late
         # delivery", below it "normal". The cut-off was fixed before any of
-        # experiment 2's miss attribution was read. Cells without the row
-        # (fwd) are not classed.
+        # experiment 2's miss attribution was read, but it was derived from
+        # experiment 1's whole cipher group. On this row experiment 1's late
+        # rounds read 40,345 to 41,860, so the class cannot flag a late round:
+        # compare the levels instead (journal entry, "Late sample delivery").
+        # Cells without the row (fwd) are not classed.
         LATE_CUT = 42000.0
         late = {}
         for (md, a, i), pr in profs.items():
@@ -398,7 +401,7 @@ def main(argv):
             if c:
                 late[(md, i)] = c
         if late:
-            out("\n## Rule 8: round class by D's `_aesni_ctr32_ghash_6x` cycles:u row (late at >= %.0f per op)\n\n" % LATE_CUT)
+            out("\n## Rule 8: round class by D's `_aesni_ctr32_ghash_6x` cycles:u row (late at >= %.0f per op)\n\nThe cut-off was derived from the cipher group, not this row, so the class cannot flag a late round; see the journal entry.\n\n" % LATE_CUT)
             out("| mode | slot | D cipher cycles:u per op | class |\n|---|---|---|---|\n")
             for (md, i), c in sorted(late.items()):
                 out("| %s | %d | %.0f | %s |\n" % (md, i, c, "late" if c >= LATE_CUT else "normal"))
@@ -493,7 +496,8 @@ def main(argv):
             # Rule 9: the driver's and the payload's share of each round's
             # counted gap (driver = every "driver: ..." group, payload =
             # every "payload: ..." group). A group with more than half is
-            # the round's majority; otherwise the round is Indeterminate.
+            # the round's majority ("both" when each has more than half);
+            # otherwise the round is Indeterminate.
             gd = {g[0]: g[3] for g in gres}
             drv = [sum(v[j] for k, v in gd.items() if k.startswith("driver:")) for j in range(n)]
             pay = [sum(v[j] for k, v in gd.items() if k.startswith("payload:")) for j in range(n)]
@@ -501,7 +505,8 @@ def main(argv):
                 "%d: %.0f; %s; %s; %s" % (slots[j], gap[j],
                                           "%.0f%%" % (100 * drv[j] / gap[j]) if gap[j] else "",
                                           "%.0f%%" % (100 * pay[j] / gap[j]) if gap[j] else "",
-                                          ("driver" if gap[j] and drv[j] > gap[j] / 2 else
+                                          ("both" if gap[j] and min(drv[j], pay[j]) > gap[j] / 2 else
+                                           "driver" if gap[j] and drv[j] > gap[j] / 2 else
                                            "payload" if gap[j] and pay[j] > gap[j] / 2 else "Indeterminate"))
                 for j in range(n)))
             out("\n| class | dso | symbol | group | uring | uring2 | portable | portable - uring (per round) | floor | claimed |\n"
