@@ -11,6 +11,8 @@
 - **Doc:** autobahn `experiments/ringline-169-zc-nic-64k-confirm`
 - **Follows:** [2026-12-zc-nic-fallback-ab.md](2026-12-zc-nic-fallback-ab.md)
   (RINGLINE-163)
+- **Followed by:** [2026-12-zc-nic-size-sweep.md](2026-12-zc-nic-size-sweep.md)
+  (RINGLINE-192: 16 to 64 KiB with the hold cap off)
 
 ## Question
 
