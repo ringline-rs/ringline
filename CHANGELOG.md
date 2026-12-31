@@ -2579,6 +2579,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring, `AcceptMode::Merged` (`unstable-accept`): a connection whose
+  handshake was still in progress when a worker stopped, failed or on its own
+  `request_shutdown()` while the runtime ran on, and that finished after the
+  worker's drain, stayed open and silent until the runtime shut down: its SYN
+  had chosen the stopped worker's `SO_REUSEPORT` socket before the steering
+  changed, and nothing accepted on that socket any more. A thread (`rl-reap`),
+  started when the first such worker's drain ends, now accepts and closes
+  whatever reaches a stopped worker's merged sockets until the runtime shuts
+  down or stops accepting, so the client sees its connection end. An
+  `accept` error such as `EMFILE` makes it wait 10 ms, counted in
+  `accept_error_backoff` as the acceptors count it, and keep the socket; it
+  gives a socket up only when `accept` reports it cannot accept (`EBADF`,
+  `ENOTSOCK`, `EINVAL`) or the poll reports a hangup or an error. If the
+  thread cannot be started, or its `poll` fails with an error other than
+  `EINTR` or `ENOMEM`, a warning is logged and the next worker's drain starts
+  it again. Measured
+  with 40 clients connecting at once over an 80 ms round trip (netem), worker
+  0 of two stopping, ten rounds of each kind: before, up to 17 of the 40 were
+  left open and silent in a round (in 8 of 10 rounds) for a requested stop,
+  and up to 21 (in 9 of 10) for a failed worker; after, none in any round,
+  each client served or closed within 2 s (RINGLINE-214).
+
 - io_uring, `AcceptMode::Merged` (`unstable-accept`): a worker that stops
   because its handler called `request_shutdown()`, while the runtime and its
   other workers run on, now leaves the `SO_REUSEPORT` rotation as a failed
@@ -2588,9 +2610,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   are closed, and later ones reach the workers still running; the stop is not
   reported as a worker exit (no `Signal::WorkerExited`). When the last worker
   stops itself the merged listeners are shut down, so a connect is refused.
-  As when a worker fails, a connection whose handshake is still in progress
-  when the worker's drain ends can stay open and silent until the runtime
-  shuts down.
+  A connection whose handshake finishes after the worker's drain is closed
+  too (RINGLINE-214, above).
   A stop during a whole-runtime shutdown is unchanged. The portable driver
   runs `AcceptMode::Merged` as the pool and was not affected (RINGLINE-210).
 

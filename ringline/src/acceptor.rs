@@ -40,7 +40,7 @@ impl StopSignal {
     }
 
     /// The fd to poll. Valid while `self` is.
-    fn fd(&self) -> RawFd {
+    pub(crate) fn fd(&self) -> RawFd {
         self.fd
     }
 }
