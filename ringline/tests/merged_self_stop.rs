@@ -11,6 +11,9 @@
 //! round by default; `RINGLINE_210_ROUNDS=<n>` runs more and prints each
 //! round.
 //!
+//! `the_last_merged_worker_to_stop_itself_shuts_the_listeners` runs one
+//! worker, which stops itself: the listeners must then refuse a connect.
+//!
 //! On a build whose driver has no merged accept (the portable driver),
 //! `AcceptMode::Merged` runs as the pool, and the test checks the same.
 
@@ -155,5 +158,66 @@ fn a_merged_worker_that_stops_itself_leaves_the_rotation() {
         failures.is_empty(),
         "rounds with a silent burst client or a late client not served, of {rounds}: \
          {failures:?}"
+    );
+}
+
+/// The last worker accepting stops itself: the merged listeners are shut
+/// down, so every client of the burst sees its connection end within 2 s and
+/// a later connect is refused rather than queued with nobody to accept it
+/// (RINGLINE-214). io_uring only: the portable driver runs the pool, whose
+/// acceptor learns of the exit only from the next connection it places.
+#[cfg(has_io_uring)]
+#[test]
+fn the_last_merged_worker_to_stop_itself_shuts_the_listeners() {
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .sq_entries(64)
+        .cq_entries(256)
+        .max_connections(128)
+        .send_pool(64, 16384)
+        .blocking_threads(0)
+        .resolver_threads(0)
+        .spawner_threads(0)
+        .tick_timeout_us(0)
+        .accept_mode(AcceptMode::Merged)
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = ringline::RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<StopsWorkerZero>()
+        .expect("launch");
+    let addr = runtime.bound_addr().expect("bound");
+    let burst: Vec<TcpStream> = (0..40)
+        .map(|_| TcpStream::connect(addr).expect("connect"))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !handles[0].is_finished() {
+        assert!(Instant::now() < deadline, "worker 0 never exited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let mut burst_fates = Fates::default();
+    for c in burst {
+        probe(c, &mut burst_fates);
+    }
+    let accepted: Vec<_> = (0..5)
+        .filter_map(|_| TcpStream::connect(addr).ok())
+        .collect();
+
+    for h in handles {
+        h.join()
+            .expect("worker 0 panicked")
+            .expect("worker 0's stop returned an error");
+    }
+    runtime.shutdown();
+    assert_eq!(
+        (burst_fates.served, burst_fates.silent),
+        (0, 0),
+        "burst {burst_fates:?}"
+    );
+    assert!(
+        accepted.is_empty(),
+        "{} of 5 later connects were accepted",
+        accepted.len()
     );
 }

@@ -677,6 +677,19 @@ pub(crate) struct RuntimeShutdown {
     /// it, so two changes cannot attach out of order.
     #[cfg(target_os = "linux")]
     steering: std::sync::Mutex<()>,
+    /// The workers whose drain has ended after they stopped while the runtime
+    /// ran on. The reaper closes what reaches their merged sockets.
+    #[cfg(target_os = "linux")]
+    drained: std::sync::Mutex<Vec<usize>>,
+    /// Whether the reaper thread has been started (`start_reaper`).
+    #[cfg(target_os = "linux")]
+    reaper_started: std::sync::Mutex<bool>,
+    /// Readable when `drained` or the listeners change, so the reaper polls
+    /// the new set of sockets.
+    #[cfg(target_os = "linux")]
+    reap_read: OwnedFd,
+    #[cfg(target_os = "linux")]
+    reap_write: OwnedFd,
 }
 
 /// Records in `AcceptState` that a worker thread has ended when dropped, so
@@ -693,9 +706,11 @@ impl Drop for WorkerDone {
 /// the workers have taken what was placed in their channels.
 const STOP_ACCEPTING_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-/// Accept and close every connection queued on a listening socket.
+/// Accept and close every connection queued on a listening socket. Returns
+/// false when `accept` failed for a reason other than an empty queue, as it
+/// does on a socket that is not listening.
 #[cfg(target_os = "linux")]
-fn close_queued(fd: RawFd) {
+fn close_queued(fd: RawFd) -> bool {
     let nonblocking: libc::c_int = 1;
     unsafe { libc::ioctl(fd, libc::FIONBIO, &nonblocking) };
     loop {
@@ -708,11 +723,21 @@ fn close_queued(fd: RawFd) {
             )
         };
         if conn < 0 {
-            return;
+            return match io::Error::last_os_error().raw_os_error() {
+                Some(libc::ECONNABORTED | libc::EINTR) => continue,
+                Some(libc::EAGAIN) => true,
+                _ => false,
+            };
         }
         unsafe { libc::close(conn) };
     }
 }
+
+/// How the reaper treats a socket that reports something other than a
+/// connection to accept: it leaves the socket out of its poll set until the
+/// next change to the set (`RuntimeShutdown::reap_changed`).
+#[cfg(target_os = "linux")]
+const REAP_GIVE_UP: libc::c_short = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
 
 /// A non-blocking, close-on-exec pipe: `(read end, write end)`.
 fn nonblocking_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
@@ -756,6 +781,8 @@ impl RuntimeShutdown {
     ) -> io::Result<Self> {
         let (panic_read, panic_write) = nonblocking_pipe()?;
         let (exit_read, exit_write) = nonblocking_pipe()?;
+        #[cfg(target_os = "linux")]
+        let (reap_read, reap_write) = nonblocking_pipe()?;
         Ok(RuntimeShutdown {
             flag,
             listen_gates,
@@ -773,6 +800,14 @@ impl RuntimeShutdown {
             accepting: std::sync::OnceLock::new(),
             #[cfg(target_os = "linux")]
             steering: std::sync::Mutex::new(()),
+            #[cfg(target_os = "linux")]
+            drained: std::sync::Mutex::new(Vec::new()),
+            #[cfg(target_os = "linux")]
+            reaper_started: std::sync::Mutex::new(false),
+            #[cfg(target_os = "linux")]
+            reap_read,
+            #[cfg(target_os = "linux")]
+            reap_write,
         })
     }
 
@@ -781,6 +816,11 @@ impl RuntimeShutdown {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((sockets, merged));
+        // A reaper already running polls the new listener's sockets too.
+        #[cfg(target_os = "linux")]
+        if merged {
+            self.reap_changed();
+        }
         // A shutdown that ran before this listener was added did not shut it
         // down; run it again now that it is added. Idempotent.
         if self.flag.load(Ordering::Acquire) {
@@ -1070,24 +1110,166 @@ impl RuntimeShutdown {
         }
     }
 
-    /// Close what reached `worker`'s merged sockets while it drained: a
-    /// handshake that began before the steering can finish after it. One that
-    /// finishes after this call stays open and silent until the runtime shuts
-    /// down.
-    pub(crate) fn worker_drained(&self, worker: usize) {
+    /// Close what reached `worker`'s merged sockets while it drained, and from
+    /// then on what reaches them until the runtime shuts down or stops
+    /// accepting: a handshake whose SYN chose the worker's socket before the
+    /// steering changed finishes on that socket, after the drain as easily as
+    /// during it. The sockets stay bound (see
+    /// [`steer_away_from`](Self::steer_away_from)), so the reaper thread
+    /// (`reap`) accepts and closes each such connection as it arrives, and its
+    /// client sees the connection end.
+    pub(crate) fn worker_drained(self: &Arc<Self>, worker: usize) {
         #[cfg(target_os = "linux")]
-        for (sockets, merged) in self
-            .listeners
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
         {
-            if *merged {
-                close_queued(sockets.fd(worker));
+            for (sockets, merged) in self
+                .listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+            {
+                if *merged {
+                    close_queued(sockets.fd(worker));
+                }
             }
+            {
+                let mut drained = self.drained.lock().unwrap_or_else(|e| e.into_inner());
+                if !drained.contains(&worker) {
+                    drained.push(worker);
+                }
+            }
+            self.start_reaper();
         }
         #[cfg(not(target_os = "linux"))]
         let _ = worker;
+    }
+
+    /// Start the reaper thread if it has not been started, or tell the running
+    /// one that the set of sockets it polls has changed. Nothing once the
+    /// runtime is shutting down, since the shutdown takes every socket out of
+    /// the listening state.
+    #[cfg(target_os = "linux")]
+    fn start_reaper(self: &Arc<Self>) {
+        if self.flag.load(Ordering::Acquire) {
+            return;
+        }
+        let mut started = self
+            .reaper_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *started {
+            drop(started);
+            self.reap_changed();
+            return;
+        }
+        let shutdown = Arc::clone(self);
+        match thread::Builder::new()
+            .name("rl-reap".into())
+            .spawn(move || shutdown.reap())
+        {
+            Ok(handle) => {
+                *started = true;
+                drop(started);
+                // Joined by `shutdown()`. The reaper leaves on the stop
+                // signal, so `stop_accepting()` sees it finish too.
+                self.add_acceptor(handle);
+            }
+            Err(e) => crate::task_panic::log_guarded(|| {
+                log::warn!("starting the thread that closes a stopped worker's connections: {e}")
+            }),
+        }
+    }
+
+    /// Wake the reaper to poll the current set of drained workers' sockets.
+    #[cfg(target_os = "linux")]
+    fn reap_changed(&self) {
+        if *self
+            .reaper_started
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            crate::sys::write_token(self.reap_write.as_raw_fd());
+        }
+    }
+
+    /// The reaper thread: wait on the merged sockets of every drained worker,
+    /// and accept and close whatever reaches them, until the stop signal is
+    /// raised (`shutdown()`, `stop_accepting()`). A socket that reports a
+    /// hangup or an error, such as one the last worker's stop shut down, is
+    /// left out until the set changes, so that it does not spin the thread.
+    #[cfg(target_os = "linux")]
+    fn reap(&self) {
+        let stop_fd = self.stop.fd();
+        let changed_fd = self.reap_read.as_raw_fd();
+        // (listener, worker) pairs left out of the poll set.
+        let mut given_up: Vec<(usize, usize)> = Vec::new();
+        loop {
+            if self.flag.load(Ordering::Acquire) {
+                return;
+            }
+            let drained = self
+                .drained
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            // Held across the poll, so the fds stay open.
+            let sockets: Vec<Arc<ListenerSockets>> = self
+                .listeners
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|(_, merged)| *merged)
+                .map(|(sockets, _)| Arc::clone(sockets))
+                .collect();
+            let mut targets: Vec<((usize, usize), RawFd)> = Vec::new();
+            for s in &sockets {
+                let listener = Arc::as_ptr(s) as usize;
+                for &w in &drained {
+                    if let Some(fd) = s.fds().nth(w)
+                        && !given_up.contains(&(listener, w))
+                    {
+                        targets.push(((listener, w), fd));
+                    }
+                }
+            }
+            let mut pfds: Vec<libc::pollfd> = [stop_fd, changed_fd]
+                .into_iter()
+                .chain(targets.iter().map(|(_, fd)| *fd))
+                .map(|fd| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                })
+                .collect();
+            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            if n < 0 {
+                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                crate::task_panic::log_guarded(|| {
+                    log::warn!(
+                        "the thread that closes a stopped worker's connections stopped: {}",
+                        io::Error::last_os_error()
+                    )
+                });
+                return;
+            }
+            if pfds[0].revents != 0 {
+                return;
+            }
+            if pfds[1].revents != 0 {
+                while crate::sys::read_token(changed_fd) {}
+                given_up.clear();
+            }
+            for ((key, fd), pfd) in targets.iter().zip(&pfds[2..]) {
+                if pfd.revents == 0 {
+                    continue;
+                }
+                let listening = pfd.revents & libc::POLLIN == 0 || close_queued(*fd);
+                if !listening || pfd.revents & REAP_GIVE_UP != 0 {
+                    given_up.push(*key);
+                }
+            }
+        }
     }
 
     /// Apply earlier worker exits to listeners added since.
@@ -4080,13 +4262,15 @@ mod worker_exit_tests {
         let addr = listeners[1].local_addr().unwrap();
         let fds: Vec<OwnedFd> = listeners.into_iter().map(OwnedFd::from).collect();
         let sockets = super::ListenerSockets::new(fds);
-        let shutdown = super::RuntimeShutdown::new(
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            crate::listen_gate::ListenGates::new(0, 128),
-            Arc::from(Vec::new()),
-            2,
-        )
-        .unwrap();
+        let shutdown = Arc::new(
+            super::RuntimeShutdown::new(
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                crate::listen_gate::ListenGates::new(0, 128),
+                Arc::from(Vec::new()),
+                2,
+            )
+            .unwrap(),
+        );
         let accepting = (0..2)
             .map(|_| std::sync::atomic::AtomicBool::new(true))
             .collect();
@@ -4235,6 +4419,305 @@ mod worker_exit_tests {
                 libc::SOCK_CLOEXEC,
             )
         }
+    }
+
+    /// How a merged-mode worker stops in `handshakes_finishing_after_a_merged_worker_stops`.
+    #[cfg(has_io_uring)]
+    #[derive(Clone, Copy, Debug)]
+    enum StopKind {
+        /// Its handler calls `request_shutdown()`.
+        Requested,
+        /// Its event loop returns an error.
+        Failed,
+    }
+
+    /// Handshakes whose SYN chose a merged-mode worker's socket before it
+    /// stopped, and that finish after its drain has ended, are closed rather
+    /// than left open and silent (RINGLINE-214). `TCP_DEFER_ACCEPT` on worker
+    /// 0's socket holds each handshake on that socket until its client sends
+    /// data, which stands in for a long round trip: the clients connect while
+    /// the steering sends every SYN to worker 0, and send their first byte
+    /// once worker 0's thread has ended. Each then sees its connection end
+    /// within 5 s (`echo`), and later connections are served by worker 1.
+    #[cfg(has_io_uring)]
+    fn handshakes_finishing_after_a_merged_worker_stops(kind: StopKind) {
+        /// Worker 0 stops on its first accept when `STOP` is set.
+        struct StopsWorkerZero<const STOP: bool>(usize);
+        impl<const STOP: bool> AsyncEventHandler for StopsWorkerZero<STOP> {
+            #[allow(clippy::manual_async_fn)]
+            fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+                let id = self.0;
+                async move {
+                    if id == 0 && STOP {
+                        crate::request_shutdown().expect("inside the executor");
+                        std::future::pending::<()>().await;
+                    }
+                    loop {
+                        let mut got = Vec::new();
+                        let n = conn
+                            .with_data(|d| {
+                                got.extend_from_slice(d);
+                                ParseResult::Consumed(d.len())
+                            })
+                            .await;
+                        if n == 0 || conn.send(&got).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            fn create_for_worker(id: usize) -> Self {
+                StopsWorkerZero(id)
+            }
+        }
+        let mut config = ConfigBuilder::new()
+            .workers(2)
+            .pin_to_core(false)
+            .sq_entries(64)
+            .cq_entries(256)
+            .max_connections(64)
+            .send_pool(32, 16384)
+            .blocking_threads(0)
+            .resolver_threads(0)
+            .spawner_threads(0)
+            .accept_mode(AcceptMode::Merged)
+            .build()
+            .expect("valid config");
+        let fault = Arc::new(TestFault::default());
+        config.test_fault = Some(fault.clone());
+        let builder = RinglineBuilder::new(config).bind("127.0.0.1:0".parse().unwrap());
+        let (runtime, mut handles) = match kind {
+            StopKind::Requested => builder.launch::<StopsWorkerZero<true>>(),
+            StopKind::Failed => builder.launch::<StopsWorkerZero<false>>(),
+        }
+        .expect("launch");
+        let addr = runtime.bound_addr().unwrap();
+        let sockets = Arc::clone(&runtime.shutdown.listeners.lock().unwrap()[0].0);
+        let defer: libc::c_int = 60;
+        let rc = unsafe {
+            libc::setsockopt(
+                sockets.fd(0),
+                libc::IPPROTO_TCP,
+                libc::TCP_DEFER_ACCEPT,
+                (&raw const defer).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "TCP_DEFER_ACCEPT: {}",
+            std::io::Error::last_os_error()
+        );
+        crate::reuseport_bpf::attach_live_set(sockets.fd(0), &[0]).unwrap();
+
+        // Client-side established, held on worker 0's socket until they send.
+        let mut held: Vec<TcpStream> = (0..8).map(|_| TcpStream::connect(addr).unwrap()).collect();
+        match kind {
+            StopKind::Requested => {
+                // Worker 0 stops on its first accept.
+                let mut trigger = TcpStream::connect(addr).unwrap();
+                trigger.write_all(b"x").unwrap();
+                wait_for_exit(&handles, 1);
+            }
+            StopKind::Failed => {
+                fault.error_on_worker.store(1, Ordering::Release);
+                runtime.worker_wake_handle(0).unwrap().wake();
+                wait_for_exit(&handles, 1);
+            }
+        }
+        assert!(handles[0].is_finished() && !handles[1].is_finished());
+
+        let held: Vec<Echoed> = held.iter_mut().map(echo).collect();
+        let later: Vec<Echoed> = (0..8)
+            .map(|_| echo(&mut TcpStream::connect(addr).unwrap()))
+            .collect();
+
+        let rest = handles.split_off(1);
+        let first = handles.pop().unwrap().join().expect("worker 0 panicked");
+        match kind {
+            StopKind::Requested => first.expect("worker 0's stop returned an error"),
+            StopKind::Failed => assert!(first.is_err(), "worker 0 did not fail"),
+        }
+        runtime.shutdown();
+        for h in rest {
+            let _ = h.join();
+        }
+        assert!(
+            held.iter().all(|e| *e == Echoed::Closed),
+            "{kind:?}: held {held:?}"
+        );
+        assert!(
+            later.iter().all(|e| *e == Echoed::Yes),
+            "{kind:?}: later {later:?}"
+        );
+    }
+
+    #[cfg(has_io_uring)]
+    #[test]
+    fn handshakes_finishing_after_a_requested_stop_are_closed() {
+        handshakes_finishing_after_a_merged_worker_stops(StopKind::Requested);
+    }
+
+    #[cfg(has_io_uring)]
+    #[test]
+    fn handshakes_finishing_after_a_worker_fails_are_closed() {
+        handshakes_finishing_after_a_merged_worker_stops(StopKind::Failed);
+    }
+
+    /// The burst of RINGLINE-214's measurement, for a long round trip:
+    /// 40 clients connect at once to a two-worker merged runtime, worker 0
+    /// stops on its first accept (`kind`), and 20 more connect after worker
+    /// 0's thread has ended. Each client of the burst must be served or see
+    /// its connection end within 2 s, and every later one must be served.
+    ///
+    /// On loopback the round trip is too short for a handshake to outlast
+    /// the drain, so this is ignored by default. Run it in a network
+    /// namespace with netem delay on `lo`, for example:
+    ///
+    /// ```text
+    /// unshare -rn sh -c 'ip link set lo up && \
+    ///   tc qdisc add dev lo root netem delay 40ms && \
+    ///   RINGLINE_214_ROUNDS=10 cargo test -p ringline --lib \
+    ///   merged_stop_with_handshakes_in_flight -- --ignored --nocapture'
+    /// ```
+    ///
+    /// `RINGLINE_214_ROUNDS` (default 1) sets the rounds of each kind.
+    #[cfg(has_io_uring)]
+    #[test]
+    #[ignore = "needs a long round trip: run under netem, see the doc comment"]
+    fn merged_stop_with_handshakes_in_flight() {
+        #[derive(Default, Debug, Clone, Copy)]
+        struct Fates {
+            served: usize,
+            closed: usize,
+            silent: usize,
+        }
+        fn probe(mut s: TcpStream, fates: &mut Fates) {
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            if s.write_all(b"ping").is_err() {
+                fates.closed += 1;
+                return;
+            }
+            let mut buf = [0u8; 4];
+            match s.read(&mut buf) {
+                Ok(0) => fates.closed += 1,
+                Ok(_) => fates.served += 1,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    fates.silent += 1
+                }
+                Err(_) => fates.closed += 1,
+            }
+        }
+        static FAULT: std::sync::Mutex<Option<Arc<TestFault>>> = std::sync::Mutex::new(None);
+        /// Worker 0 stops on its first accept: on request, or when `FAIL` is
+        /// set by failing its event loop.
+        struct StopsOnAccept<const FAIL: bool>(usize);
+        impl<const FAIL: bool> AsyncEventHandler for StopsOnAccept<FAIL> {
+            #[allow(clippy::manual_async_fn)]
+            fn on_accept(&self, mut conn: Connection) -> impl Future<Output = ()> + 'static {
+                let id = self.0;
+                async move {
+                    if id == 0 {
+                        if FAIL {
+                            let fault = FAULT.lock().unwrap().clone().unwrap();
+                            fault.error_on_worker.store(1, Ordering::Release);
+                        } else {
+                            crate::request_shutdown().expect("inside the executor");
+                        }
+                        std::future::pending::<()>().await;
+                    }
+                    loop {
+                        let mut got = Vec::new();
+                        let n = conn
+                            .with_data(|d| {
+                                got.extend_from_slice(d);
+                                ParseResult::Consumed(d.len())
+                            })
+                            .await;
+                        if n == 0 || conn.send(&got).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            fn create_for_worker(id: usize) -> Self {
+                StopsOnAccept(id)
+            }
+        }
+        fn round(fail: bool) -> (Fates, Fates) {
+            let mut config = ConfigBuilder::new()
+                .workers(2)
+                .pin_to_core(false)
+                .sq_entries(64)
+                .cq_entries(256)
+                .max_connections(128)
+                .send_pool(64, 16384)
+                .blocking_threads(0)
+                .resolver_threads(0)
+                .spawner_threads(0)
+                .tick_timeout_us(0)
+                .accept_mode(AcceptMode::Merged)
+                .build()
+                .expect("valid config");
+            let fault = Arc::new(TestFault::default());
+            *FAULT.lock().unwrap() = Some(fault.clone());
+            config.test_fault = Some(fault);
+            let builder = RinglineBuilder::new(config).bind("127.0.0.1:0".parse().unwrap());
+            let (runtime, mut handles) = if fail {
+                builder.launch::<StopsOnAccept<true>>()
+            } else {
+                builder.launch::<StopsOnAccept<false>>()
+            }
+            .expect("launch");
+            let addr = runtime.bound_addr().unwrap();
+            let burst: Vec<TcpStream> = (0..40)
+                .map(|_| TcpStream::connect(addr).expect("connect"))
+                .collect();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !handles[0].is_finished() {
+                assert!(Instant::now() < deadline, "worker 0 never exited");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!handles[1].is_finished(), "worker 1 exited");
+            let late: Vec<TcpStream> = (0..20)
+                .map(|_| TcpStream::connect(addr).expect("late connect"))
+                .collect();
+            let mut late_fates = Fates::default();
+            for c in late {
+                probe(c, &mut late_fates);
+            }
+            let mut burst_fates = Fates::default();
+            for c in burst {
+                probe(c, &mut burst_fates);
+            }
+            runtime.shutdown();
+            for h in handles.drain(..) {
+                let _ = h.join();
+            }
+            (burst_fates, late_fates)
+        }
+        let rounds: usize = std::env::var("RINGLINE_214_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        let mut failures = Vec::new();
+        for fail in [false, true] {
+            let kind = if fail { "failed" } else { "requested" };
+            for r in 0..rounds {
+                let (burst, late) = round(fail);
+                eprintln!("{kind} round {r}: burst {burst:?}, late {late:?}");
+                if burst.silent > 0 || late.served != 20 {
+                    failures.push((kind, r, burst, late));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     /// A connection arriving as the worker stops does not hang.
