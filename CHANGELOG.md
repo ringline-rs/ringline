@@ -69,6 +69,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   commits the Close. Send everything in the poll that sees the end, with
   `send_nowait`, several sends before the first await, `send_parts` or
   `send_chain`.
+- On Linux, the blocking pool's threads (`spawn_blocking`) run at
+  `SCHED_BATCH` instead of `SCHED_IDLE`. On a host whose CPUs were busy, a
+  `SCHED_IDLE` pool thread inside `munmap`, `mmap` or `madvise` (freeing a
+  large buffer, or exiting) held the process's memory-map lock while it
+  waited seconds for CPU, and every worker that took a page fault or mapped
+  memory meanwhile slept behind it: no receive completed and no task ran
+  for 5 s and more, though the bytes sat in the socket. A
+  thread cannot leave `SCHED_IDLE` without `CAP_SYS_NICE` or an
+  `RLIMIT_NICE` of at least 20, so the policy could not be undone.
+  `SCHED_BATCH` threads get the same CPU share as other threads at the same
+  nice value, and a pool thread that wakes does not preempt the thread
+  running on its CPU. CPU-bound closures now take CPU time from the workers
+  on a busy host, and threads and processes started from a closure inherit
+  `SCHED_BATCH` where they inherited `SCHED_IDLE`. Backport of #1014.
+
 - TLS: a handshake that has not completed 60 s after it started is ended,
   on both backends. A client that connected to a TLS listener and sent
   nothing, or sent a byte every few seconds, held its slot for as long as it
