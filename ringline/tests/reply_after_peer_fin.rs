@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ringline::{AsyncEventHandler, Config, ConfigBuilder, ConnCtx, ParseResult, RinglineBuilder};
@@ -29,6 +29,12 @@ const LARGE: usize = 4 * 1024 * 1024;
 
 /// The reply's length; 0 means echo what was read.
 static REPLY_LEN: AtomicUsize = AtomicUsize::new(0);
+/// How many awaited sends the reply is split into: each part is sent in
+/// the poll the previous part's completion woke the task for.
+static REPLY_PARTS: AtomicUsize = AtomicUsize::new(1);
+/// io_uring: send the reply as a two-part `send_chain`, then a tail with
+/// `send_nowait` in the poll the chain's completion woke the task for.
+static REPLY_CHAIN: AtomicBool = AtomicBool::new(false);
 /// Sends the task's reply was refused or failed.
 static SEND_FAILURES: AtomicUsize = AtomicUsize::new(0);
 /// Connection tasks that have started (on TLS, after the handshake).
@@ -74,14 +80,32 @@ impl AsyncEventHandler for ReplyAtEof {
                 }
             }
             let reply = reply_for(&request, REPLY_LEN.load(Ordering::SeqCst));
-            match conn.send(&reply) {
-                Ok(fut) => {
-                    if fut.await.is_err() {
-                        SEND_FAILURES.fetch_add(1, Ordering::SeqCst);
-                    }
-                }
-                Err(_) => {
+            #[cfg(has_io_uring)]
+            if REPLY_CHAIN.load(Ordering::SeqCst) {
+                let (head, tail) = reply.split_at(reply.len() / 2);
+                let (a, b) = head.split_at(head.len() / 2);
+                let sent = match conn.send_chain(|c| c.copy(a).copy(b).finish()) {
+                    Ok(fut) => fut.await.is_ok() && conn.send_nowait(tail).is_ok(),
+                    Err(_) => false,
+                };
+                if !sent {
                     SEND_FAILURES.fetch_add(1, Ordering::SeqCst);
+                }
+                return;
+            }
+            let parts = REPLY_PARTS.load(Ordering::SeqCst).max(1);
+            for part in reply.chunks(reply.len().div_ceil(parts).max(1)) {
+                match conn.send(part) {
+                    Ok(fut) => {
+                        if fut.await.is_err() {
+                            SEND_FAILURES.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        SEND_FAILURES.fetch_add(1, Ordering::SeqCst);
+                        break;
+                    }
                 }
             }
         }
@@ -129,8 +153,18 @@ fn stop(runtime: ringline::ShutdownHandle, handles: Workers) {
 }
 
 fn plaintext(reply_len: usize) {
+    plaintext_in_parts(reply_len, 1);
+}
+
+fn plaintext_in_parts(reply_len: usize, parts: usize) {
+    plaintext_with(reply_len, parts, false);
+}
+
+fn plaintext_with(reply_len: usize, parts: usize, chain: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     REPLY_LEN.store(reply_len, Ordering::SeqCst);
+    REPLY_PARTS.store(parts, Ordering::SeqCst);
+    REPLY_CHAIN.store(chain, Ordering::SeqCst);
     SEND_FAILURES.store(0, Ordering::SeqCst);
     let (runtime, handles, addr) = launch(builder().build().expect("valid config"));
     let request = b"hello";
@@ -179,8 +213,14 @@ fn plaintext_large_reply_after_fin_is_delivered() {
 /// started the task before it sends the request, so the end of stream is
 /// read by an established connection, not with the handshake's end.
 fn tls(reply_len: usize, fin: bool, settled: bool) {
+    tls_in_parts(reply_len, fin, settled, 1);
+}
+
+fn tls_in_parts(reply_len: usize, fin: bool, settled: bool, parts: usize) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     REPLY_LEN.store(reply_len, Ordering::SeqCst);
+    REPLY_PARTS.store(parts, Ordering::SeqCst);
+    REPLY_CHAIN.store(false, Ordering::SeqCst);
     SEND_FAILURES.store(0, Ordering::SeqCst);
     ACCEPTED.store(0, Ordering::SeqCst);
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -292,6 +332,47 @@ fn tls_large_reply_after_close_notify_and_fin_is_delivered() {
     tls(LARGE, true, false);
 }
 
+/// A reply in three awaited sends, each made in the poll the previous
+/// one's completion woke the task for: the Close waits for the drain after
+/// that poll, so every part is delivered.
+#[test]
+fn plaintext_reply_in_awaited_parts_after_fin_is_delivered() {
+    plaintext_in_parts(1024, 3);
+}
+
+#[test]
+fn plaintext_large_reply_in_awaited_parts_after_fin_is_delivered() {
+    plaintext_in_parts(LARGE, 3);
+}
+
+// io_uring only: on mio (0.6.x) the third awaited part is accepted but never
+// reaches the peer after its close_notify (100 of 100 runs deliver two of
+// three parts). That fault predates this backport, which does not change
+// mio.
+#[cfg(has_io_uring)]
+#[test]
+fn tls_reply_in_awaited_parts_after_close_notify_and_fin_is_delivered() {
+    tls_in_parts(1024, true, true, 3);
+}
+
+// io_uring only: on mio (0.6.x) the third awaited part is accepted but never
+// reaches the peer after its close_notify (100 of 100 runs deliver two of
+// three parts). That fault predates this backport, which does not change
+// mio.
+#[cfg(has_io_uring)]
+#[test]
+fn tls_large_reply_in_awaited_parts_after_close_notify_is_delivered() {
+    tls_in_parts(LARGE, false, true, 3);
+}
+
+/// io_uring: a reply sent as an awaited `send_chain`, then a tail sent in
+/// the poll the chain's completion woke the task for.
+#[cfg(has_io_uring)]
+#[test]
+fn plaintext_chain_reply_after_fin_is_delivered() {
+    plaintext_with(4096, 1, true);
+}
+
 /// The server has finished the handshake before the client sends: the
 /// close_notify is read by an established connection.
 #[test]
@@ -322,6 +403,8 @@ fn many_peer_first_closes_return_every_slot() {
     const CONNECTIONS: usize = 5000;
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     REPLY_LEN.store(0, Ordering::SeqCst);
+    REPLY_PARTS.store(1, Ordering::SeqCst);
+    REPLY_CHAIN.store(false, Ordering::SeqCst);
     RETURNED.store(0, Ordering::SeqCst);
     let (runtime, handles, addr) = launch(builder().build().expect("valid config"));
     for i in 0..CONNECTIONS {

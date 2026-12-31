@@ -51,24 +51,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - io_uring: a reply sent after the peer's end of stream is delivered. A
-  close the runtime requested on a connection with nothing queued (the
-  peer's FIN or close_notify, a read error, the task returning) committed
-  the Close at once, before the task woken by the end was polled, so a
-  task that read to the end and then replied had its `send` refused: a
-  5-byte echo followed by a FIN lost 100 of 100 replies, and a TLS request
-  with close_notify got none. The Close is now committed at the end of the
-  event-loop pass, after the task's poll, and what the task sends in that
-  poll goes out first, as on mio. Also on io_uring, a close_notify read
-  together with the end of the TLS handshake closes the connection after
-  the new task's first poll; it used to be ignored, so a task reading to
-  the end and a peer waiting for the reply waited for each other.
-  Backport of #372 (issue #371). Still lost on io_uring: a reply the task
-  first sends in a later poll than the one the end woke it for (after a
-  `sleep` or another await), and every send after the first awaited one
-  (`send(a)?.await` then `send(b)`), because the first send's completion
-  commits the Close. Send everything in the poll that sees the end, with
-  `send_nowait`, several sends before the first await, `send_parts` or
-  `send_chain`.
+  close the runtime requested (the peer's FIN or close_notify, a read
+  error, the task returning) committed the Close before the task woken by
+  the end was polled: at once on a connection with nothing queued, and
+  from the completion of the last outstanding send when that completion
+  came in the same batch as the end. A task that read to the end and then
+  replied had its `send` refused: a 5-byte echo followed by a FIN lost 100
+  of 100 replies, a TLS request with close_notify got none, and a reply
+  after a large send that finished together with the FIN was lost in 2 of
+  100 runs. The Close is now committed at the end of the event-loop pass,
+  after the task's poll, so what the task sends in the poll that sees the
+  end goes out first, as on mio. That includes a reply in several awaited
+  sends, each made in the poll the previous one's completion woke the task
+  for, a reply larger than the send pool's slot, and `send_chain`. Also on
+  io_uring, a close_notify read together with the end of the TLS
+  handshake closes the connection after the new task's first poll; it used
+  to be ignored, so a task reading to the end and a peer waiting for the
+  reply waited for each other. Backport of #372 (issue #371) and #771.
+  Still lost on io_uring: a send made in a poll that something other than
+  the connection woke (after a `sleep`, a channel or another connection's
+  I/O) once the pass in which the connection's last send completed has
+  ended, since the Close is committed then. Send the reply in the poll
+  that sees the end, or in the polls its own sends' completions wake.
+- io_uring: once a send has failed, no later send on that connection is
+  accepted. A failed send (an error completion, a resubmit or parked send
+  that gave up after three full-SQ attempts, a failed `send_chain`, a TLS
+  record that failed) drops the queue and ends the connection, since the
+  stream has a gap; the Close is now committed at once, before any task is
+  polled, and the connection refuses sends until its slot is reused. With
+  the end-of-pass commit above, a send the task made in the same pass
+  would otherwise have been accepted and reached the peer after the gap.
 - On Linux, the blocking pool's threads (`spawn_blocking`) run at
   `SCHED_BATCH` instead of `SCHED_IDLE`. On a host whose CPUs were busy, a
   `SCHED_IDLE` pool thread inside `munmap`, `mmap` or `madvise` (freeing a
