@@ -1603,7 +1603,12 @@ impl UringBackend {
                 self.pump_installs();
                 return;
             }
-            TAG_MAIN | TAG_ROOM => {}
+            TAG_MAIN => {
+                if self.finish_direct(index, generation, res, flags) {
+                    return;
+                }
+            }
+            TAG_ROOM => {}
             _ => {
                 crate::metrics::RING.increment(crate::metrics::ring::CQE_UNKNOWN_TAG);
                 debug_assert!(false, "unknown completion tag {tag}");
@@ -1611,6 +1616,69 @@ impl UringBackend {
             }
         }
         self.on_op_cqe(tag, index, generation, res, flags);
+    }
+
+    /// Finish operation `index` at its [`TAG_MAIN`] completion without
+    /// [`on_op_cqe`](Self::on_op_cqe), when that completion is the common
+    /// one: a `Recv` that read bytes or a `PlainSend` that wrote all `len`
+    /// bytes, with the operation's generation, only this SQE, no room poll
+    /// and no notification owed, and no `Close` waiting on the descriptor.
+    /// Returns whether it finished the operation; when it returns `false` it
+    /// has changed nothing, and `on_op_cqe` handles the completion (a stale
+    /// one included).
+    ///
+    /// It does what `on_op_cqe` does for such a completion (`on_main`,
+    /// `finish`, `maybe_free`; `try_close` has nothing to do), with one
+    /// lookup of the operation and one of the slot. It is a function of its
+    /// own, inlined into `on_cqe`, so that these completions do not pay for
+    /// `on_op_cqe`'s frame.
+    #[inline(always)]
+    fn finish_direct(&mut self, index: u32, generation: u32, res: i32, flags: u32) -> bool {
+        let Some(e) = self.ops.get_mut(index as usize) else {
+            return false;
+        };
+        if e.generation != generation
+            || e.sqes != 1
+            || e.finished
+            || e.room != Room::None
+            || e.slot == DETACHED_SLOT
+            || cqueue::more(flags)
+        {
+            return false;
+        }
+        let recv = match e.kind {
+            Kind::Recv { probe: false, .. } => true,
+            Kind::PlainSend { .. } => false,
+            _ => return false,
+        };
+        let direct = match e.kind {
+            Kind::PlainSend { len, .. } => res >= 0 && res as u32 == len,
+            _ => res > 0,
+        };
+        let s = &mut self.slots[e.slot as usize];
+        if !direct || s.close.is_some() {
+            return false;
+        }
+        if recv {
+            s.recv_drained = !cqueue::sock_nonempty(flags);
+        }
+        s.sqes -= 1;
+        if let Some(pos) = s.ops.iter().position(|&i| i == index) {
+            s.ops.swap_remove(pos);
+        }
+        e.sqes = 0;
+        e.finished = true;
+        // Neither kind owns anything to drop.
+        e.kind = Kind::File;
+        let user_data = e.user_data;
+        self.kernel_sqes -= 1;
+        self.free_ops.push(index);
+        self.ready.push(Completion {
+            user_data,
+            result: res,
+            flags: 0,
+        });
+        true
     }
 
     /// A completion of operation `index`'s SQE tagged `tag` ([`TAG_MAIN`],
@@ -1629,49 +1697,6 @@ impl UringBackend {
         if e.generation != generation {
             debug_assert!(false, "a completion outlived its operation");
             return;
-        }
-        // The common completion is a `Recv` that read bytes or a `PlainSend`
-        // that wrote all `len` bytes. When the operation has only this SQE,
-        // no room poll and no notification owed, and no `Close` waits on the
-        // descriptor, finish it here with one lookup of the operation and
-        // one of the slot. This does what the path below does for it
-        // (`on_main`, `finish`, `maybe_free`), and `try_close` has nothing
-        // to do.
-        if tag == TAG_MAIN
-            && e.sqes == 1
-            && !e.finished
-            && e.room == Room::None
-            && e.slot != DETACHED_SLOT
-            && !cqueue::more(flags)
-        {
-            let direct = match e.kind {
-                Kind::Recv { probe: false, .. } => res > 0,
-                Kind::PlainSend { len, .. } => res >= 0 && res as u32 == len,
-                _ => false,
-            };
-            let s = &mut self.slots[e.slot as usize];
-            if direct && s.close.is_none() {
-                if matches!(e.kind, Kind::Recv { .. }) {
-                    s.recv_drained = !cqueue::sock_nonempty(flags);
-                }
-                s.sqes -= 1;
-                if let Some(pos) = s.ops.iter().position(|&i| i == index) {
-                    s.ops.swap_remove(pos);
-                }
-                e.sqes = 0;
-                e.finished = true;
-                // Neither kind owns anything to drop.
-                e.kind = Kind::File;
-                let user_data = e.user_data;
-                self.kernel_sqes -= 1;
-                self.free_ops.push(index);
-                self.ready.push(Completion {
-                    user_data,
-                    result: res,
-                    flags: 0,
-                });
-                return;
-            }
         }
         let more = (tag == TAG_ROOM || tag == TAG_MAIN) && cqueue::more(flags);
         let slot = e.slot;
