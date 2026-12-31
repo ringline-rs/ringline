@@ -28,8 +28,8 @@ plaintext guard send only when one slot can take it. At the default
 16448-byte `send_copy_slot_size`, 32 to 64 KiB guard sends stay zero-copy with
 the fallback on, so the result does not change anything there for them. A
 16 KiB guard send (16384 bytes) fits the default slot, so the fallback acts on
-it at the default slot too, and the 16 KiB row applies there (with this
-experiment's slab and hold cap, not the defaults).
+it at the default slot too, but the 16 KiB row was measured at the 66560-byte
+slot with this experiment's slab and hold cap, not at the defaults.
 
 ## Prediction
 
@@ -103,14 +103,15 @@ on both hosts, about 1.4 host-hours. The report
 experiments/zc-nic-size-sweep.toml run.log`) exited 0. The full numbers are in
 the autobahn doc `experiments/ringline-192-zc-nic-size-sweep`.
 
-Every result below holds for slot 66560 B, slab 65535, hold cap off,
+Every NIC result below holds for slot 66560 B, slab 65535, hold cap off,
 1.2 GB/s, 1 worker, 8 connections, and 8 rounds × 4 runs per size:
 
 - **Ladder:** 1.8 GB/s failed at 16 KiB, where `off` held up to 51,566 guards
   in the window, more than half the slab. 1.2 GB/s passed for every size, so
   no size was dropped.
-- **Control** (loopback, 16 KiB, 4 rounds): passed. `on` used 400.5 ms/GB
-  (70.8%) less process CPU than `off`, floor 27.6, and ran 41.6% faster.
+- **Control** (loopback, 16 KiB, unpaced, slot 66560 B, default slab 512 and
+  hold cap 16, 4 rounds): passed. `off` used 400.5 ms/GB (70.8%) more process
+  CPU than `on`, floor 27.6, and `on` ran at 1.71 times `off`.
 - **Process CPU per GB, NIC** (median of the per-round on − off; positive means
   `off` used less):
 
@@ -126,13 +127,17 @@ Every result below holds for slot 66560 B, slab 65535, hold cap off,
 - **Sending-guest CPU:** Significant in `off`'s favour at every size.
   Receiving-guest CPU and throughput: Indeterminate at every size.
 - **Pacer wake-ups per GB:** Indeterminate at every size. Voluntary context
-  switches per GB are higher in `off` at 64, 48 and 16 KiB.
+  switches per GB are higher in `off` at 64, 48 and 16 KiB. The pacer's share
+  of the CPU difference is not known.
 - **Refusals:** no `off` run was refused in the window, and no window peak
   passed 32,767. The peaks were up to 954, 6,224, 25,605 and 3,325 held guards
-  for 64, 48, 32 and 16 KiB. The unpaced first 500 ms filled the slab
-  (65,536) in 14 of 16 16 KiB `off` runs, with up to 491 refusals, all before
-  the window. In most `off` runs the held level stays flat (at most 24 in both
-  halves of the window) and does not rise at the end.
+  for 64, 48, 32 and 16 KiB. Before the window
+  (t=2 s), most likely in the unpaced first 500 ms, 14 of 16 16 KiB `off` runs
+  filled the slab (65,536), with up to 491 refusals. In most `off` runs the
+  held level stays flat (at most 24 at any 1 s tick in the window). Two 48 KiB
+  `off` runs (rounds 4 and 5) held hundreds to 2,271 guards at every tick,
+  took about 20% fewer pacer sleeps and used the least process CPU at that
+  size; one of them was still at its highest tick at t=14.
 - **Prediction: refuted.** P1 failed (64 KiB is Indeterminate), and so did P3:
   the 64→48 KiB step reverses by 3.0 points, which is within the two floors
   (13.3 points), so it is noise. Only the 32→16 KiB step exceeds its floors,
