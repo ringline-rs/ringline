@@ -2588,9 +2588,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   started when the first such worker's drain ends, now accepts and closes
   whatever reaches a stopped worker's merged sockets until the runtime shuts
   down or stops accepting, so the client sees its connection end. Measured
-  with 40 clients connecting at once over an 80 ms round trip (netem), ten
-  rounds each: before, 3 to 15 of the 40 were left open and silent in each
-  round; after, none (RINGLINE-214).
+  with 40 clients connecting at once over an 80 ms round trip (netem), worker
+  0 of two stopping, ten rounds of each kind: before, up to 17 of the 40 were
+  left open and silent in a round (in 8 of 10 rounds) for a requested stop,
+  and up to 21 (in 9 of 10) for a failed worker; after, none in any round,
+  each client served or closed within 2 s (RINGLINE-214).
 
 - io_uring, `AcceptMode::Merged` (`unstable-accept`): a worker that stops
   because its handler called `request_shutdown()`, while the runtime and its
