@@ -8891,7 +8891,6 @@ mod tests {
             ctx.send_chain(token).copy(b"x").finish().is_err(),
             "send_chain"
         );
-        drop(ctx);
         el.test_dispatch_cqe(UserData::encode(OpTag::Shutdown, ci, g).raw(), 0, 0);
         assert!(!el.driver.send_queues[ci as usize].close_submitted);
         el.finalize_pending_closes();
