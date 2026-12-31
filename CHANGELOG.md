@@ -284,6 +284,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `timeout` saw the closed channel only when the timeout fired), or for
   ever. The wake now goes on the worker's ready queue. Backport of the
   channel part of #578.
+- `ringline`: an outbound connect whose `ConnectFuture` is dropped with its
+  connection's task is closed. The task is dropped at connection teardown,
+  outside any task poll, where the future left its waiter set, so on
+  io_uring the guard that closes an abandoned connect let the connection
+  through, and it stayed open with no owner until the peer closed it; mio
+  had no such guard. A `ConnectFuture` dropped unresolved (at teardown or
+  in a task poll) now closes a connection that has connected, and on both
+  backends a connect that completes with no future waiting is closed.
+  Backport of the connect part of #578.
 - A stopped runtime's acceptor no longer takes a connection meant for a
   socket opened after the shutdown. `ShutdownHandle::shutdown` closed the
   listening descriptor while the acceptor thread could still use its number;

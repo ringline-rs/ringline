@@ -433,6 +433,32 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Something a future owned by a connection's task must release when the
+/// task is dropped at connection teardown, outside any task poll, where the
+/// driver is not reachable. Each names the worker that holds it
+/// (`io::timer_pool_id`); [`release_orphans`] on another worker skips it.
+pub(crate) enum Orphan {
+    /// A `ConnectFuture`'s outbound connection.
+    Connect {
+        owner: usize,
+        conn_index: u32,
+        generation: u32,
+    },
+}
+
+thread_local! {
+    static ORPHANS: std::cell::RefCell<Vec<Orphan>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Queue `orphan` for [`release_orphans`], which the event loop calls at the
+/// start of every task-poll pass and before it waits for I/O. Entries queued
+/// after the worker's last loop iteration are never released; the worker's
+/// tables go with it.
+pub(crate) fn defer_release(orphan: Orphan) {
+    let _ = ORPHANS.try_with(|orphans| orphans.borrow_mut().push(orphan));
+}
+
 /// Queue a dropped `ForwardToFuture` for [`release_orphans`].
 #[cfg(has_io_uring)]
 pub(crate) fn defer_forward_drop(owner: usize, conn_index: u32, generation: u32) {
@@ -447,10 +473,33 @@ pub(crate) fn defer_timer_release(orphan: OrphanTimer) {
     let _ = ORPHAN_TIMERS.try_with(|orphans| orphans.borrow_mut().push(orphan));
 }
 
-/// Release the timer slots queued with [`defer_timer_release`], and stop the
-/// forwards queued with `defer_forward_drop`. Must not be called while
-/// `CURRENT_DRIVER` aliases `driver`/`executor`.
+/// Release the timer slots queued with [`defer_timer_release`] and what was
+/// queued with [`defer_release`], and stop the forwards queued with
+/// `defer_forward_drop`. Must not be called while `CURRENT_DRIVER` aliases
+/// `driver`/`executor`.
 pub(crate) fn release_orphans(driver: &mut crate::backend::Driver, executor: &mut Executor) {
+    let queued = ORPHANS.with(|orphans| {
+        let mut orphans = orphans.borrow_mut();
+        if orphans.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *orphans)
+        }
+    });
+    let worker = io::timer_pool_id(executor);
+    for orphan in queued {
+        match orphan {
+            Orphan::Connect {
+                owner,
+                conn_index,
+                generation,
+            } => {
+                if owner == worker {
+                    io::release_connect(driver, executor, conn_index, generation);
+                }
+            }
+        }
+    }
     let orphans = ORPHAN_TIMERS.with(|orphans| {
         let mut orphans = orphans.borrow_mut();
         if orphans.is_empty() {
