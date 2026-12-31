@@ -867,7 +867,8 @@ impl RuntimeShutdown {
     /// `ROOM_POLL_INTERVAL`, one backing off after an accept error within
     /// `ACCEPT_ERROR_BACKOFF`, and one in `poll` wakes on the stop signal.
     /// The reaper waits, in its backoff too, only in a `poll` that includes
-    /// the stop signal, and checks the flag before each wait.
+    /// the stop signal, and checks the flag before each wait. If that `poll`
+    /// itself fails for lack of memory, it sleeps `ACCEPT_ERROR_BACKOFF`.
     pub(crate) fn shutdown(&self) {
         self.flag.store(true, Ordering::Release);
         // An acceptor parked on a gate that was never opened is not in
@@ -1255,7 +1256,8 @@ impl RuntimeShutdown {
     /// a new one. A drain that saw the flag still set wrote a change token
     /// instead, under the same lock (`start_reaper`, `reap_changed`): the
     /// thread reads the token under that lock before clearing the flag, and
-    /// carries on if one is there, so no drain is left without a reaper.
+    /// carries on if one is there. If its next `poll` fails too, it ends, and
+    /// the next drain starts a new one.
     #[cfg(target_os = "linux")]
     fn reap(&self) {
         let stop_fd = self.stop.fd();
@@ -1343,9 +1345,8 @@ impl RuntimeShutdown {
                 // Let the next drain start the reaper again. A change token
                 // written before the lock was taken here came from a drain
                 // that saw the reaper running and so started none: carry on
-                // for it. One written after finds the flag cleared, and that
-                // drain starts a new reaper (`start_reaper`, `reap_changed`
-                // write the token under the lock).
+                // for it. A drain that takes the lock after this finds the
+                // flag cleared and starts a new reaper (`start_reaper`).
                 {
                     let mut started = self
                         .reaper_started
