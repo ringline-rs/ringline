@@ -254,6 +254,7 @@ fn tls_client() -> ringline::TlsClientConfig {
 /// drops the next SYN and the connect stays in flight until the SYN is
 /// retransmitted, about a second later. Returns the listener and the
 /// connections that fill its queue.
+#[cfg(target_os = "linux")]
 fn full_listener() -> (std::net::TcpListener, Vec<std::net::TcpStream>) {
     use std::os::fd::FromRawFd;
     // SAFETY: plain socket calls on a fresh fd; `addr` outlives `bind`.
@@ -345,6 +346,7 @@ fn sees_eof(mut stream: std::net::TcpStream) -> bool {
             Ok(0) => return true,
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return false,
         }
     }
@@ -385,7 +387,8 @@ fn a_tls_connect_dropped_with_its_connection_is_closed() {
 }
 
 /// An outbound connect still in flight when the victim's task is dropped is
-/// closed when it completes.
+/// closed when it completes. Linux only: it needs [`full_listener`].
+#[cfg(target_os = "linux")]
 fn an_in_flight_connect_is_closed(tls: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (target, fillers) = full_listener();
@@ -419,11 +422,13 @@ fn an_in_flight_connect_is_closed(tls: bool) {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_in_flight_connect_dropped_with_its_connection_is_closed() {
     an_in_flight_connect_is_closed(false);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn an_in_flight_tls_connect_dropped_with_its_connection_is_closed() {
     an_in_flight_connect_is_closed(true);
@@ -431,15 +436,15 @@ fn an_in_flight_tls_connect_dropped_with_its_connection_is_closed() {
 
 // ── A spawn whose task is dropped ───────────────────────────────────────
 
-#[cfg(has_io_uring)]
+#[cfg(target_os = "linux")]
 static SPAWNED: AtomicUsize = AtomicUsize::new(0);
 
 /// A victim's task starts a process and holds the `SpawnFuture` without
 /// polling it, so the spawn's result arrives with nothing to take it.
-#[cfg(has_io_uring)]
+#[cfg(target_os = "linux")]
 struct SpawnsInConnection;
 
-#[cfg(has_io_uring)]
+#[cfg(target_os = "linux")]
 impl AsyncEventHandler for SpawnsInConnection {
     fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
         async move {
@@ -464,7 +469,7 @@ impl AsyncEventHandler for SpawnsInConnection {
 }
 
 /// How many pidfds this process holds.
-#[cfg(has_io_uring)]
+#[cfg(target_os = "linux")]
 fn open_pidfds() -> usize {
     std::fs::read_dir("/proc/self/fd")
         .expect("read /proc/self/fd")
@@ -474,9 +479,8 @@ fn open_pidfds() -> usize {
 }
 
 /// A spawn whose task was dropped before its result was taken closes the
-/// child's pidfd. io_uring only: on this line's mio backend a spawn's result
-/// is never delivered.
-#[cfg(has_io_uring)]
+/// child's pidfd. Linux only: it counts pidfds.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_spawn_dropped_with_its_connection_closes_its_pidfd() {
     const SPAWNS: usize = 10;
@@ -614,4 +618,294 @@ fn a_close_in_a_destructor_at_teardown_closes_the_connection() {
         closed,
         "the connection closed by a destructor at teardown stayed open"
     );
+}
+
+// ── A blocked mpsc send whose task is dropped ───────────────────────────
+
+/// The victim's task is parked in its send.
+static VICTIM_PARKED: AtomicBool = AtomicBool::new(false);
+/// The victim's send completed (it must not: its task is dropped first).
+static VICTIM_SENT: AtomicBool = AtomicBool::new(false);
+/// The standalone task is parked in its send, behind the victim's.
+static SECOND_PARKED: AtomicBool = AtomicBool::new(false);
+/// `on_tick` closed the victim and freed a slot.
+static FREED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static RX: RefCell<Option<ringline::mpsc::Receiver<u32>>> = const { RefCell::new(None) };
+}
+
+/// A full channel: the victim's task parks in `send(1)`, then the
+/// standalone task parks behind it in `send(2)`. One `on_tick` closes the
+/// victim and frees a slot, whose wake goes to the victim's send. The
+/// victim's task is dropped at teardown before it is polled, so its
+/// `SendFuture` must pass the wake on to the standalone task's send.
+struct ParksInSend;
+
+impl AsyncEventHandler for ParksInSend {
+    fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        Some(Box::pin(async {
+            let (tx, rx) = ringline::mpsc::channel::<u32>(1);
+            tx.try_send(0).expect("an empty channel has room");
+            RX.with(|r| *r.borrow_mut() = Some(rx));
+            HELD.with(|h| *h.borrow_mut() = Some(Box::new(tx.clone())));
+            while !VICTIM_PARKED.load(Ordering::SeqCst) {
+                ringline::sleep(Duration::from_millis(5)).await;
+            }
+            SECOND_PARKED.store(true, Ordering::SeqCst);
+            let started = Instant::now();
+            let r = ringline::timeout(Duration::from_secs(5), tx.send(2)).await;
+            let r = r.map(|v| assert!(v.is_ok(), "the receiver is alive"));
+            record(started, r, "sent");
+        }))
+    }
+
+    fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async move {
+            let _guard = CountDrop;
+            let tx = HELD
+                .with(|h| h.borrow_mut().take())
+                .expect("the standalone task set the sender up")
+                .downcast::<ringline::mpsc::Sender<u32>>()
+                .expect("a sender");
+            VICTIM_CONNS.with(|v| v.borrow_mut().push(conn));
+            VICTIM_PARKED.store(true, Ordering::SeqCst);
+            let _ = tx.send(1).await;
+            VICTIM_SENT.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        }
+    }
+
+    fn on_tick(&mut self, _ctx: &mut ringline::DriverCtx<'_>) {
+        if !SECOND_PARKED.load(Ordering::SeqCst) || FREED.load(Ordering::SeqCst) {
+            return;
+        }
+        for victim in VICTIM_CONNS.with(|v| std::mem::take(&mut *v.borrow_mut())) {
+            victim.close();
+        }
+        let first = RX.with(|r| r.borrow().as_ref().map(|rx| rx.try_recv().ok()));
+        assert_eq!(first, Some(Some(0)), "the channel held one value");
+        FREED.store(true, Ordering::SeqCst);
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        ParksInSend
+    }
+}
+
+/// A `SendFuture` dropped with its connection's task, after a slot's wake
+/// was given to it, passes the wake to the next blocked sender.
+#[test]
+fn a_send_dropped_with_its_connection_passes_its_wake_on() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    *OUTCOME.lock().unwrap() = None;
+    VICTIMS_DROPPED.store(0, Ordering::SeqCst);
+    for flag in [&VICTIM_PARKED, &VICTIM_SENT, &SECOND_PARKED, &FREED] {
+        flag.store(false, Ordering::SeqCst);
+    }
+    let (runtime, handles) = RinglineBuilder::new(config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<ParksInSend>()
+        .expect("launch");
+    let addr = runtime.bound_addr().expect("bound address");
+    let victim = std::net::TcpStream::connect(addr).expect("connect victim");
+    wait_until("the victim's task to be dropped", || {
+        VICTIMS_DROPPED.load(Ordering::SeqCst) > 0
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while OUTCOME.lock().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    stop(runtime, handles);
+    drop(victim);
+    assert!(
+        !VICTIM_SENT.load(Ordering::SeqCst),
+        "the victim's task was polled before it was dropped"
+    );
+    assert_eq!(OUTCOME.lock().unwrap().take().as_deref(), Some("sent"));
+}
+
+// ── A ConnectFuture dropped inside a task poll ──────────────────────────
+
+/// What the standalone task does with its connect.
+static IN_POLL: AtomicU8 = AtomicU8::new(0);
+/// Drop it unresolved once the target has accepted it.
+const DROP_CONNECTED: u8 = 0;
+/// Drop it at once, while the connect is in flight.
+const DROP_IN_FLIGHT: u8 = 1;
+/// Await it, keep the connection and send on it.
+const KEEP_RESOLVED: u8 = 2;
+/// The test thread accepted the outbound connection.
+static TARGET_ACCEPTED: AtomicBool = AtomicBool::new(false);
+/// The standalone task is done with its `ConnectFuture`.
+static CONNECT_DONE: AtomicBool = AtomicBool::new(false);
+
+/// A standalone task connects to `CONNECT_TARGET` and, by `IN_POLL`, drops
+/// the `ConnectFuture` or awaits it, in its own poll.
+struct DropsConnectInPoll;
+
+impl AsyncEventHandler for DropsConnectInPoll {
+    fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        Some(Box::pin(async {
+            let target = CONNECT_TARGET.lock().unwrap().expect("target set");
+            let connect = ringline::connect(target).expect("connect submitted");
+            match IN_POLL.load(Ordering::SeqCst) {
+                DROP_CONNECTED => {
+                    while !TARGET_ACCEPTED.load(Ordering::SeqCst) {
+                        ringline::sleep(Duration::from_millis(5)).await;
+                    }
+                    // Let the worker see the connect complete.
+                    ringline::sleep(Duration::from_millis(100)).await;
+                    drop(connect);
+                }
+                DROP_IN_FLIGHT => drop(connect),
+                _ => {
+                    let conn = connect.await.expect("connected");
+                    conn.send_nowait(b"hello").expect("send");
+                    CONNECT_DONE.store(true, Ordering::SeqCst);
+                    // Keep the connection.
+                    let _conn = conn;
+                    std::future::pending::<()>().await;
+                }
+            }
+            CONNECT_DONE.store(true, Ordering::SeqCst);
+        }))
+    }
+
+    fn on_accept(&self, _conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async {}
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        DropsConnectInPoll
+    }
+}
+
+fn launch_in_poll(target: std::net::SocketAddr, mode: u8) -> (ringline::ShutdownHandle, Workers) {
+    TARGET_ACCEPTED.store(false, Ordering::SeqCst);
+    CONNECT_DONE.store(false, Ordering::SeqCst);
+    IN_POLL.store(mode, Ordering::SeqCst);
+    *CONNECT_TARGET.lock().unwrap() = Some(target);
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .sq_entries(64)
+        .recv_buffer(16, 1024)
+        .max_connections(16)
+        .send_pool(16, 16384)
+        .blocking_threads(0)
+        .resolver_threads(0)
+        .spawner_threads(0)
+        .build()
+        .expect("valid config");
+    RinglineBuilder::new(config)
+        .launch::<DropsConnectInPoll>()
+        .expect("launch")
+}
+
+/// A `ConnectFuture` dropped unresolved in a task poll, after the connect
+/// completed, closes the connection.
+#[test]
+fn a_connect_dropped_in_a_poll_after_it_connected_is_closed() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind target");
+    let (runtime, handles) = launch_in_poll(target.local_addr().unwrap(), DROP_CONNECTED);
+    let (outbound, _) = target.accept().expect("accept the outbound connect");
+    TARGET_ACCEPTED.store(true, Ordering::SeqCst);
+    wait_until("the connect to be dropped", || {
+        CONNECT_DONE.load(Ordering::SeqCst)
+    });
+    let closed = sees_eof(outbound);
+    stop(runtime, handles);
+    assert!(
+        closed,
+        "the connection stayed open after its ConnectFuture was dropped"
+    );
+}
+
+/// A `ConnectFuture` dropped in a task poll while the connect is in flight
+/// closes the connection when the connect completes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_connect_dropped_in_a_poll_while_in_flight_is_closed() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (target, fillers) = full_listener();
+    let (runtime, handles) = launch_in_poll(target.local_addr().unwrap(), DROP_IN_FLIGHT);
+    wait_until("the connect to be dropped", || {
+        CONNECT_DONE.load(Ordering::SeqCst)
+    });
+    // Empty the queue; the retransmitted SYN then completes the connect.
+    let filler_addrs: Vec<_> = fillers.iter().map(|f| f.local_addr().unwrap()).collect();
+    target.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let outbound = loop {
+        match target.accept() {
+            Ok((stream, peer)) if !filler_addrs.contains(&peer) => break stream,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the outbound connect never arrived"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("accept: {e}"),
+        }
+    };
+    outbound.set_nonblocking(false).unwrap();
+    let closed = sees_eof(outbound);
+    stop(runtime, handles);
+    drop(fillers);
+    assert!(
+        closed,
+        "the connection stayed open after its in-flight ConnectFuture was dropped"
+    );
+}
+
+/// Read exactly `want` from `stream`, then check it stays open for 500 ms.
+fn reads_and_stays_open(mut stream: std::net::TcpStream, want: &[u8]) -> Result<(), String> {
+    use std::io::Read;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut got = vec![0u8; want.len()];
+    stream
+        .read_exact(&mut got)
+        .map_err(|e| format!("reading {want:?}: {e}"))?;
+    if got != want {
+        return Err(format!("read {got:?}, not {want:?}"));
+    }
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut buf = [0u8; 64];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return Err("closed".to_string()),
+            Ok(n) => return Err(format!("{n} more bytes")),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(e) => return Err(format!("read: {e}")),
+        }
+    }
+}
+
+/// A `ConnectFuture` that resolved leaves the connection to its `ConnCtx`:
+/// it stays open.
+#[test]
+fn a_connect_that_resolved_stays_open() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind target");
+    let (runtime, handles) = launch_in_poll(target.local_addr().unwrap(), KEEP_RESOLVED);
+    let (outbound, _) = target.accept().expect("accept the outbound connect");
+    let outcome = reads_and_stays_open(outbound, b"hello");
+    stop(runtime, handles);
+    outcome.expect("the resolved connection");
 }
