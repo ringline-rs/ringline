@@ -50,6 +50,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring: with `tick_timeout_us(0)`, `request_shutdown()` from a task on
+  an otherwise idle worker ends that worker. The request only set a
+  per-worker flag, and the loop went on to block in its wait with nothing
+  due to wake it, so the worker stayed up until an unrelated completion
+  arrived (over 60 s in a test with no connection). The loop no longer
+  blocks once a shutdown is pending. The default 1 ms tick hid the fault.
+  Backport of main's rule; its tests (220b7ce6) are backported too, apart
+  from two that need cross-thread wakes delivered to the owning worker,
+  which this line does not do.
+
 - io_uring: a reply sent after the peer's end of stream is delivered. A
   close the peer or the runtime requested (the peer's FIN or close_notify,
   a read error) committed the Close before the task woken by the end was
