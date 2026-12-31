@@ -4449,8 +4449,64 @@ mod tests {
         assert!(!b.submit_refused());
     }
 
+    /// A completion carrying an older generation of a live operation's
+    /// entry is not taken for the operation's own, even when the operation
+    /// is a `Recv` that the direct path (`finish_direct`) would finish: the
+    /// operation stays in flight and nothing is posted for it. A debug build
+    /// asserts that no completion outlives its operation, so there the
+    /// stale completion panics in `on_op_cqe` instead.
+    #[test]
+    fn a_completion_with_an_older_generation_does_not_finish_the_operation() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, _peer) = h.stream(&mut b);
+        let slot = b.live_slot(fd).expect("the stream is registered");
+        let mut buf = [0u8; 64];
+        // SAFETY: `buf` outlives the receive, which the backend's drop
+        // cancels before the test returns.
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 64,
+                },
+                1,
+            )
+        }
+        .expect("submit Recv");
+        let index = *b.slots[slot].ops.last().expect("the receive is listed");
+        let generation = b.ops[index as usize].generation;
+        assert_eq!(b.ops[index as usize].sqes, 1);
+        let stale = encode(TAG_MAIN, index, generation.wrapping_sub(1));
+        b.ring.submit_nop_inject(stale, 4).expect("inject");
+        let mut out = Vec::new();
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..5 {
+                b.wait(&mut out, Some(Duration::from_millis(20)))
+                    .expect("wait");
+            }
+        }));
+        assert_eq!(
+            waited.is_err(),
+            cfg!(debug_assertions),
+            "a debug build asserts on the stale completion"
+        );
+        let e = &b.ops[index as usize];
+        assert!(
+            e.generation == generation && !e.finished && e.sqes == 1,
+            "the stale completion finished the receive"
+        );
+        assert!(
+            out.iter().all(|c| c.user_data != 1),
+            "a completion was posted for the receive: {out:?}"
+        );
+        assert_eq!(b.in_flight, 1);
+    }
+
     /// A `Recv` that reads bytes and a one-slice `Send` that writes all its
-    /// bytes, the completions `on_op_cqe` finishes without `on_main`, each
+    /// bytes, the completions `finish_direct` finishes without `on_op_cqe`, each
     /// leave the descriptor with no operation and no SQE, put their entry on
     /// `free_ops`, and post one completion; the receive records whether it
     /// left the socket empty; and a `Close` after them completes.
