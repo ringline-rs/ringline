@@ -1709,10 +1709,47 @@ impl ConfigBuilder {
     /// when it sent that way, and none did when each send waited for the
     /// previous notification. There the fallback moved every ringline
     /// connection observed to copy sends, after 8 to 43 zero-copy sends (257
-    /// on one). `false` keeps such a connection sending zero-copy. Whether
-    /// the fallback costs throughput or CPU on a NIC is not established.
-    /// `false` is also for measuring zero-copy where the kernel copies every
-    /// send, such as over loopback.
+    /// on one). `false` keeps such a connection sending zero-copy.
+    ///
+    /// When `false` pays off. Turn the fallback off only in a program whose
+    /// connections all leave through a NIC and that sends guards one
+    /// send-pool slot can take; the fallback copies no other guard send, so
+    /// `false` changes nothing for the rest. At the default 16448-byte slot
+    /// ([`send_pool`](Self::send_pool)), 32 to 64 KiB guard sends do not
+    /// fit a slot and stay zero-copy with the fallback on; a 16 KiB
+    /// (16384-byte) guard send fits and is copied. On the rig
+    /// above (Linux 6.12 guests, 1 worker, 8 connections, guard sends paced
+    /// at 1.2 GB/s, a 66560-byte slot, a 65535-entry slab and no hold cap,
+    /// 8 rounds a size), `false` used 10.2% less process CPU per GB at
+    /// 48 KiB, 9.7% less at 32 KiB and 3.8% less at 16 KiB; at 64 KiB it used
+    /// 7.2% less, within the noise floor. Throughput did not differ beyond
+    /// the floor at any size.
+    ///
+    /// The slab it needs. A connection kept zero-copy holds each guard in
+    /// the send slab until its notification arrives, after the peer's
+    /// acknowledgement. In those runs up to 25,605 guards were held at once
+    /// after the first 2 s (at 32 KiB; 6,224 at 48 KiB, 3,325 at 16 KiB, 954
+    /// at 64 KiB), and in 14 of 16 runs at 16 KiB the whole 65535-entry
+    /// slab filled and refused sends before the 2 s mark, most likely in
+    /// the unpaced first half second. The
+    /// default [`send_slab_slots`](Self::send_slab_slots) of 512 and
+    /// [`zero_copy_hold_cap`](Self::zero_copy_hold_cap) of 16 refuse far
+    /// below that, so size the slab for the peak your senders reach, and
+    /// raise or turn off the cap, before turning the fallback off.
+    ///
+    /// The loopback cost. ringline does not tell a loopback connection from
+    /// a NIC one, and loopback copies every zero-copy send whatever this
+    /// setting, so `false` makes a loopback connection slower: in the
+    /// sending guest of that rig
+    /// (16 KiB guard sends, unpaced, 1 worker, 8 connections, a 66560-byte
+    /// slot, the default slab and hold cap, 4 rounds), `false` used 70.8%
+    /// more process CPU per GB, and the default ran at 1.71 times its
+    /// throughput.
+    ///
+    /// The measurements are in
+    /// `docs/journal/2026-12-zc-nic-size-sweep.md` (RINGLINE-192). `false` is
+    /// also for measuring zero-copy where the kernel copies every send, such
+    /// as over loopback.
     ///
     /// Applies on the io_uring driver and in a `--cfg ringline_uring_backend`
     /// build; elsewhere nothing reports a copy, so it has no effect.
