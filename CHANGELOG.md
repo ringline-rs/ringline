@@ -306,6 +306,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   outside any task poll, where the future removed nothing, so each such
   spawn kept its child's pidfd open for the worker's lifetime (10 of 10 in
   a test). Backport of the spawn part of #578.
+- `ringline`: `ConnCtx::close` called outside a task poll, such as from a
+  destructor run when a connection's task is dropped at connection
+  teardown, closes the connection. It did nothing there, so a connection a
+  torn-down task owned and closed on drop (a proxy's upstream, say) stayed
+  open. The close is now queued and made before the worker's next
+  task-poll pass, as a close the application asked for.
 - A stopped runtime's acceptor no longer takes a connection meant for a
   socket opened after the shutdown. `ShutdownHandle::shutdown` closed the
   listening descriptor while the acceptor thread could still use its number;

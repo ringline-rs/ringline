@@ -435,7 +435,7 @@ thread_local! {
 
 /// Something a future owned by a connection's task must release when the
 /// task is dropped at connection teardown, outside any task poll, where the
-/// driver is not reachable. Each names the worker that holds it
+/// driver is not reachable. Each `owner` names the worker that holds it
 /// (`io::timer_pool_id`); [`release_orphans`] on another worker skips it.
 pub(crate) enum Orphan {
     /// A `ConnectFuture`'s outbound connection.
@@ -449,6 +449,9 @@ pub(crate) enum Orphan {
     /// A `SpawnFuture`'s `pending_spawns` entry, and with it a delivered
     /// child's pidfd.
     Spawn { owner: usize, request_id: u64 },
+    /// A `ConnCtx::close` called outside a task poll. `ConnCtx` is `!Send`,
+    /// so it was queued on the connection's worker.
+    Close { conn_index: u32, generation: u32 },
 }
 
 thread_local! {
@@ -513,6 +516,10 @@ pub(crate) fn release_orphans(driver: &mut crate::backend::Driver, executor: &mu
                     crate::process::release_spawn(executor, request_id);
                 }
             }
+            Orphan::Close {
+                conn_index,
+                generation,
+            } => io::close_by_app(driver, conn_index, generation),
         }
     }
     let orphans = ORPHAN_TIMERS.with(|orphans| {

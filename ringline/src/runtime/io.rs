@@ -1974,23 +1974,23 @@ impl ConnCtx {
     /// Close this connection.
     ///
     /// Does nothing if the connection has already been released (its slot may
-    /// now hold another connection), or when called outside the worker's
-    /// executor.
+    /// now hold another connection). Called outside a task poll, such as from
+    /// a destructor run when a connection's task is dropped at connection
+    /// teardown, the close is queued and made before the worker's next
+    /// task-poll pass.
     pub fn close(&self) {
-        let opt_non_null = CURRENT_DRIVER.with(|c| c.get());
-        if opt_non_null.is_none() {
-            return;
+        match CURRENT_DRIVER.with(|c| c.get()) {
+            Some(mut non_null) => {
+                let state = unsafe { non_null.as_mut() };
+                let driver = unsafe { &mut *state.driver.as_mut() };
+                close_by_app(driver, self.conn_index, self.generation);
+            }
+            // `ConnCtx` is `!Send`, so this thread is the connection's worker.
+            None => crate::runtime::defer_release(crate::runtime::Orphan::Close {
+                conn_index: self.conn_index,
+                generation: self.generation,
+            }),
         }
-        let mut non_null = opt_non_null.unwrap();
-        let state = unsafe { non_null.as_mut() };
-        let driver = unsafe { &mut *state.driver.as_mut() };
-        if driver.connections.generation(self.conn_index) != self.generation {
-            return;
-        }
-        #[cfg(has_io_uring)]
-        driver.close_by_app(self.conn_index);
-        #[cfg(not(has_io_uring))]
-        driver.close_connection(self.conn_index);
     }
 
     /// Access peer address.
@@ -4033,11 +4033,20 @@ pub(crate) fn release_connect(
     };
     if !connecting {
         // As `ConnCtx::close`: the owner gave the connection up.
-        #[cfg(has_io_uring)]
-        driver.close_by_app(conn_index);
-        #[cfg(not(has_io_uring))]
-        driver.close_connection(conn_index);
+        close_by_app(driver, conn_index, generation);
     }
+}
+
+/// Close a connection the application gave up (`ConnCtx::close`), unless its
+/// slot now holds another connection.
+pub(crate) fn close_by_app(driver: &mut crate::backend::Driver, conn_index: u32, generation: u32) {
+    if driver.connections.generation(conn_index) != generation {
+        return;
+    }
+    #[cfg(has_io_uring)]
+    driver.close_by_app(conn_index);
+    #[cfg(not(has_io_uring))]
+    driver.close_connection(conn_index);
 }
 
 // ── Sleep ────────────────────────────────────────────────────────────
