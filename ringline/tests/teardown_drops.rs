@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ringline::{AsyncEventHandler, ConfigBuilder, ConnCtx, RinglineBuilder};
@@ -201,4 +201,230 @@ fn the_last_mpsc_sender_dropped_with_its_connection_wakes_the_receiver() {
 #[test]
 fn an_mpsc_receiver_dropped_with_its_connection_wakes_a_blocked_sender() {
     assert_eq!(run(MPSC_RECEIVER).as_deref(), Some("receiver dropped"));
+}
+
+// ── An outbound connect whose task is dropped ───────────────────────────
+
+static CONNECT_TARGET: Mutex<Option<std::net::SocketAddr>> = Mutex::new(None);
+static CONNECT_TLS: AtomicBool = AtomicBool::new(false);
+static CONNECT_SUBMITTED: AtomicUsize = AtomicUsize::new(0);
+
+/// A victim's task starts an outbound connect (TLS when `CONNECT_TLS` is
+/// set) and never polls it; the connect is submitted when it is made. The
+/// connect completes with no task to take the connection.
+struct ConnectsInConnection;
+
+impl AsyncEventHandler for ConnectsInConnection {
+    fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async move {
+            if ROLE.load(Ordering::SeqCst) == CLOSER {
+                for victim in VICTIM_CONNS.with(|v| std::mem::take(&mut *v.borrow_mut())) {
+                    victim.close();
+                }
+                return;
+            }
+            let _guard = CountDrop;
+            let target = CONNECT_TARGET.lock().unwrap().expect("target set");
+            let _connect = if CONNECT_TLS.load(Ordering::SeqCst) {
+                ringline::connect_tls(target, "localhost")
+            } else {
+                ringline::connect(target)
+            }
+            .expect("connect submitted");
+            CONNECT_SUBMITTED.fetch_add(1, Ordering::SeqCst);
+            VICTIM_CONNS.with(|v| v.borrow_mut().push(conn));
+            std::future::pending::<()>().await;
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        ConnectsInConnection
+    }
+}
+
+/// A TLS client config whose handshakes never complete against a plain TCP
+/// target, which reads the ClientHello and never answers.
+fn tls_client() -> ringline::TlsClientConfig {
+    let config = rustls::ClientConfig::builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    ringline::TlsClientConfig::new(std::sync::Arc::new(config))
+}
+
+/// A listener with a backlog of 0 whose accept queue is full, so the kernel
+/// drops the next SYN and the connect stays in flight until the SYN is
+/// retransmitted, about a second later. Returns the listener and the
+/// connections that fill its queue.
+fn full_listener() -> (std::net::TcpListener, Vec<std::net::TcpStream>) {
+    use std::os::fd::FromRawFd;
+    // SAFETY: plain socket calls on a fresh fd; `addr` outlives `bind`.
+    let listener = unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let addr = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: 0,
+            sin_addr: libc::in_addr {
+                s_addr: u32::from_ne_bytes([127, 0, 0, 1]),
+            },
+            sin_zero: [0; 8],
+        };
+        let rc = libc::bind(
+            fd,
+            &addr as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        );
+        assert_eq!(rc, 0, "bind: {}", std::io::Error::last_os_error());
+        assert_eq!(libc::listen(fd, 0), 0);
+        std::net::TcpListener::from_raw_fd(fd)
+    };
+    let addr = listener.local_addr().unwrap();
+    let mut fillers = Vec::new();
+    for _ in 0..8 {
+        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)) {
+            Ok(stream) => fillers.push(stream),
+            Err(_) => return (listener, fillers),
+        }
+    }
+    panic!("the listener's accept queue never filled");
+}
+
+type Workers = Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>;
+
+/// Launch a server whose victim's task connects to `target`, close the
+/// victim from another connection, and wait until its task is dropped.
+/// Returns the runtime and the two client sockets, which stay open.
+fn drop_a_connect_to(
+    target: std::net::SocketAddr,
+    tls: bool,
+) -> (ringline::ShutdownHandle, Workers, [std::net::TcpStream; 2]) {
+    CONNECT_SUBMITTED.store(0, Ordering::SeqCst);
+    VICTIMS_DROPPED.store(0, Ordering::SeqCst);
+    CONNECT_TLS.store(tls, Ordering::SeqCst);
+    ROLE.store(VICTIM, Ordering::SeqCst);
+    *CONNECT_TARGET.lock().unwrap() = Some(target);
+    let mut config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .sq_entries(64)
+        .recv_buffer(16, 1024)
+        .max_connections(16)
+        .send_pool(16, 16384)
+        .blocking_threads(0)
+        .resolver_threads(0)
+        .spawner_threads(0);
+    if tls {
+        config = config.tls_client(tls_client());
+    }
+    let config = config.build().expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<ConnectsInConnection>()
+        .expect("launch");
+    let addr = runtime.bound_addr().expect("bound address");
+    let victim = std::net::TcpStream::connect(addr).expect("connect victim");
+    wait_until("the victim's connect", || {
+        CONNECT_SUBMITTED.load(Ordering::SeqCst) == 1
+    });
+    ROLE.store(CLOSER, Ordering::SeqCst);
+    let closer = std::net::TcpStream::connect(addr).expect("connect closer");
+    wait_until("the victim's task to be dropped", || {
+        VICTIMS_DROPPED.load(Ordering::SeqCst) > 0
+    });
+    (runtime, handles, [victim, closer])
+}
+
+/// Read `stream` until EOF. Returns false if it stays open for 3 s.
+fn sees_eof(mut stream: std::net::TcpStream) -> bool {
+    use std::io::Read;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return true,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+fn stop(runtime: ringline::ShutdownHandle, handles: Workers) {
+    runtime.shutdown();
+    for h in handles {
+        h.join().expect("worker panicked").expect("worker failed");
+    }
+}
+
+/// An outbound connect whose target accepts at once (it has usually
+/// completed before the victim's task is dropped) is closed with the task,
+/// not left open with no owner.
+fn a_completed_connect_is_closed(tls: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind target");
+    let (runtime, handles, clients) = drop_a_connect_to(target.local_addr().unwrap(), tls);
+    let (outbound, _) = target.accept().expect("accept the outbound connect");
+    let closed = sees_eof(outbound);
+    stop(runtime, handles);
+    drop(clients);
+    assert!(
+        closed,
+        "the outbound connection stayed open after its ConnectFuture was dropped"
+    );
+}
+
+#[test]
+fn a_connect_dropped_with_its_connection_is_closed() {
+    a_completed_connect_is_closed(false);
+}
+
+#[test]
+fn a_tls_connect_dropped_with_its_connection_is_closed() {
+    a_completed_connect_is_closed(true);
+}
+
+/// An outbound connect still in flight when the victim's task is dropped is
+/// closed when it completes.
+fn an_in_flight_connect_is_closed(tls: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (target, fillers) = full_listener();
+    let (runtime, handles, clients) = drop_a_connect_to(target.local_addr().unwrap(), tls);
+
+    // Empty the queue; the retransmitted SYN then completes the connect.
+    let filler_addrs: Vec<_> = fillers.iter().map(|f| f.local_addr().unwrap()).collect();
+    target.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let outbound = loop {
+        match target.accept() {
+            Ok((stream, peer)) if !filler_addrs.contains(&peer) => break stream,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "the outbound connect never arrived"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => panic!("accept: {e}"),
+        }
+    };
+    outbound.set_nonblocking(false).unwrap();
+    let closed = sees_eof(outbound);
+    stop(runtime, handles);
+    drop((fillers, clients));
+    assert!(
+        closed,
+        "the outbound connection stayed open after its in-flight ConnectFuture was dropped"
+    );
+}
+
+#[test]
+fn an_in_flight_connect_dropped_with_its_connection_is_closed() {
+    an_in_flight_connect_is_closed(false);
+}
+
+#[test]
+fn an_in_flight_tls_connect_dropped_with_its_connection_is_closed() {
+    an_in_flight_connect_is_closed(true);
 }
