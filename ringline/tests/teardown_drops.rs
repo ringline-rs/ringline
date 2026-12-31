@@ -428,3 +428,104 @@ fn an_in_flight_connect_dropped_with_its_connection_is_closed() {
 fn an_in_flight_tls_connect_dropped_with_its_connection_is_closed() {
     an_in_flight_connect_is_closed(true);
 }
+
+// ── A spawn whose task is dropped ───────────────────────────────────────
+
+#[cfg(has_io_uring)]
+static SPAWNED: AtomicUsize = AtomicUsize::new(0);
+
+/// A victim's task starts a process and holds the `SpawnFuture` without
+/// polling it, so the spawn's result arrives with nothing to take it.
+#[cfg(has_io_uring)]
+struct SpawnsInConnection;
+
+#[cfg(has_io_uring)]
+impl AsyncEventHandler for SpawnsInConnection {
+    fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async move {
+            if ROLE.load(Ordering::SeqCst) == CLOSER {
+                for victim in VICTIM_CONNS.with(|v| std::mem::take(&mut *v.borrow_mut())) {
+                    victim.close();
+                }
+                return;
+            }
+            let _guard = CountDrop;
+            let _spawn = ringline::process::Command::new("true")
+                .spawn()
+                .expect("submit spawn");
+            SPAWNED.fetch_add(1, Ordering::SeqCst);
+            VICTIM_CONNS.with(|v| v.borrow_mut().push(conn));
+            std::future::pending::<()>().await;
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        SpawnsInConnection
+    }
+}
+
+/// How many pidfds this process holds.
+#[cfg(has_io_uring)]
+fn open_pidfds() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .expect("read /proc/self/fd")
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .filter(|target| target.to_string_lossy() == "anon_inode:[pidfd]")
+        .count()
+}
+
+/// A spawn whose task was dropped before its result was taken closes the
+/// child's pidfd. io_uring only: on this line's mio backend a spawn's result
+/// is never delivered.
+#[cfg(has_io_uring)]
+#[test]
+fn a_spawn_dropped_with_its_connection_closes_its_pidfd() {
+    const SPAWNS: usize = 10;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    SPAWNED.store(0, Ordering::SeqCst);
+    VICTIMS_DROPPED.store(0, Ordering::SeqCst);
+    let before = open_pidfds();
+    let config = ConfigBuilder::new()
+        .workers(1)
+        .pin_to_core(false)
+        .sq_entries(64)
+        .recv_buffer(16, 1024)
+        .max_connections(16)
+        .send_pool(16, 16384)
+        .blocking_threads(0)
+        .resolver_threads(0)
+        .spawner_threads(1)
+        .build()
+        .expect("valid config");
+    let (runtime, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<SpawnsInConnection>()
+        .expect("launch");
+    let addr = runtime.bound_addr().unwrap();
+    let mut clients = Vec::new();
+    for i in 0..SPAWNS {
+        ROLE.store(VICTIM, Ordering::SeqCst);
+        let victim = std::net::TcpStream::connect(addr).expect("connect victim");
+        wait_until("the victim's spawn", || SPAWNED.load(Ordering::SeqCst) > i);
+        ROLE.store(CLOSER, Ordering::SeqCst);
+        let closer = std::net::TcpStream::connect(addr).expect("connect closer");
+        wait_until("the victim's task to be dropped", || {
+            VICTIMS_DROPPED.load(Ordering::SeqCst) > i
+        });
+        clients.push((victim, closer));
+    }
+    // Let the spawns' results arrive and the event loop release them.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while open_pidfds() > before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let leaked = open_pidfds().saturating_sub(before);
+    runtime.shutdown();
+    for h in handles {
+        h.join().expect("worker panicked").expect("worker failed");
+    }
+    drop(clients);
+    assert_eq!(
+        leaked, 0,
+        "spawns dropped with their connections kept their pidfds"
+    );
+}
