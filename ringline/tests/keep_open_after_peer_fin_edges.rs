@@ -44,7 +44,8 @@ static OUT: AtomicU8 = AtomicU8::new(0);
 /// No outbound connection.
 const OUT_NONE: u8 = 0;
 /// `connect` to `TARGET`, record the outcome in `RESULT`, return without
-/// closing.
+/// closing. (Any value but `OUT_NONE` and `OUT_TLS` does this.)
+#[cfg(has_io_uring)]
 const OUT_PLAIN: u8 = 1;
 /// `connect_tls` to `TARGET`, record the outcome in `RESULT`, return without
 /// closing.
