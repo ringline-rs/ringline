@@ -444,6 +444,8 @@ pub(crate) enum Orphan {
         conn_index: u32,
         generation: u32,
     },
+    /// A `Child::wait` future's `pidfd_waiters` and `pidfd_results` entries.
+    Wait { owner: usize, seq: u32 },
 }
 
 thread_local! {
@@ -496,6 +498,11 @@ pub(crate) fn release_orphans(driver: &mut crate::backend::Driver, executor: &mu
             } => {
                 if owner == worker {
                     io::release_connect(driver, executor, conn_index, generation);
+                }
+            }
+            Orphan::Wait { owner, seq } => {
+                if owner == worker {
+                    executor.release_wait(seq);
                 }
             }
         }
@@ -873,10 +880,19 @@ impl Executor {
     /// Wake a task waiting for pidfd poll completion (child process exit).
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub(crate) fn wake_pidfd(&mut self, seq: u32, result: i32) {
-        self.pidfd_results.insert(seq, result);
+        // The waiter is registered from `Child::wait` until its completion
+        // arrives or the future is released; with none, nothing will take
+        // the result.
         if let Some(task_id) = self.pidfd_waiters.remove(&seq) {
+            self.pidfd_results.insert(seq, result);
             self.wake_task(task_id);
         }
+    }
+
+    /// Remove a dropped `Child::wait` future's waiter and result.
+    pub(crate) fn release_wait(&mut self, seq: u32) {
+        self.pidfd_waiters.remove(&seq);
+        self.pidfd_results.remove(&seq);
     }
 
     /// Deliver a blocking response and wake the waiting task.

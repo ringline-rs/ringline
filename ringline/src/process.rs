@@ -70,7 +70,11 @@ impl Child {
             driver
                 .ring
                 .submit_poll_add(self.pidfd, libc::POLLIN as u32, ud.raw())?;
-            Ok(WaitFuture { seq, pid: self.pid })
+            Ok(WaitFuture {
+                seq,
+                pid: self.pid,
+                owner: crate::runtime::io::timer_pool_id(executor),
+            })
         })
     }
 
@@ -107,16 +111,28 @@ impl Drop for Child {
 pub struct WaitFuture {
     seq: u32,
     pid: u32,
+    /// The worker whose executor holds `seq` (`timer_pool_id`).
+    owner: usize,
 }
 
 impl Drop for WaitFuture {
     fn drop(&mut self) {
-        // Deregister so an abandoned wait (select/timeout loser) doesn't
-        // leave a stale waiter/result entry behind forever.
-        let _ = try_with_state(|_driver, executor| {
-            executor.pidfd_waiters.remove(&self.seq);
-            executor.pidfd_results.remove(&self.seq);
+        // Deregister so an abandoned wait (select/timeout loser) leaves no
+        // waiter or result entry; a completion after this finds no waiter
+        // and is not stored. Only the owning worker's executor holds the
+        // entries: dropped elsewhere (the future is `Send`), they stay.
+        let released = try_with_state(|_driver, executor| {
+            if crate::runtime::io::timer_pool_id(executor) == self.owner {
+                executor.release_wait(self.seq);
+            }
         });
+        // Outside a task poll (a connection's task dropped at teardown).
+        if released.is_none() {
+            crate::runtime::defer_release(crate::runtime::Orphan::Wait {
+                owner: self.owner,
+                seq: self.seq,
+            });
+        }
     }
 }
 

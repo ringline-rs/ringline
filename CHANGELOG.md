@@ -293,6 +293,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   in a task poll) now closes a connection that has connected, and on both
   backends a connect that completes with no future waiting is closed.
   Backport of the connect part of #578.
+- `ringline` (io_uring): a `Child::wait` future dropped with its
+  connection's task leaves no waiter behind, and an exit completion that
+  arrives with no waiter is no longer stored. The task is dropped at
+  connection teardown, outside any task poll, where the future removed
+  nothing; when the child exited, its result was stored with no future to
+  take it and stayed for the worker's lifetime. Backport of the wait part
+  of #578.
 - A stopped runtime's acceptor no longer takes a connection meant for a
   socket opened after the shutdown. `ShutdownHandle::shutdown` closed the
   listening descriptor while the acceptor thread could still use its number;
