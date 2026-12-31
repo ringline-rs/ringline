@@ -203,6 +203,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
             }
 
+            // Wake for the earliest TLS handshake deadline, if any.
+            self.arm_handshake_timer();
+
             // The blocking wait itself is always performed; only the timing
             // around it is gated on `loop_diag`.
             let wait_start = if loop_diag {
@@ -325,6 +328,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // Check close_notify deadlines — force-close connections where
             // close_notify was sent but the close CQE never arrived.
             self.check_close_notify_deadlines();
+            self.check_handshake_deadlines();
 
             // Drain waker-based ready queue (from wakers fired during poll).
             self.executor.collect_wakeups();
@@ -1075,6 +1079,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             OpTag::Cancel => {}
             OpTag::TickTimeout => {
                 self.driver.tick_timeout_armed = false;
+            }
+            OpTag::HandshakeTimeout => {
+                let id = ud.payload();
+                self.driver.handshake_timers.retain(|&(t, _, _)| t != id);
             }
             OpTag::Timer => self.handle_timer(ud, result),
             OpTag::RecvMsgUdp => self.handle_recv_msg_udp(ud, result, flags),
@@ -4702,6 +4710,97 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             .submit_and_wait(cqes.len() as u32)
             .expect("submit_and_wait failed");
         self.drain_completions();
+    }
+
+    /// Make sure a `HandshakeTimeout` is in flight that fires no later than
+    /// the earliest TLS handshake deadline, so a worker blocked in
+    /// `submit_and_wait` wakes for it (a timer whose handshake has completed
+    /// since still wakes it once).
+    /// One map lookup when a suitable timer is already armed.
+    fn arm_handshake_timer(&mut self) {
+        let Some(next) = self
+            .driver
+            .tls_table
+            .as_ref()
+            .and_then(|t| t.next_handshake_deadline())
+        else {
+            return;
+        };
+        // Compared with the deadline each timer was armed *for*, not the
+        // instant it fires (a millisecond later): comparing with the latter
+        // never matched, and a new timeout went in on every loop pass.
+        if self
+            .driver
+            .handshake_timers
+            .iter()
+            .any(|&(_, armed_for, _)| armed_for <= next)
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        // A millisecond late rather than a fraction early: an early wake
+        // finds nothing expired and arms again.
+        let wait = next.saturating_duration_since(now) + std::time::Duration::from_millis(1);
+        let ts = Box::new(
+            io_uring::types::Timespec::new()
+                .sec(wait.as_secs())
+                .nsec(wait.subsec_nanos()),
+        );
+        let id = self.driver.next_handshake_timer_id;
+        self.driver.next_handshake_timer_id = id.wrapping_add(1);
+        let ud = UserData::encode(OpTag::HandshakeTimeout, 0, id);
+        // SQ full: armed again before the next wait.
+        if self
+            .driver
+            .ring
+            .submit_timeout(&*ts as *const _, ud)
+            .is_ok()
+        {
+            self.driver.handshake_timers.push((id, next, ts));
+        }
+    }
+
+    /// Close every connection whose TLS handshake is past its deadline,
+    /// failing an outbound one's connect with `TimedOut`. The deadlines are
+    /// ordered, so with none expired this is one map lookup.
+    fn check_handshake_deadlines(&mut self) {
+        let now = std::time::Instant::now();
+        while let Some(conn_index) = self
+            .driver
+            .tls_table
+            .as_mut()
+            .and_then(|t| t.pop_expired_handshake(now))
+        {
+            let Some(conn) = self.driver.connections.get(conn_index) else {
+                continue;
+            };
+            if conn.established {
+                continue;
+            }
+            if matches!(conn.recv_mode, RecvMode::Connecting) {
+                // As `handle_timeout`: the TCP connect itself is still in
+                // flight.
+                let connect_ud = UserData::encode(OpTag::Connect, conn_index, 0);
+                let _ = self
+                    .driver
+                    .ring
+                    .submit_async_cancel(connect_ud.raw(), conn_index);
+            }
+            let err = io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out");
+            self.executor.wake_connect(conn_index, Err(err));
+            // Bytes that arrive before the Close completes must not complete
+            // the handshake and run `on_accept` on a closing connection.
+            if let Some(ref mut tls_table) = self.driver.tls_table {
+                tls_table.remove(conn_index);
+            }
+            self.driver.close_connection(conn_index);
+            if !self.close_submitted(conn_index) {
+                // Handshake output the peer has not made room for. Drop it: a
+                // peer that never reads would otherwise hold the slot.
+                let _ = self.driver.ring.submit_cancel_all(conn_index);
+                self.driver.force_finalize_close(conn_index);
+            }
+        }
     }
 
     /// Check close_notify deadlines on the armed set. If a connection
@@ -11909,6 +12008,50 @@ mod tests {
             !el.driver.tick_timeout_armed,
             "tick_timeout_armed not cleared"
         );
+    }
+
+    // ── TLS handshake timer ────────────────────────────────────────
+
+    /// One `HandshakeTimeout` in flight covers the earliest deadline: arming
+    /// again on later loop passes adds none, an earlier deadline adds one,
+    /// and the timer's CQE retires it.
+    #[test]
+    fn handshake_timer_is_armed_once_per_earliest_deadline() {
+        let mut el = make_test_loop();
+        let max = el.driver.connections.max_slots();
+        let mut table = crate::tls::TlsTable::new(max, None, None);
+        let now = std::time::Instant::now();
+        table.arm_handshake_deadline_for_test(0, now + std::time::Duration::from_secs(60));
+        el.driver.tls_table = Some(table);
+
+        for _ in 0..100 {
+            el.arm_handshake_timer();
+        }
+        assert_eq!(el.driver.handshake_timers.len(), 1);
+
+        // A later deadline is covered by the timer already in flight.
+        el.driver
+            .tls_table
+            .as_mut()
+            .unwrap()
+            .arm_handshake_deadline_for_test(1, now + std::time::Duration::from_secs(90));
+        el.arm_handshake_timer();
+        assert_eq!(el.driver.handshake_timers.len(), 1);
+
+        // An earlier one needs its own.
+        el.driver
+            .tls_table
+            .as_mut()
+            .unwrap()
+            .arm_handshake_deadline_for_test(2, now + std::time::Duration::from_secs(5));
+        el.arm_handshake_timer();
+        el.arm_handshake_timer();
+        assert_eq!(el.driver.handshake_timers.len(), 2);
+
+        let id = el.driver.handshake_timers[0].0;
+        let ud = UserData::encode(OpTag::HandshakeTimeout, 0, id);
+        el.test_dispatch_cqe(ud.raw(), -62, 0);
+        assert_eq!(el.driver.handshake_timers.len(), 1);
     }
 
     // ── UDP send error metric test ─────────────────────────────────

@@ -640,6 +640,19 @@ impl Ring {
         Ok(())
     }
 
+    /// Submit an async cancel of every request on a connection's fixed file.
+    pub fn submit_cancel_all(&mut self, conn_index: u32) -> io::Result<()> {
+        let ud = UserData::encode(OpTag::Cancel, conn_index, 0);
+        let target = io_uring::types::CancelBuilder::fd(Fixed(conn_index)).all();
+        let entry = opcode::AsyncCancel2::new(target)
+            .build()
+            .user_data(ud.raw());
+        unsafe {
+            self.push_sqe(&entry)?;
+        }
+        Ok(())
+    }
+
     /// Submit a shutdown(SHUT_WR) for a connection.
     pub fn submit_shutdown(&mut self, conn_index: u32, generation: u32) -> io::Result<()> {
         // The generation rides in the payload so the completion can reject a

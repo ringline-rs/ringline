@@ -481,7 +481,9 @@ pub fn connect_unix(path: impl AsRef<std::path::Path>) -> io::Result<ConnectFutu
 /// `server_name` is the SNI hostname for the TLS handshake.
 ///
 /// Returns a [`ConnectFuture`] that resolves with a [`ConnCtx`] for the new connection
-/// once both the TCP and TLS handshakes complete.
+/// once both the TCP and TLS handshakes complete. If they have not completed
+/// 60 s after this call, it resolves with `ErrorKind::TimedOut` and the
+/// connection is closed.
 ///
 /// # Panics
 ///
@@ -507,6 +509,10 @@ pub fn connect_tls(addr: SocketAddr, server_name: &str) -> io::Result<ConnectFut
 /// Free-function equivalent of [`ConnCtx::connect_tls_with_timeout()`].
 ///
 /// `server_name` is the SNI hostname for the TLS handshake.
+///
+/// `timeout_ms` bounds the TLS handshake as well as the TCP connect: the
+/// connect fails with `ErrorKind::TimedOut` if both have not completed within
+/// it, or within 60 s, whichever is shorter.
 ///
 /// # Panics
 ///
@@ -1878,6 +1884,9 @@ impl ConnCtx {
     }
 
     /// Initiate an outbound TLS connection and await the result.
+    ///
+    /// Fails with `ErrorKind::TimedOut` if the TCP connect and TLS handshake
+    /// have not completed 60 s after this call.
     pub fn connect_tls(&self, addr: SocketAddr, server_name: &str) -> io::Result<ConnectFuture> {
         with_state(|driver, executor| {
             let mut ctx = driver.make_ctx();
@@ -1895,6 +1904,9 @@ impl ConnCtx {
     }
 
     /// Initiate an outbound TLS connection with a timeout and await the result.
+    ///
+    /// `timeout_ms` bounds the TLS handshake as well as the TCP connect; the
+    /// 60 s handshake limit still applies if it is longer.
     pub fn connect_tls_with_timeout(
         &self,
         addr: SocketAddr,

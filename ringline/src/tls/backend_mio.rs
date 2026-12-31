@@ -36,7 +36,23 @@ use super::{PlaintextSink, unbuffered};
 ///
 /// The output is queued whatever the outcome: an alert generated on the way to
 /// a fatal error still has to reach the peer.
+///
+/// A handshake that completes here loses its handshake deadline.
 pub fn feed_tls_recv_mio(
+    tls_table: &mut TlsTable,
+    accumulators: &mut AccumulatorTable,
+    pending: &mut std::collections::VecDeque<PendingSend>,
+    conn_index: u32,
+    ciphertext: &[u8],
+) -> TlsRecvResult {
+    let result = feed_engine(tls_table, accumulators, pending, conn_index, ciphertext);
+    if matches!(result, TlsRecvResult::HandshakeJustCompleted) {
+        tls_table.handshake_completed(conn_index);
+    }
+    result
+}
+
+fn feed_engine(
     tls_table: &mut TlsTable,
     accumulators: &mut AccumulatorTable,
     pending: &mut std::collections::VecDeque<PendingSend>,

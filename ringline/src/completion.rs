@@ -108,6 +108,10 @@ pub enum OpTag {
     /// sink completed without POLLOUT. Payload = the connection generation
     /// at submit time, as `ForwardWritePollOut`.
     ForwardWriteRetry = 36,
+    /// Timeout that wakes the worker for the earliest TLS handshake deadline
+    /// (`TlsTable::next_handshake_deadline`). Payload = timer id in
+    /// `Driver::handshake_timers`.
+    HandshakeTimeout = 37,
 }
 
 impl OpTag {
@@ -150,6 +154,7 @@ impl OpTag {
             34 => Some(OpTag::SendMsgCoalescedRetry),
             35 => Some(OpTag::SendRecvBufsCoalescedRetry),
             36 => Some(OpTag::ForwardWriteRetry),
+            37 => Some(OpTag::HandshakeTimeout),
             _ => None,
         }
     }
