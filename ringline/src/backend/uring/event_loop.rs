@@ -1417,7 +1417,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         // flushing TLS output, the records it could not hold
                         // are dropped and the stream has a gap; after a
                         // rustls error, its fatal alert (queued above) is the
-                        // last record the peer accepts. (On an accumulator
+                        // last record the peer accepts. (rustls refuses to
+                        // seal after that error by itself, and on an
+                        // established connection it only produces output
+                        // while reading for such an alert, a KeyUpdate reply
+                        // waiting for its next write; the flag does not rely
+                        // on either.) (On an accumulator
                         // overflow the peer is being cut off; no reply is
                         // owed.) The queue is kept so
                         // that what was sealed before (and the alert) still

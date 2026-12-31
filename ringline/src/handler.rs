@@ -600,20 +600,23 @@ impl<'a> DriverCtx<'a> {
             // the per-connection send queue so it serializes behind any
             // in-flight sends (the linked-SQE variant is only sound when
             // the Close SQE immediately follows in the same push).
-            // After a failed send the stream has a gap; a close_notify
-            // sealed now would reach the peer as a record out of sequence.
-            if !self.tls_table.is_null() && !self.send_queues[conn.index as usize].send_failed {
+            if !self.tls_table.is_null() {
                 let tls_table = unsafe { &mut *self.tls_table };
                 if tls_table.has(conn.index) {
-                    let mut sends = Vec::new();
-                    tls_table.send_close_notify_queued(
-                        conn.index,
-                        conn.generation,
-                        self.send_copy_pool,
-                        &mut sends,
-                    );
-                    if !sends.is_empty() {
-                        self.queue_built_sends(conn.index, sends);
+                    // After a failed send the stream has a gap; a close_notify
+                    // sealed now would reach the peer as a record out of
+                    // sequence. The deadline below is armed either way.
+                    if !self.send_queues[conn.index as usize].send_failed {
+                        let mut sends = Vec::new();
+                        tls_table.send_close_notify_queued(
+                            conn.index,
+                            conn.generation,
+                            self.send_copy_pool,
+                            &mut sends,
+                        );
+                        if !sends.is_empty() {
+                            self.queue_built_sends(conn.index, sends);
+                        }
                     }
                     // Arm the close_notify deadline so the event loop
                     // force-closes if the deferred Close never fires (peer
