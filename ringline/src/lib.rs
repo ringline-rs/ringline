@@ -170,7 +170,6 @@ pub(crate) mod region_registry;
 pub(crate) mod resolver;
 pub(crate) mod runtime;
 pub(crate) mod spawner;
-pub(crate) mod stalldiag;
 #[cfg_attr(not(has_io_uring), allow(dead_code))]
 pub(crate) mod tls;
 pub mod topology;

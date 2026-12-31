@@ -234,13 +234,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // flowing while a task is runnable — otherwise a task that stays
             // runnable without queueing SQEs (so `flush()` takes its empty-SQ
             // shortcut) starves the whole worker of completions.
-            crate::stalldiag::wait_begin();
             if self.executor.ready_queue.is_empty() {
                 self.driver.ring.submit_and_wait(1)?;
             } else {
                 self.driver.ring.submit_and_get_events()?;
             }
-            crate::stalldiag::wait_end();
             let mut wait_ns: u64 = 0;
             if let Some(start) = wait_start {
                 wait_ns = start.elapsed().as_nanos() as u64;
@@ -1036,14 +1034,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     fn dispatch_cqe(&mut self, user_data_raw: u64, result: i32, flags: u32) {
         metrics::RING.increment(metrics::ring::CQE_PROCESSED);
         let ud = UserData(user_data_raw);
-        if crate::stalldiag::enabled()
-            && !matches!(ud.tag(), Some(OpTag::RecvMulti) | Some(OpTag::TickTimeout))
-        {
-            crate::stalldiag::ev(
-                ud.conn_index(),
-                &format!("CQE {:?} res={} flags={:#x} pl={}", ud.tag(), result, flags, ud.payload()),
-            );
-        }
         let tag = match ud.tag() {
             Some(t) => t,
             None => {
@@ -1122,22 +1112,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     fn handle_recv_multi(&mut self, ud: UserData, result: i32, flags: u32) {
         let conn_index = ud.conn_index();
         let has_more = cqueue::more(flags);
-        if crate::stalldiag::enabled() {
-            crate::stalldiag::rx(
-                conn_index,
-                &format!(
-                    "RECV_CQE res={} more={} bid={:?} gen_ok={} free={} waiter={} pend={} acc_empty={}",
-                    result,
-                    has_more,
-                    cqueue::buffer_select(flags),
-                    self.driver.connections.generation(conn_index) == ud.payload(),
-                    self.driver.provided_bufs.free(),
-                    self.executor.recv_waiters[conn_index as usize],
-                    self.driver.pending_recv_bufs[conn_index as usize].is_some(),
-                    self.driver.accumulators.is_empty(conn_index),
-                ),
-            );
-        }
 
         // Identity check, before anything touches connection state. The slot
         // must still be occupied AND by the same connection this recv was armed
@@ -1231,7 +1205,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // completed with ENOBUFS again while data was pending and
                 // the ring was empty — submit_and_wait(1) never blocked and
                 // the worker spun at 100% CPU until a task freed a bid.
-                crate::stalldiag::ev(conn_index, "ENOBUFS");
                 if !has_more && !self.driver.recv_starved.contains(&conn_index) {
                     self.driver.recv_starved.push(conn_index);
                     self.driver.recv_park_count += 1;
@@ -1638,7 +1611,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 self.executor.wake_recv(conn_index);
                 self.driver.close_connection(conn_index);
             } else if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-                crate::stalldiag::ev(conn_index, "REARM_RECV");
                 cs.recv_multishot_armed = true;
             }
         }
@@ -1879,11 +1851,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 if let Some(cs) = self.driver.connections.get_mut(conn_index) {
                     cs.peer_addr = Some(crate::connection::PeerAddr::Tcp(peer_addr));
                 }
-                crate::stalldiag::accepted(
-                    conn_index,
-                    std::os::fd::AsRawFd::as_raw_fd(&fd),
-                    peer_addr.port(),
-                );
 
                 if self
                     .driver
@@ -2739,12 +2706,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             .submit_multishot_recv(conn_index, generation)
             .is_err()
         {
-            crate::stalldiag::ev(conn_index, "ARM_RECV failed");
             metrics::RING.increment(metrics::ring::RECV_ARM_FAILURES);
             self.executor.wake_recv(conn_index);
             self.driver.close_connection(conn_index);
         } else if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-            crate::stalldiag::ev(conn_index, "ARM_RECV");
             cs.recv_multishot_armed = true;
         }
     }
@@ -2796,12 +2761,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             .submit_multishot_recv(conn_index, generation)
             .is_err()
         {
-            crate::stalldiag::ev(conn_index, "ARM_RECV failed");
             metrics::RING.increment(metrics::ring::RECV_ARM_FAILURES);
             self.executor.wake_recv(conn_index);
             self.driver.close_connection(conn_index);
         } else if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-            crate::stalldiag::ev(conn_index, "ARM_RECV");
             cs.recv_multishot_armed = true;
         }
     }
@@ -4231,12 +4194,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             .submit_multishot_recv(conn_index, generation)
             .is_err()
         {
-            crate::stalldiag::ev(conn_index, "ARM_RECV failed");
             metrics::RING.increment(metrics::ring::RECV_ARM_FAILURES);
             self.executor.wake_recv(conn_index);
             self.driver.close_connection(conn_index);
         } else if let Some(cs) = self.driver.connections.get_mut(conn_index) {
-            crate::stalldiag::ev(conn_index, "ARM_RECV");
             cs.recv_multishot_armed = true;
         }
     }
