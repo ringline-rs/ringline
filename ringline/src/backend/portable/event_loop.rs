@@ -7017,6 +7017,51 @@ mod tests {
         pump_until(&mut el, |el| el.driver.recv_slots[slot as usize].is_none());
     }
 
+    /// A TLS connection closed with its `Recv` in flight, whose slot a new
+    /// connection takes before the receive completes: the completion carries
+    /// the closed connection's generation, so it is not taken for the new
+    /// occupant's, and it ends the closed connection's `CloseDrain`, which
+    /// was waiting on it, without the drain's deadline.
+    #[test]
+    fn a_recv_completing_after_its_slot_is_reused_ends_the_old_close_drain() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn_with(&mut el.driver, true);
+        let old_generation = el.driver.connections.generation(conn_index);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        let RecvArm::Recv { slot } = el.driver.backend_conns[conn_index as usize].arm else {
+            panic!("no Recv armed");
+        };
+        el.driver.close_connection_graceful(conn_index);
+        el.drain_pending_closes();
+        pump_until(&mut el, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
+        el.drain_pending_closes();
+        assert!(!el.driver.pending_closes.contains(&conn_index));
+        assert!(
+            el.driver.close_drains.len() == 1 && el.driver.close_drains.first().unwrap().waiting,
+            "the close's drain waits on the receive"
+        );
+        let (reused, _c2) = attach_backend_conn(&mut el.driver);
+        assert_eq!(reused, conn_index, "the new connection takes the slot");
+        assert_ne!(el.driver.connections.generation(reused), old_generation);
+        // The receive in flight reads these bytes and completes.
+        std::io::Write::write_all(&mut client, b"x").expect("peer write");
+        pump_until(&mut el, |el| el.driver.recv_slots[slot as usize].is_none());
+        assert!(
+            el.driver.close_drains.is_empty(),
+            "the receive's completion did not end the old connection's drain"
+        );
+        assert!(
+            el.driver.connections.get(reused).is_some_and(|c| {
+                matches!(c.lifecycle, Lifecycle::Open) && matches!(c.read, ReadHalf::Open)
+            }),
+            "the completion touched the new connection"
+        );
+    }
+
     /// The client end of an already-handshaked TLS session whose server end
     /// is installed on a connection.
     enum TlsPeer {
