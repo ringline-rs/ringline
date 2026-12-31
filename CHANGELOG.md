@@ -276,6 +276,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   other than the one that armed it, such as a later runtime's worker, no
   longer touches that worker's timer slot of the same index. Polled there,
   it could resolve early on that worker's timer; it now stays pending.
+- `ringline`: a `oneshot::Sender`, the last `mpsc::Sender`, an
+  `mpsc::Receiver` or an `mpsc` `SendFuture` dropped with its connection's
+  task wakes the task on the other end. The task is dropped at connection
+  teardown, outside any task poll, where the wake was lost: the other side
+  stayed parked until something else polled it (a receiver behind a 5 s
+  `timeout` saw the closed channel only when the timeout fired), or for
+  ever. The wake now goes on the worker's ready queue. Backport of the
+  channel part of #578.
 - A stopped runtime's acceptor no longer takes a connection meant for a
   socket opened after the shutdown. `ShutdownHandle::shutdown` closed the
   listening descriptor while the acceptor thread could still use its number;
