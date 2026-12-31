@@ -1146,10 +1146,21 @@ impl RuntimeShutdown {
     /// Start the reaper thread if it has not been started, or tell the running
     /// one that the set of sockets it polls has changed. Nothing once the
     /// runtime is shutting down, since the shutdown takes every socket out of
-    /// the listening state.
+    /// the listening state, or while there is no merged listener (the
+    /// portable driver, or a launch that has not added its listeners yet;
+    /// `reapply_exits` calls this again once it has).
     #[cfg(target_os = "linux")]
     fn start_reaper(self: &Arc<Self>) {
         if self.flag.load(Ordering::Acquire) {
+            return;
+        }
+        let any_merged = self
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(_, merged)| *merged);
+        if !any_merged {
             return;
         }
         let mut started = self
@@ -1272,8 +1283,9 @@ impl RuntimeShutdown {
         }
     }
 
-    /// Apply earlier worker exits to listeners added since.
-    fn reapply_exits(&self) {
+    /// Apply earlier worker exits to listeners added since, and start the
+    /// reaper for a worker whose drain ended before they were added.
+    fn reapply_exits(self: &Arc<Self>) {
         #[cfg(target_os = "linux")]
         {
             let exited = self
@@ -1283,6 +1295,14 @@ impl RuntimeShutdown {
                 .clone();
             for worker in exited {
                 self.steer_away_from(worker);
+            }
+            if !self
+                .drained
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            {
+                self.start_reaper();
             }
         }
     }
@@ -4250,8 +4270,8 @@ mod worker_exit_tests {
         assert!(results.iter().all(|r| *r == Echoed::Yes), "{results:?}");
     }
 
-    /// What is queued on a stopped worker's merged socket closes, both when it
-    /// leaves the rotation and after its drain.
+    /// What is queued on a stopped worker's merged socket closes, when it
+    /// leaves the rotation, after its drain, and later (RINGLINE-214).
     #[cfg(target_os = "linux")]
     #[test]
     fn a_stopped_worker_closes_what_is_queued_on_its_socket() {
@@ -4284,6 +4304,12 @@ mod worker_exit_tests {
         let mut after_drain = TcpStream::connect(addr).unwrap();
         shutdown.worker_drained(1);
         assert_eq!(echo(&mut after_drain), Echoed::Closed);
+
+        // The reaper closes what reaches the socket from then on.
+        let mut later = TcpStream::connect(addr).unwrap();
+        assert_eq!(echo(&mut later), Echoed::Closed);
+        // Ends and joins the reaper.
+        shutdown.shutdown();
     }
 
     /// A worker that exited before the listener was added is steered around,
@@ -4302,13 +4328,15 @@ mod worker_exit_tests {
             assert_eq!(unsafe { libc::listen(fd, 128) }, 0);
         }
         let sockets = super::ListenerSockets::new(vec![first, second]);
-        let shutdown = super::RuntimeShutdown::new(
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            crate::listen_gate::ListenGates::new(0, 128),
-            Arc::from(Vec::new()),
-            2,
-        )
-        .unwrap();
+        let shutdown = Arc::new(
+            super::RuntimeShutdown::new(
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                crate::listen_gate::ListenGates::new(0, 128),
+                Arc::from(Vec::new()),
+                2,
+            )
+            .unwrap(),
+        );
         let accepting = (0..2)
             .map(|_| std::sync::atomic::AtomicBool::new(true))
             .collect();
