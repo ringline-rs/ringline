@@ -32,7 +32,9 @@ Per run (ops = ops_per_sec x the window in question):
              life (ops = bytes received / message size)
 
 Per cell: per arm the median [min, max] (n) over runs; portable - uring and
-uring2 - uring (the floor) paired by round, median [min, max] over rounds.
+uring2 - uring (the floor) paired by round, median [min, max] over rounds;
+and the difference of the arms' medians, (median portable / median uring - 1)
+in %, beside the same for uring2 (dom).
 """
 
 import csv
@@ -289,8 +291,9 @@ def main(argv):
                 diffs[other] = summ(d) if d else None
             rows.append((k, {a: summ(v) for a, v in arm_v.items()}, diffs))
         out("\n## %s\n\n" % cell)
-        out("| metric | uring | uring2 | portable | portable - uring | uring2 - uring (floor) | outside floor |\n")
-        out("|---|---|---|---|---|---|---|\n")
+        out("| metric | uring | uring2 | portable | portable - uring | uring2 - uring (floor) | outside floor "
+            "| dom portable % | dom uring2 % |\n")
+        out("|---|---|---|---|---|---|---|---|---|\n")
         jc = {}
         for k, s, d in rows:
             def f(x):
@@ -299,10 +302,13 @@ def main(argv):
             outside = ""
             if p and fl:
                 outside = "yes" if (p[0] > fl[2] or p[0] < fl[1]) else "no"
-            out("| %s | %s | %s | %s | %s | %s | %s |\n" % (
+            dom = {o: (100.0 * (s[o][0] / s["uring"][0] - 1) if s["uring"][0] else None)
+                   for o in ("portable", "uring2")}
+            out("| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n" % (
                 k, f(s["uring"]), f(s["uring2"]), f(s["portable"]),
-                f(p) if p else "", f(fl) if fl else "", outside))
-            jc[k] = {"arms": s, "portable_minus_uring": p, "floor": fl}
+                f(p) if p else "", f(fl) if fl else "", outside,
+                *("%+.2f" % dom[o] if dom[o] is not None else "" for o in ("portable", "uring2"))))
+            jc[k] = {"arms": s, "portable_minus_uring": p, "floor": fl, "dom_pct": dom}
         js[cell] = jc
     if jout:
         json.dump(js, open(jout, "w"), indent=1)

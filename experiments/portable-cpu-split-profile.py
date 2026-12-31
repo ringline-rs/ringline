@@ -9,7 +9,17 @@ user-mode rows times the median of the arm's hwc u_ins (instructions) or
 u_cyc (cycles) per op in that cell; kernel rows ([k]) the same with k_ins and
 k_cyc. The medians come from portable-cpu-split-analyze.py's per_run, so the
 same runs are dropped. The rows perf prints below 0.01% are not in the file;
-their share is listed per run as `unprinted` and falls in the remainder.
+their share is listed per run as `unprinted`. Because each row is a share of
+the printed rows, the unprinted rows are spread over the printed ones in
+proportion and are not in the remainder.
+
+Each run's samples are also converted to per-op figures without scaling:
+the event count perf reports times the row's share, divided by the run's
+ops/s times the sample duration in its perf header (<n>-rec.header.txt).
+The unscaled sum of the user (kernel) rows is printed beside the hwc median,
+with a WARNING where they differ by more than 10%: a scaled row then carries
+a share of the counter total, not a sampled count, and should be read as such.
+Per function and per role both the scaled and the unscaled P - D are printed.
 
 Rows are grouped by thread class (worker: rl-work-*; server: other
 bench-server threads; ksoftirqd; idle: swapper, i.e. interrupts taken in the
@@ -18,8 +28,12 @@ among an arm's rec runs. A function's portable - uring difference is claimed
 only if it has the same sign in every round and its median exceeds the
 largest |uring2 - uring| of the same function over the rounds. Per cell and
 metric: the hwc gap (median paired portable - uring of the hwc totals), the
-sum of claimed differences, and the remainder (gap - claimed). Roles are a
-keyword guess on the symbol name, for grouping only.
+claimed sum (per round, the sum of the claimed rows' portable - uring; then
+the median over rounds), and the remainder (gap - claimed sum).
+
+Roles: user-mode ringline driver symbols are matched first by DRIVER_ROLES,
+which define the roles the write-up uses (send, completion, loop, clock); the
+rest fall to the keyword list ROLES, a guess for grouping only.
 """
 
 import importlib.util
@@ -67,7 +81,44 @@ ROLES = [
 ]
 
 
-def role(sym):
+# Driver roles, matched case-sensitively on the demangled symbol before ROLES.
+# Each pattern names the functions of both drivers that do the same job.
+DRIVER_ROLES = [
+    # The clock reads, wherever they are called from.
+    ("clock", r"clock_gettime|std::time::Instant>::now|Timespec>::now"),
+    # CQE handling and op bookkeeping between the ring and the driver: P's
+    # UringBackend op table and CQE translation, D's dispatch and engine.
+    ("completion", r"handle_completion|on_op_cqe|dispatch_cqe|drain_completions"
+                   r"|UringBackend>::(reap|new_op|push_op|finish|flush_overflow|run_backstop|publish_push_retries)"
+                   r"|UringBackend as ringline::backend::completion_backend::CompletionBackend>::submit"
+                   r"|UringEngine as ringline::backend::uring::engine::Engine>::(push|flush|reap)"
+                   r"|sqe::Sqe>::encode"),
+    # The send path: building, queueing, submitting and completing sends,
+    # and the forward of a received buffer.
+    ("send", r"SendBuilder|submit_sends|complete_send|PendingSend|forward_recv_buf|forward_to_conn"
+             r"|settle_entr|settle_slab|submit_coalesced_run|InFlightSendSlab|send_completion::"
+             r"|SendCopyPool|submit_next_queued|send_inner|>::handle_send|drain_send_completions"
+             r"|submit_dirty_sends|sends_outstanding|note_sends_waited|start_send|submit_send"
+             r"|keep_send_vecs|finish_zc_slab|GuardBox|attach_send_id|register_send|cancel_send"
+             r"|SendCompletion as"),
+    # The event loop: the run and wait functions, per-iteration housekeeping,
+    # task polling and wakeup collection, and arming receives and hangups.
+    ("loop", r"AsyncEventLoop<.*>>::(run|wait_for_io|poll_ready_tasks|recheck_hangups|finalize_closes"
+             r"|arm_deferred_recvs|report_drop_panics|arm_merged_accepts|wake_writable|send_released_fsyncs)$"
+             r"|arm_hangups|next_deadline|next_close_deadline|next_close_drain_deadline|next_udp_retry"
+             r"|next_connect_retry|>::arm_recv|collect_wakeups|take_drop_panics|fire_expired_timers"
+             r"|drain_ready_queue|READY_QUEUE|WorkerWakes|submit_and_wait"
+             r"|CompletionBackend>::wait$|TaskSlab>::(take_ready|park)|return_udp_buffers|retry_disk_pushes"
+             r"|push_retries_pending|after_push_retries|rearm_delayed_udp|ConnectRetries>::pop_due"
+             r"|ConnectDeadlines>::pop_expired|drain_region_control"),
+]
+
+
+def role(sym, mode="u"):
+    if mode == "u":
+        for name, pat in DRIVER_ROLES:
+            if re.search(pat, sym):
+                return name
     s = sym.lower()
     for name, pat in ROLES:
         if re.search(pat, s):
@@ -94,8 +145,10 @@ def demangle(names):
 
 
 def parse_sym(path):
-    """{event: (rows, printed_pct)}; rows: [(pct, class, mode, dso, sym)]."""
+    """{event: (rows, printed_pct)}; rows: [(pct, class, mode, dso, sym)].
+    The events' counts are in counts (event -> perf's event count)."""
     out = {}
+    counts = {}
     ev = None
     try:
         lines = open(path, errors="replace").read().splitlines()
@@ -109,6 +162,10 @@ def parse_sym(path):
             continue
         if ev is None:
             continue
+        m = re.match(r"^# Event count \(approx\.\): (\d+)", line)
+        if m:
+            counts[ev] = int(m.group(1))
+            continue
         m = ROW.match(line)
         if not m:
             continue
@@ -117,8 +174,34 @@ def parse_sym(path):
         rows.append((pct, thread_class(comm), "u" if mode == "." else "k", dso, sym))
         out[ev] = (rows, tot + pct)
     dm = demangle([r[4] for rows, _ in out.values() for r in rows])
-    return {ev: ([(p, c, m, d, dm.get(sy, sy)) for p, c, m, d, sy in rows], tot)
-            for ev, (rows, tot) in out.items()}
+    return ({ev: ([(p, c, m, d, dm.get(sy, sy)) for p, c, m, d, sy in rows], tot)
+             for ev, (rows, tot) in out.items()}, counts)
+
+
+def sample_secs(path):
+    """The sample duration from a perf report --header-only file, in s."""
+    try:
+        for line in open(path, errors="replace"):
+            m = re.match(r"^# sample duration :\s*([0-9.]+) ms", line)
+            if m:
+                return float(m.group(1)) / 1000.0
+    except OSError:
+        pass
+    return None
+
+
+def unscaled(prof, counts, ops):
+    """{(event, class, mode, dso, sym): sampled count per op}: the row's share
+    of perf's event count, divided by the ops in the sampled window."""
+    res = {}
+    for ev, (rows, printed) in prof.items():
+        key = EVENTS.get(ev)
+        if not key or ev not in counts or not ops:
+            continue
+        for pct, cls, mode, dso, sym in rows:
+            k = (key, cls, mode, dso, sym)
+            res[k] = res.get(k, 0.0) + pct / 100.0 * counts[ev] / ops
+    return res
 
 
 def scaled(prof, totals):
@@ -199,67 +282,121 @@ def main(argv):
         if nrounds == 0:
             continue
         prof = {a: [] for a in ARMS}
-        out("| arm | run | event | printed % | unprinted % | user % | kernel % |\n|---|---|---|---|---|---|---|\n")
+        raw = {a: [] for a in ARMS}
+        out("| arm | run | event | printed % | unprinted % | user % | kernel % | sample s |\n"
+            "|---|---|---|---|---|---|---|---|\n")
         for a in ARMS:
             for r in recs[a][:nrounds]:
-                p = parse_sym(os.path.join(logs, "perf", "%d-rec.sym.txt" % r["n"]))
+                p, counts = parse_sym(os.path.join(logs, "perf", "%d-rec.sym.txt" % r["n"]))
+                secs = sample_secs(os.path.join(logs, "perf", "%d-rec.header.txt" % r["n"]))
                 s, diag = scaled(p, med[a])
                 prof[a].append(s)
+                raw[a].append(unscaled(p, counts, r["ops_per_sec"] * secs if secs else None))
                 for ev, d in diag.items():
-                    out("| %s | %d | %s | %.2f | %.2f | %.2f | %.2f |\n"
-                        % (a, r["n"], ev, d["printed"], d["unprinted"], d["u_pct"], d["k_pct"]))
+                    out("| %s | %d | %s | %.2f | %.2f | %.2f | %.2f | %s |\n"
+                        % (a, r["n"], ev, d["printed"], d["unprinted"], d["u_pct"], d["k_pct"],
+                           "%.3f" % secs if secs else "n/a"))
 
         keys = set()
         for a in ARMS:
-            for s in prof[a]:
+            for s in prof[a] + raw[a]:
                 keys |= set(s)
 
-        def diffs(k, other):
-            return [prof[other][i].get(k, 0.0) - prof["uring"][i].get(k, 0.0) for i in range(nrounds)]
+        def diffs(src, k, other):
+            return [src[other][i].get(k, 0.0) - src["uring"][i].get(k, 0.0) for i in range(nrounds)]
+
+        def rsum(src, a, i, ks):
+            return sum(src[a][i].get(k, 0.0) for k in ks)
+
+        def fmt(x):
+            return "%.0f" % x if x is not None else "n/a"
 
         for metric in ("ins", "cyc"):
             for mode in ("u", "k"):
                 tk = mode + "_" + metric
                 g = gap(tk, "portable")
                 fl = gap(tk, "uring2")
+                mkeys = [k for k in keys if k[0] == metric and k[2] == mode]
                 out("\n### %s %s per op\n\n" % ({"u": "user", "k": "kernel"}[mode],
-                                                 {"ins": "instructions", "cyc": "cycles"}[metric]))
+                                                   {"ins": "instructions", "cyc": "cycles"}[metric]))
                 out("hwc median per op: uring %.0f, uring2 %.0f, portable %.0f; "
                     "gap portable - uring (paired median) %s; floor uring2 - uring %s\n\n"
                     % (med["uring"].get(tk, 0), med["uring2"].get(tk, 0), med["portable"].get(tk, 0),
-                       "%.0f" % g if g is not None else "n/a", "%.0f" % fl if fl is not None else "n/a"))
+                       fmt(g), fmt(fl)))
+                # Unscaled sampled totals against the counters.
+                out("| arm | sampled per op, per round (unscaled) | hwc median | sampled / hwc |\n"
+                    "|---|---|---|---|\n")
+                warn = []
+                for a in ARMS:
+                    tots = [rsum(raw, a, i, mkeys) for i in range(nrounds)]
+                    h = med[a].get(tk)
+                    ratio = st.median(tots) / h if h else None
+                    if ratio is not None and abs(ratio - 1) > 0.10:
+                        warn.append("%s %.2f" % (a, ratio))
+                    out("| %s | %s | %s | %s |\n" % (a, ", ".join("%.0f" % x for x in tots), fmt(h),
+                                                     "%.2f" % ratio if ratio is not None else "n/a"))
+                rawgap = [rsum(raw, "portable", i, mkeys) - rsum(raw, "uring", i, mkeys) for i in range(nrounds)]
+                out("\nsampled gap portable - uring per round (unscaled): %s\n\n"
+                    % ", ".join("%.0f" % x for x in rawgap))
+                if warn:
+                    out("**WARNING: sampled and counted totals differ by more than 10%% (%s). "
+                        "Scaled rows are shares of the counter total, not sampled counts.**\n\n"
+                        % "; ".join(warn))
                 rows = []
-                for k in keys:
-                    if k[0] != metric or k[2] != mode:
-                        continue
-                    dp, df = diffs(k, "portable"), diffs(k, "uring2")
+                for k in mkeys:
+                    dp, df = diffs(prof, k, "portable"), diffs(prof, k, "uring2")
                     mp = st.median(dp)
                     floor = max(abs(x) for x in df)
                     same = all(x > 0 for x in dp) or all(x < 0 for x in dp)
                     claim = same and abs(mp) > floor
                     vals = [st.median([s.get(k, 0.0) for s in prof[a]]) for a in ARMS]
-                    rows.append((k, vals, mp, floor, claim, dp))
-                claimed = sum(r[2] for r in rows if r[4])
-                total_diff = sum(r[2] for r in rows)
-                out("sum of claimed differences %.0f; remainder (gap - claimed) %s; "
-                    "sum of all per-function median differences %.0f\n\n"
-                    % (claimed, "%.0f" % (g - claimed) if g is not None else "n/a", total_diff))
-                # Rollups by class and role.
-                roll = {}
-                for k, vals, mp, floor, claim, dp in rows:
-                    rk = (k[1], role(k[4]))
-                    e = roll.setdefault(rk, [0.0, 0.0])
-                    e[0] += mp
-                    e[1] += mp if claim else 0.0
-                out("| class | role | median diff, all rows | claimed rows |\n|---|---|---|---|\n")
-                for rk, (d_all, d_cl) in sorted(roll.items(), key=lambda x: -abs(x[1][0]))[:20]:
-                    out("| %s | %s | %.0f | %.0f |\n" % (rk[0], rk[1], d_all, d_cl))
-                out("\n| class | dso | symbol | uring | uring2 | portable | portable - uring (per round) "
-                    "| floor max abs(uring2 - uring) | claimed |\n|---|---|---|---|---|---|---|---|---|\n")
-                for k, vals, mp, floor, claim, dp in sorted(rows, key=lambda r: -abs(r[2]))[:top]:
-                    out("| %s | %s | `%s` | %.0f | %.0f | %.0f | %.0f (%s) | %.0f | %s |\n"
-                        % (k[1], k[3], k[4][:110], vals[0], vals[1], vals[2], mp,
-                           ", ".join("%.0f" % x for x in dp), floor, "yes" if claim else ""))
+                    rdp = diffs(raw, k, "portable")
+                    rows.append((k, vals, mp, floor, claim, dp, rdp))
+                claimed_k = [r[0] for r in rows if r[4]]
+                claimed_rounds = [rsum(prof, "portable", i, claimed_k) - rsum(prof, "uring", i, claimed_k)
+                                  for i in range(nrounds)]
+                claimed = st.median(claimed_rounds)
+                out("claimed rows, per-round sum of portable - uring: %s; median %.0f; "
+                    "remainder (gap - median) %s%s\n\n"
+                    % (", ".join("%.0f" % x for x in claimed_rounds), claimed,
+                       fmt(g - claimed) if g is not None else "n/a",
+                       " (%.0f%% of the gap)" % (100 * abs(g - claimed) / abs(g)) if g else ""))
+
+                def rollup(keyf):
+                    groups = {}
+                    for row in rows:
+                        groups.setdefault(keyf(row[0]), []).append(row)
+                    res = []
+                    for gk, grp in groups.items():
+                        ks = [r[0] for r in grp]
+                        cks = [r[0] for r in grp if r[4]]
+                        d_all = st.median([rsum(prof, "portable", i, ks) - rsum(prof, "uring", i, ks)
+                                           for i in range(nrounds)])
+                        d_fl = max(abs(rsum(prof, "uring2", i, ks) - rsum(prof, "uring", i, ks))
+                                   for i in range(nrounds))
+                        d_cl = st.median([rsum(prof, "portable", i, cks) - rsum(prof, "uring", i, cks)
+                                          for i in range(nrounds)])
+                        d_raw = st.median([rsum(raw, "portable", i, ks) - rsum(raw, "uring", i, ks)
+                                           for i in range(nrounds)])
+                        res.append((gk, d_all, d_fl, d_cl, d_raw))
+                    return sorted(res, key=lambda x: -abs(x[1]))
+
+                out("| role (all classes) | portable - uring, median of per-round sums | "
+                    "floor max abs(uring2 - uring) | claimed rows | unscaled |\n|---|---|---|---|---|\n")
+                for gk, d_all, d_fl, d_cl, d_raw in rollup(lambda k: role(k[4], k[2])):
+                    out("| %s | %.0f | %.0f | %.0f | %.0f |\n" % (gk, d_all, d_fl, d_cl, d_raw))
+                out("\n| class | role | portable - uring, median of per-round sums | "
+                    "floor | claimed rows | unscaled |\n|---|---|---|---|---|---|\n")
+                for gk, d_all, d_fl, d_cl, d_raw in rollup(lambda k: (k[1], role(k[4], k[2])))[:20]:
+                    out("| %s | %s | %.0f | %.0f | %.0f | %.0f |\n" % (gk[0], gk[1], d_all, d_fl, d_cl, d_raw))
+                out("\n| class | dso | symbol | role | uring | uring2 | portable | portable - uring (per round) "
+                    "| floor max abs(uring2 - uring) | claimed | unscaled portable - uring (per round) |\n"
+                    "|---|---|---|---|---|---|---|---|---|---|---|\n")
+                for k, vals, mp, floor, claim, dp, rdp in sorted(rows, key=lambda r: (-abs(r[2]), r[0]))[:top]:
+                    out("| %s | %s | `%s` | %s | %.0f | %.0f | %.0f | %.0f (%s) | %.0f | %s | %.0f (%s) |\n"
+                        % (k[1], k[3], k[4][:110], role(k[4], k[2]), vals[0], vals[1], vals[2], mp,
+                           ", ".join("%.0f" % x for x in dp), floor, "yes" if claim else "",
+                           st.median(rdp), ", ".join("%.0f" % x for x in rdp)))
     return 0
 
 
