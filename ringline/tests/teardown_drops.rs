@@ -529,3 +529,89 @@ fn a_spawn_dropped_with_its_connection_closes_its_pidfd() {
         "spawns dropped with their connections kept their pidfds"
     );
 }
+
+// ── A close in a destructor run at teardown ─────────────────────────────
+
+const HELD_ROLE: u8 = 2;
+
+thread_local! {
+    /// Connections whose own task waits, for a victim to own.
+    static HELD_CONNS: RefCell<Vec<ConnCtx>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Closes the connection it owns when dropped, as a proxy's guard closes
+/// the upstream connection of a client that went away.
+struct CloseOnDrop(Vec<ConnCtx>);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        for conn in &self.0 {
+            conn.close();
+        }
+    }
+}
+
+/// A held connection's task waits. A victim's task owns the held
+/// connections through a `CloseOnDrop`, and waits.
+struct ClosesInDestructor;
+
+impl AsyncEventHandler for ClosesInDestructor {
+    fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async move {
+            match ROLE.load(Ordering::SeqCst) {
+                CLOSER => {
+                    for victim in VICTIM_CONNS.with(|v| std::mem::take(&mut *v.borrow_mut())) {
+                        victim.close();
+                    }
+                }
+                HELD_ROLE => {
+                    HELD_CONNS.with(|h| h.borrow_mut().push(conn));
+                    std::future::pending::<()>().await;
+                }
+                _ => {
+                    let _guard = CountDrop;
+                    let _owned =
+                        CloseOnDrop(HELD_CONNS.with(|h| std::mem::take(&mut *h.borrow_mut())));
+                    VICTIM_CONNS.with(|v| v.borrow_mut().push(conn));
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        ClosesInDestructor
+    }
+}
+
+/// A `ConnCtx::close` run by a destructor when its connection's task is
+/// dropped closes the connection it names.
+#[test]
+fn a_close_in_a_destructor_at_teardown_closes_the_connection() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    VICTIMS_DROPPED.store(0, Ordering::SeqCst);
+    let (runtime, handles) = RinglineBuilder::new(config())
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<ClosesInDestructor>()
+        .expect("launch");
+    let addr = runtime.bound_addr().expect("bound address");
+
+    ROLE.store(HELD_ROLE, Ordering::SeqCst);
+    let held = std::net::TcpStream::connect(addr).expect("connect held");
+    // Let the held connection's task register it.
+    std::thread::sleep(Duration::from_millis(50));
+    ROLE.store(VICTIM, Ordering::SeqCst);
+    let victim = std::net::TcpStream::connect(addr).expect("connect victim");
+    std::thread::sleep(Duration::from_millis(50));
+    ROLE.store(CLOSER, Ordering::SeqCst);
+    let closer = std::net::TcpStream::connect(addr).expect("connect closer");
+    wait_until("the victim's task to be dropped", || {
+        VICTIMS_DROPPED.load(Ordering::SeqCst) > 0
+    });
+    let closed = sees_eof(held);
+    stop(runtime, handles);
+    drop((victim, closer));
+    assert!(
+        closed,
+        "the connection closed by a destructor at teardown stayed open"
+    );
+}
