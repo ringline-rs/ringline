@@ -12054,6 +12054,52 @@ mod tests {
         assert_eq!(el.driver.handshake_timers.len(), 1);
     }
 
+    /// A handshake past its limit has no task to poll, so its close must
+    /// not wait for a task's poll window: `check_handshake_deadlines`
+    /// commits the Close itself, and the end-of-iteration drain that the
+    /// #371 backport added does not submit a second one.
+    #[test]
+    fn a_handshake_limit_close_is_committed_without_a_task_poll() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        if let Some(cs) = el.driver.connections.get_mut(conn_index) {
+            cs.established = false;
+        }
+        let max = el.driver.connections.max_slots();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(cert.cert)],
+                key.into(),
+            )
+            .unwrap();
+        let mut table = crate::tls::TlsTable::new(max, Some(std::sync::Arc::new(server)), None);
+        table.create(conn_index).unwrap();
+        table.arm_handshake_deadline_for_test(
+            conn_index,
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        );
+        el.driver.tls_table = Some(table);
+
+        let pushed = el.driver.ring.pushed_sqes();
+        el.check_handshake_deadlines();
+        let state = &el.driver.send_queues[conn_index as usize];
+        assert!(state.close_submitted, "the Close is committed at once");
+        assert!(!state.close_pending);
+        let after_check = el.driver.ring.pushed_sqes();
+        assert!(after_check > pushed, "a Close SQE is pushed");
+
+        el.finalize_pending_closes();
+        assert_eq!(
+            el.driver.ring.pushed_sqes(),
+            after_check,
+            "the drain submits no second Close"
+        );
+        assert!(el.driver.pending_finalize_closes.is_empty());
+    }
+
     // ── UDP send error metric test ─────────────────────────────────
 
     #[test]
