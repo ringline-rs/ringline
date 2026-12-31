@@ -338,7 +338,7 @@ Driver share and payload share of each round's counted miss gap. A round is "dri
   - The payload groups' floors (copy 25, cipher 17) exceed the whole gap (9), so their being inside those floors says little for this event.
 - **Experiment 2's own prediction**, that more than half of the extra sampled L2 misses fall in the driver groups, held in 6 of 8 rounds and is Indeterminate in 2, subject to the missing late-delivery check below.
 
-**Late sample delivery.** Experiment 1's early rounds delivered samples late, which raised the cipher group. The cut-off for calling a round of experiment 2 late (42,000 cycles per op) was fixed before any miss attribution was read, and was applied to D's `_aesni_ctr32_ghash_6x` row. It had been derived from experiment 1's cipher *group*. On the row, experiment 1's early rounds read 40,300–41,900 and its later rounds 33,100–33,900, so the cut-off could not have flagged a late round. This was found after the results were read. Comparing like with like, in D:
+**Late sample delivery.** In experiment 1's early rounds D's cipher group reads higher, probably because samples were delivered late (not tested). The cut-off for calling a round of experiment 2 late (42,000 cycles per op) was fixed before any miss attribution was read, and was applied to D's `_aesni_ctr32_ghash_6x` row. It had been derived from experiment 1's cipher *group*. On the row, experiment 1's early rounds read 40,300–41,900 and its later rounds 33,100–33,900, so the cut-off could not have flagged a late round. This was found after the results were read. Comparing like with like, in D:
 
 | rounds | `_aesni_ctr32_ghash_6x` row | cipher group |
 |---|---|---|
@@ -436,7 +436,7 @@ The extra user cycles are in the portable driver's completion and send bookkeepi
   - used the guest's truncated `sym.txt` rows.
 
   Truncated rows cannot explain a ratio above 1. In this experiment, the rc runs (RINGLINE-168's setup), re-reported with every sample against the same run's counters, give user 0.96–0.99. Perf record's overhead does not explain the 1.3: exp2 rm2's cycles per op under record are 64,130, against 63,140 in hwc. Why RINGLINE-168's ratio was about 1.3 is **open**.
-- **Doc v2's AES-GCM claim** (withdrawn in v5): consistent with this doc. The cipher group is inside its floor in every setup.
+- **Doc v2's AES-GCM claim** (withdrawn in v5): consistent with this doc. The cipher group is inside its floor in rs, rm1 and rm2. In r1, which recorded only about 55% of the counted cycles in two of its three rounds, it is −301 against a floor of 23, so it shows no excess in P either.
 
 ## Open questions
 
@@ -448,7 +448,7 @@ The extra user cycles are in the portable driver's completion and send bookkeepi
 
 ## Follow-up
 
-- **No new fix task.** The code that carries the extra cycles and misses is the code RINGLINE-201 (completion: `handle_completion`, `UringBackend::{new_op, on_op_cqe, push_op}`) and RINGLINE-202 (send: `send_inner`, `submit_sends`, `settle_entries`, `complete_send`) already cover. RINGLINE-203 (loop) has no excess in this cell, as before.
+- **No new fix task.** The code that carries the extra cycles and misses is the code RINGLINE-201 (completion: `handle_completion`, `UringBackend::{new_op, on_op_cqe, push_op}`) and RINGLINE-202 (send: `send_inner`, `submit_sends`, `settle_entries`, `complete_send`) already cover. RINGLINE-203 (loop): the two experiments disagree on an excess in this cell: +186 user cycles per op, inside its floor of 222, in experiment 1, and +281, outside its floor of 127, in experiment 2 rm2.
 - What this doc adds for those tasks:
   - In tls:512:16384, the completion and send excess is larger than RINGLINE-168 put it: about 2,640 user cycles per op (exp1) to 3,170 (exp2 rm2), against 1,363.
   - The same functions take P's extra L1d misses (send +45, completion +31 per op).
