@@ -6671,15 +6671,13 @@ mod tests {
             conn_index,
             UserData::send_payload(slot, generation),
         );
+        // An application's close: the CQE commits it at once, before any
+        // task is polled, as before the #371 backport.
         el.test_dispatch_cqe(ud.raw(), b"in flight".len() as i32, 0);
         assert!(
-            el.driver.send_queues[conn_index as usize].close_pending,
-            "the send's CQE leaves the commit to the drain"
-        );
-        el.finalize_pending_closes();
-        assert!(
-            !el.driver.send_queues[conn_index as usize].close_pending,
-            "close must finalize after the in-flight send drains"
+            !el.driver.send_queues[conn_index as usize].close_pending
+                && el.driver.send_queues[conn_index as usize].close_submitted,
+            "the send's CQE commits an application's close"
         );
     }
 
@@ -9117,6 +9115,104 @@ mod tests {
             .make_ctx()
             .send(token, b"fresh")
             .expect("the slot's next occupant may send");
+    }
+
+    /// An application's close (`close_by_app`: `ConnCtx::close()`, a task's
+    /// return or panic) is committed as before the #371 backport: at once
+    /// when nothing is outstanding, otherwise by the completion that ends
+    /// the last outstanding send, chain or `Shutdown`, not by the
+    /// end-of-iteration drain. Also when the peer's FIN registered the close
+    /// first. The drain that follows commits nothing more.
+    #[test]
+    fn an_application_close_is_committed_without_the_drain() {
+        for case in ["idle", "after_fin", "send", "chain", "shutdown"] {
+            let mut el = make_test_loop();
+            let ci = accept_connection(&mut el);
+            let g = el.driver.connections.generation(ci);
+            let mut slot = None;
+            match case {
+                "after_fin" => {
+                    el.driver.close_connection(ci);
+                    assert!(el.driver.pending_finalize_closes.contains(&ci));
+                    assert!(!el.driver.send_queues[ci as usize].close_submitted);
+                }
+                "send" => {
+                    slot = Some(el.driver.send_copy_pool.copy_in(b"queued").unwrap().0);
+                    el.driver.send_queues[ci as usize].in_flight = true;
+                }
+                "chain" => el.driver.chain_table.start(ci, 1, 100),
+                "shutdown" => el.driver.send_queues[ci as usize].shutdown_inflight = true,
+                _ => {}
+            }
+            el.driver.close_by_app(ci);
+            let committed = el.driver.send_queues[ci as usize].close_submitted;
+            if matches!(case, "idle" | "after_fin") {
+                assert!(
+                    committed,
+                    "{case}: an idle application close commits at once"
+                );
+            } else {
+                assert!(
+                    !committed,
+                    "{case}: the Close waits for the outstanding work"
+                );
+                match case {
+                    "send" => {
+                        let ud = UserData::encode(
+                            OpTag::Send,
+                            ci,
+                            UserData::send_payload(slot.unwrap(), g),
+                        );
+                        el.test_dispatch_cqe(ud.raw(), b"queued".len() as i32, 0);
+                    }
+                    "chain" => {
+                        let event = el.driver.chain_table.on_operation_cqe(ci, 100);
+                        assert!(matches!(event, ChainEvent::Complete { .. }));
+                        el.fire_chain_complete(ci);
+                    }
+                    _ => {
+                        let ud = UserData::encode(OpTag::Shutdown, ci, g);
+                        el.test_dispatch_cqe(ud.raw(), 0, 0);
+                    }
+                }
+                assert!(
+                    el.driver.send_queues[ci as usize].close_submitted,
+                    "{case}: the completion commits an application's close"
+                );
+            }
+            // A send in the poll that follows is refused.
+            let token = crate::handler::ConnToken::new(ci, g);
+            assert!(
+                el.driver.make_ctx().send(token, b"late").is_err(),
+                "{case}: a send after the committed close was accepted"
+            );
+            // The drain commits nothing more: one Close for this connection.
+            let pushed = el.driver.ring.pushed_sqes();
+            el.finalize_pending_closes();
+            assert_eq!(el.driver.ring.pushed_sqes(), pushed, "{case}: a second SQE");
+        }
+    }
+
+    /// `close_by_app` belongs to the occupant that closed: the slot's next
+    /// occupant's close requested by the peer waits for the drain again.
+    #[test]
+    fn close_by_app_is_cleared_when_the_slot_is_reused() {
+        let mut el = make_test_loop();
+        let old = accept_connection(&mut el);
+        let g = el.driver.connections.generation(old);
+        el.driver.close_by_app(old);
+        assert!(el.driver.send_queues[old as usize].close_submitted);
+        el.test_dispatch_cqe(UserData::encode(OpTag::Close, old, g).raw(), 0, 0);
+        let new = accept_connection(&mut el);
+        assert_eq!(new, old, "the slot is reused");
+        el.driver.reset_send_state(new);
+        assert!(!el.driver.send_queues[new as usize].close_by_app);
+        el.driver.close_connection(new);
+        assert!(
+            !el.driver.send_queues[new as usize].close_submitted,
+            "the next occupant's peer-requested close waits for the drain"
+        );
+        assert!(el.driver.pending_finalize_closes.contains(&new));
     }
 
     /// A failed send whose Close waits for a `Shutdown` in the kernel: the
