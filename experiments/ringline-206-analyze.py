@@ -64,8 +64,11 @@ FLOOR = ("uring2", "uring")
 # compiler inlines, and completion work both commits file under other names.
 EXTRA_COMPLETION = (r"UringBackend>::(on_cqe|finish_direct|post|collect|on_main)(::|$)"
                     r"|AsyncEventLoop<.*>>::complete_(recv|tls_recv)(::|$)"
-                    r"|drop_in_place<ringline::backend::portable::uring::Kind>"
-                    r"|try_close|maybe_free")
+                    # The rig's compiler emits drop_glue, older ones drop_in_place;
+                    # a crate hash may follow `ringline`.
+                    r"|(drop_in_place|drop_glue)(::)?<ringline(\[[0-9a-f]+\])?::backend::portable::uring::Kind>"
+                    # Anchored: tracing's NoSubscriber::try_close is in the binary too.
+                    r"|UringBackend>::(try_close|maybe_free)(::|$)")
 DRIVER_ROLES = [(n, p + "|" + EXTRA_COMPLETION if n == "completion" else p) for n, p in pcsp.DRIVER_ROLES]
 
 
@@ -298,12 +301,11 @@ def main(argv):
                                        floor=fl, floor_max=flm)
                 out("\n`*`: same sign in every round and |median| above the floor's max |uring2 - uring|.\n\n")
                 jc["roles_%s_%s" % (ev, which)] = gres
-                if which != "kept":
-                    continue
-                # The symbols the extra completion patterns match.
+                # The symbols the extra completion patterns match, for all
+                # rounds and for the rounds kept.
                 xs = sorted({k for a in arms for d in vals[a] for k in d if extra(k[2])})
-                out("Symbols matched by EXTRA_COMPLETION (median per op per arm):\n\n| class | dso | symbol | %s |\n|---|---|---|%s\n"
-                    % (" | ".join(arms), "---|" * len(arms)))
+                out("Symbols matched by EXTRA_COMPLETION, %s rounds (median per op per arm):\n\n| class | dso | symbol | %s |\n|---|---|---|%s\n"
+                    % (which, " | ".join(arms), "---|" * len(arms)))
                 for k in xs:
                     out("| %s | %s | `%s` | %s |\n" % (k[0], k[1], short(k[2])[:120], " | ".join(
                         "%.0f" % st.median([d.get(k, 0.0) for d in vals[a]]) for a in arms)))
