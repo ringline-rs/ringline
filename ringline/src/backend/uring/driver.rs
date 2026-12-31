@@ -475,12 +475,12 @@ pub(crate) struct Driver {
     /// are preserved. Two failed attempts fail the send waiter and close the
     /// connection, mirroring `pending_copy_retries`.
     pub(crate) pending_send_retries: Vec<(u32, u32, u8)>,
-    /// Connections whose close was requested and whose finalize is owed to
-    /// the event loop's end-of-iteration drain: `close_connection` (for
-    /// example on a peer FIN, close_notify, read error or setup failure)
-    /// registers a connection it closes with nothing outstanding, `DriverCtx::close` registers
-    /// every close it requests, and `defer_finalize_close` registers a
-    /// close the peer or the runtime asked for from the completion that
+    /// Connections whose close was requested and whose finalize is owed to the
+    /// event loop's end-of-iteration drain: `close_connection` (for example on
+    /// a peer FIN, close_notify, read error or setup failure) registers a
+    /// connection it closes with nothing outstanding, `DriverCtx::close`
+    /// registers every close it requests, and `defer_finalize_close` registers
+    /// a close the peer or the runtime asked for from the completion that
     /// drains its sends, chain, `Shutdown` or forward write. The drain runs
     /// after `poll_ready_tasks`, so a task woken by the peer's FIN is polled
     /// and a send it queues in that poll drains before the Close (#371). A
@@ -1424,18 +1424,18 @@ impl Driver {
         }
     }
 
-    /// A close the application asked for: `ConnCtx::close()` (in a task's
-    /// poll or outside one), a `ConnectFuture` dropped after its TCP connect
-    /// completed, or the connection task returning or panicking. Committed at once when nothing is
-    /// outstanding, otherwise by the completion that ends the last
-    /// outstanding send, chain, `Shutdown` or forward write
+    /// A close the application asked for: `ConnCtx::close()` (in a task's poll
+    /// or outside one), a `ConnectFuture` dropped after its TCP connect
+    /// completed, or the connection task returning or panicking. Committed at
+    /// once when nothing is outstanding, otherwise by the completion that ends
+    /// the last outstanding send, chain, `Shutdown` or forward write
     /// (`defer_finalize_close` sees `close_by_app`), before any task is
     /// polled. What was queued before the close still drains ahead of the
     /// Close. The deferral to the end-of-iteration drain is for a close the
-    /// peer or the runtime asked for, so that the task it woke gets its
-    /// poll; the application has already had its say, and deferring its
-    /// close would let a task that loops on awaited sends keep the
-    /// connection open, each completion deferring the Close again.
+    /// peer or the runtime asked for, so that the task it woke gets its poll;
+    /// the application has already had its say, and deferring its close would
+    /// let a task that loops on awaited sends keep the connection open, each
+    /// completion deferring the Close again.
     ///
     /// Also takes over a close the peer's FIN registered earlier in this
     /// iteration: the task has now ended the connection itself.
