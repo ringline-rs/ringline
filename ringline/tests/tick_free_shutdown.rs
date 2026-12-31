@@ -143,10 +143,10 @@ fn runtime_shutdown_while_worker_busy_ends_it() {
 
 // ── RINGLINE-197: a request made while the worker is idle ─────────────────
 //
-// The tests above request the shutdown before the worker first waits. These
-// make the request from a task that an idle worker, blocked in its wait with
-// no tick, runs after a timer or a cross-thread wake, and give the worker
-// 1 s to exit.
+// The tests above request the shutdown before the worker first waits. In
+// these the worker is idle, blocked in its wait with no tick, and has 1 s to
+// exit. The first three make the request from a task the worker runs after a
+// timer or a cross-thread wake; the last calls `Runtime::shutdown`.
 
 /// A config with one tick-free worker per `workers` and small rings.
 fn idle_config(workers: usize) -> ringline::Config {

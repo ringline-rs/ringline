@@ -2569,14 +2569,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- Tests now pin that with `tick_timeout_us(0)` a worker that is idle in its
-  wait exits within 1 s when a task it runs after a timer or a wake from
-  another thread or worker calls `request_shutdown()`, and when
-  `Runtime::shutdown` is called, on io_uring, mio and the
-  `ringline_uring_backend` build, and that a worker which requests its
-  shutdown with connections queued for it leaves none of them open and
-  silent (RINGLINE-197). The current code already did both; 0.6.x had the
-  first fault on io_uring.
 - On the mio backend, a send that fails with `EPIPE` after the backend's
   hangup check has read the socket's error now reports that error
   (`ECONNRESET` for a peer's reset, `ETIMEDOUT` when the kernel times the
