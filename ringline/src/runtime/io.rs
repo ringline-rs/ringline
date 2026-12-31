@@ -1128,10 +1128,10 @@ impl ConnCtx {
     /// whose sink can stall.
     ///
     /// The connection does close, without waiting for the forward, on a FIN
-    /// that arrives before this call and on a TLS peer's `close_notify`. Received bytes that have not
-    /// been forwarded can then be lost, and the task ends with the connection.
-    /// The same holds for a second forward after one whose end closed the
-    /// connection.
+    /// that arrives before this call and on a TLS peer's `close_notify`.
+    /// Received bytes that have not been forwarded can then be lost, and the
+    /// task ends with the connection. The same holds for a second forward
+    /// after one whose end closed the connection.
     ///
     /// # Dropping the future
     ///
