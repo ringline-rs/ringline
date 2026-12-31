@@ -4990,6 +4990,10 @@ mod worker_exit_tests {
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
         assert_eq!(connected, 0, "connect: {connect_err}");
+
+        assert_eq!(echo(&mut during), Echoed::Closed);
+        let mut after = TcpStream::connect(addr).unwrap();
+        assert_eq!(echo(&mut after), Echoed::Closed);
         assert!(
             crate::metrics::CONNECTIONS
                 .value(crate::metrics::conn::ACCEPT_ERROR_BACKOFF)
@@ -4997,10 +5001,6 @@ mod worker_exit_tests {
                 > 0,
             "the reaper did not back off"
         );
-
-        assert_eq!(echo(&mut during), Echoed::Closed);
-        let mut after = TcpStream::connect(addr).unwrap();
-        assert_eq!(echo(&mut after), Echoed::Closed);
         // Ends and joins the reaper.
         shutdown.shutdown();
     }
