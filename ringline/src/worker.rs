@@ -854,17 +854,20 @@ impl RuntimeShutdown {
 
     /// Set the shutdown flag, release the listen gates, stop the acceptors,
     /// shut the listener sockets down, wake every worker, and join the
-    /// acceptor threads. Idempotent.
+    /// acceptor threads and, in merged mode, the reaper thread (`reap`).
+    /// Idempotent.
     ///
     /// Releases this struct's hold on the sockets, as `ListenGates::shutdown`
     /// releases the gates'. They close when the threads that accept on them,
-    /// the acceptor or in merged mode the workers, have exited.
+    /// the acceptor or in merged mode the workers and the reaper, have exited.
     ///
     /// May run on a worker thread (`shutdown_for_panic`, `worker_exited`).
     /// The join does not wait on that worker: with the flag set, an acceptor
     /// holding a connection leaves `send_when_room` within
     /// `ROOM_POLL_INTERVAL`, one backing off after an accept error within
     /// `ACCEPT_ERROR_BACKOFF`, and one in `poll` wakes on the stop signal.
+    /// The reaper waits, in its backoff too, only in a `poll` that includes
+    /// the stop signal, and checks the flag before each wait.
     pub(crate) fn shutdown(&self) {
         self.flag.store(true, Ordering::Release);
         // An acceptor parked on a gate that was never opened is not in
@@ -1199,8 +1202,9 @@ impl RuntimeShutdown {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if *started {
-            drop(started);
-            self.reap_changed();
+            // Written under the lock, so a reaper that ends on a poll error
+            // either reads this token or has cleared the flag first (`reap`).
+            crate::sys::write_token(self.reap_write.as_raw_fd());
             return;
         }
         let shutdown = Arc::clone(self);
@@ -1224,11 +1228,12 @@ impl RuntimeShutdown {
     /// Wake the reaper to poll the current set of drained workers' sockets.
     #[cfg(target_os = "linux")]
     fn reap_changed(&self) {
-        if *self
+        // The token is written under the lock: see `reap`'s poll error.
+        let started = self
             .reaper_started
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        {
+            .unwrap_or_else(|e| e.into_inner());
+        if *started {
             crate::sys::write_token(self.reap_write.as_raw_fd());
         }
     }
@@ -1244,6 +1249,13 @@ impl RuntimeShutdown {
     /// [`ACCEPT_ERROR_BACKOFF`](crate::acceptor::ACCEPT_ERROR_BACKOFF), counted
     /// in `ACCEPT_ERROR_BACKOFF` as the acceptors count it; the stop signal
     /// still ends the wait.
+    ///
+    /// A `poll` that fails with an error other than `EINTR` or `ENOMEM` ends
+    /// the thread, which clears `reaper_started` so that the next drain starts
+    /// a new one. A drain that saw the flag still set wrote a change token
+    /// instead, under the same lock (`start_reaper`, `reap_changed`): the
+    /// thread reads the token under that lock before clearing the flag, and
+    /// carries on if one is there, so no drain is left without a reaper.
     #[cfg(target_os = "linux")]
     fn reap(&self) {
         let stop_fd = self.stop.fd();
@@ -1328,11 +1340,25 @@ impl RuntimeShutdown {
                     }
                     _ => {}
                 }
-                // Let the next drain start the reaper again.
-                *self
-                    .reaper_started
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = false;
+                // Let the next drain start the reaper again. A change token
+                // written before the lock was taken here came from a drain
+                // that saw the reaper running and so started none: carry on
+                // for it. One written after finds the flag cleared, and that
+                // drain starts a new reaper (`start_reaper`, `reap_changed`
+                // write the token under the lock).
+                {
+                    let mut started = self
+                        .reaper_started
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if crate::sys::read_token(changed_fd) {
+                        while crate::sys::read_token(changed_fd) {}
+                        drop(started);
+                        given_up.clear();
+                        continue;
+                    }
+                    *started = false;
+                }
                 crate::task_panic::log_guarded(|| {
                     log::warn!(
                         "the thread that closes a stopped worker's connections stopped: {err}"
@@ -4884,6 +4910,7 @@ mod worker_exit_tests {
         assert_eq!(echo(&mut queued), Echoed::Closed);
     }
 
+    #[cfg(target_os = "linux")]
     const REAP_EMFILE_CHILD: &str =
         "worker::worker_exit_tests::the_reaper_keeps_a_socket_through_a_full_fd_table_child";
 
@@ -4986,21 +5013,26 @@ mod worker_exit_tests {
             )
         };
         let connect_err = std::io::Error::last_os_error();
-        // The reaper's `accept` meets `EMFILE` while the limit holds.
-        std::thread::sleep(Duration::from_millis(200));
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
+        // Wait, with the limit held, until the reaper's `accept` has met
+        // `EMFILE` and backed off. Nothing here can panic before the limit
+        // is restored.
+        let backoffs = || {
+            crate::metrics::CONNECTIONS
+                .value(crate::metrics::conn::ACCEPT_ERROR_BACKOFF)
+                .unwrap_or(0)
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while connected == 0 && backoffs() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let restored = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) };
+        assert_eq!(restored, 0, "restoring RLIMIT_NOFILE");
         assert_eq!(connected, 0, "connect: {connect_err}");
+        assert!(backoffs() > 0, "the reaper did not back off within 60 s");
 
         assert_eq!(echo(&mut during), Echoed::Closed);
         let mut after = TcpStream::connect(addr).unwrap();
         assert_eq!(echo(&mut after), Echoed::Closed);
-        assert!(
-            crate::metrics::CONNECTIONS
-                .value(crate::metrics::conn::ACCEPT_ERROR_BACKOFF)
-                .unwrap_or(0)
-                > 0,
-            "the reaper did not back off"
-        );
         // Ends and joins the reaper.
         shutdown.shutdown();
     }

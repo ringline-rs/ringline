@@ -457,7 +457,12 @@ The acceptor stops only on `EBADF`, `ENOTSOCK` or `EINVAL` outside shutdown, log
 follows the same classification, with `ECANCELED` also terminal: an error that stops the
 acceptor, or `ECANCELED`, stops that listener's accept on that worker, counting `acceptor_stopped`
 outside shutdown but logging nothing, and an `EMFILE`-class error re-arms it after
-10 ms and counts `accept_error_backoff`.
+10 ms and counts `accept_error_backoff`. Once a merged worker that stopped while the
+runtime ran on has drained, a reaper thread (`rl-reap`) accepts and closes what still
+reaches that worker's sockets, until the runtime shuts down or stops accepting. It
+follows the same classification: an `EMFILE`-class error leaves that socket out of its
+poll for 10 ms and counts `accept_error_backoff`, and an error that would stop an
+acceptor makes it give the socket up, logging and counting nothing.
 
 ## Architectural invariants
 

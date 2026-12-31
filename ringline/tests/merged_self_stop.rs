@@ -109,7 +109,10 @@ fn round() -> (Fates, Fates) {
     let burst: Vec<TcpStream> = (0..40)
         .map(|_| TcpStream::connect(addr).expect("connect"))
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Generous: growing the process's fd table during the burst can stall
+    // worker 0 in the kernel for seconds on an overloaded host (8 s was
+    // measured).
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !handles[0].is_finished() {
         assert!(Instant::now() < deadline, "worker 0 never exited");
         std::thread::sleep(Duration::from_millis(1));
@@ -198,7 +201,10 @@ fn the_last_merged_worker_to_stop_itself_shuts_the_listeners() {
             c
         })
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Generous: growing the process's fd table during the burst can stall
+    // worker 0 in the kernel for seconds on an overloaded host (8 s was
+    // measured).
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !handles[0].is_finished() {
         assert!(Instant::now() < deadline, "worker 0 never exited");
         std::thread::sleep(Duration::from_millis(1));
