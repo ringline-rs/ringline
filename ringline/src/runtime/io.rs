@@ -1519,6 +1519,13 @@ impl ConnCtx {
     /// empty and goes on to other work. A failed send closes at once and drops
     /// the hold. So does a reset before the FIN; one after it is noticed only
     /// by the next send.
+    ///
+    /// With [`ConfigBuilder::keep_open_after_peer_fin`](crate::ConfigBuilder::keep_open_after_peer_fin)
+    /// on, the FIN starts no close: taking the last held buffer closes
+    /// nothing, and the connection stays open, able to send, until its
+    /// `on_accept` task returns or calls [`close`](Self::close), a send fails,
+    /// or (for a connection from [`connect`](crate::connect)) no live task
+    /// owns it.
     #[cfg(has_io_uring)]
     pub fn forward_held(&self) -> io::Result<SendFuture> {
         with_state(|driver, executor| {
@@ -2034,6 +2041,14 @@ impl ConnCtx {
     /// A clean, fully-drained streaming read (which restores the default read
     /// path via `end_segments`) leaves the connection `Multi`/armed, so this
     /// returns `true` and the connection stays reusable.
+    ///
+    /// It also returns `false` once the peer's end of stream (its FIN, or on
+    /// TLS its close_notify) has been read. With
+    /// [`ConfigBuilder::keep_open_after_peer_fin`](crate::ConfigBuilder::keep_open_after_peer_fin)
+    /// on, such a half-open connection is not closed and can still send (on
+    /// mio, with the flag off, so can one after a FIN that no TLS
+    /// close_notify preceded): a `false` here then means "nothing more to
+    /// read", not "closed".
     pub fn is_alive(&self) -> bool {
         with_state(|driver, _| {
             driver

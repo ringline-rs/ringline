@@ -30,14 +30,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   nothing is closed and the task is not dropped. The task can keep
   sending from any poll, whatever woke it (a timer, a channel, another
   connection's I/O such as a proxy's backend), and the sends reach the
-  peer in order. The connection closes when the task returns or calls
-  `close()`, on a failed send (a peer that closed fully answers the first
-  send with a reset, and the next send fails and closes), on a TLS error,
-  and on io_uring on a reset or read error, which still closes at once and
-  drops the task. An outbound connection from `connect` whose peer ended
-  closes once no live task owns it. A half-open connection whose task is
-  idle does not spin the worker. **A task that never returns after the
-  peer's end keeps its connection and slot open.** With the flag off
+  peer in order. An accepted connection closes when its task returns or
+  a task calls `close()`. After the peer's end, a connection from
+  `connect` closes on io_uring once no live task owns it; on mio it stays
+  open until a task closes it or a send on it fails. Either kind also
+  closes on a failed send (a peer that closed fully answers the first
+  send with a reset, and the next send fails and closes) and on a TLS
+  error. A FIN during a TLS handshake still closes, as with the flag off.
+  On io_uring a reset or read error that arrives before the peer's end
+  closes at once and drops the task; on mio it only ends the read half.
+  After the peer's FIN, on both backends, a reset is noticed only by the
+  next send. A half-open connection whose task is idle does not spin the
+  worker. **A task that never returns after the
+  peer's end keeps its connection and slot open**, and so does an
+  outbound connection a long-lived task keeps (a pool's) after the server
+  closes it, until it is used or closed. With the flag off
   nothing changes. It fixes, when on, the reply still lost on io_uring
   after #1207 (a send made in a poll something other than the connection
   woke), a reply after a `forward_to` started once the peer's FIN had
