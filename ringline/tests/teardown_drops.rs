@@ -909,3 +909,71 @@ fn a_connect_that_resolved_stays_open() {
     stop(runtime, handles);
     outcome.expect("the resolved connection");
 }
+
+// ── A connect made with `DriverCtx` (mio) ───────────────────────────────
+
+/// `on_tick` connects with `DriverCtx::connect` and, once the target has
+/// accepted, sends on the connection. No `ConnectFuture` exists, and mio
+/// leaves such a connection open. (io_uring closes it, as it did before.)
+#[cfg(not(has_io_uring))]
+struct ConnectsFromTick {
+    token: Option<ringline::ConnToken>,
+    sent: bool,
+}
+
+#[cfg(not(has_io_uring))]
+impl AsyncEventHandler for ConnectsFromTick {
+    fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        // Keep the event loop, and so `on_tick`, running.
+        Some(Box::pin(async {
+            loop {
+                ringline::sleep(Duration::from_millis(5)).await;
+            }
+        }))
+    }
+
+    fn on_accept(&self, _conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async {}
+    }
+
+    fn on_tick(&mut self, ctx: &mut ringline::DriverCtx<'_>) {
+        match self.token {
+            None => {
+                let target = CONNECT_TARGET.lock().unwrap().expect("target set");
+                self.token = Some(ctx.connect(target).expect("connect submitted"));
+            }
+            Some(token) if !self.sent && TARGET_ACCEPTED.load(Ordering::SeqCst) => {
+                self.sent = ctx.send(token, b"hello").is_ok();
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn create_for_worker(_id: usize) -> Self {
+        ConnectsFromTick {
+            token: None,
+            sent: false,
+        }
+    }
+}
+
+/// On mio, a connection made with `DriverCtx::connect` stays open when the
+/// connect completes, and data sent on it reaches the peer.
+#[cfg(not(has_io_uring))]
+#[test]
+fn a_driver_ctx_connect_stays_open_on_mio() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let target = std::net::TcpListener::bind("127.0.0.1:0").expect("bind target");
+    TARGET_ACCEPTED.store(false, Ordering::SeqCst);
+    *CONNECT_TARGET.lock().unwrap() = Some(target.local_addr().unwrap());
+    let (runtime, handles) = RinglineBuilder::new(config())
+        .launch::<ConnectsFromTick>()
+        .expect("launch");
+    let (outbound, _) = target.accept().expect("accept the outbound connect");
+    // Let the worker see the connect complete before it sends.
+    std::thread::sleep(Duration::from_millis(100));
+    TARGET_ACCEPTED.store(true, Ordering::SeqCst);
+    let outcome = reads_and_stays_open(outbound, b"hello");
+    stop(runtime, handles);
+    outcome.expect("the DriverCtx connection");
+}
