@@ -382,12 +382,36 @@ def main(argv):
             out("- %s: %d of %d ratios within 10%% of 1 -> %s\n" % (mode, sum(oks), len(oks),
                                                                    "passes" if all(oks) else "FAILS"))
 
+        # 2b. Rule 8 (RINGLINE-204 method review): class each rm1/rm2 round by
+        # D's (uring arm's) sampled `_aesni_ctr32_ghash_6x` cycles:u row,
+        # [.] mode, unscaled: at or above LATE_CUT cycles per op is "late
+        # delivery", below it "normal". The cut-off was fixed before any of
+        # experiment 2's miss attribution was read. Cells without the row
+        # (fwd) are not classed.
+        LATE_CUT = 42000.0
+        late = {}
+        for (md, a, i), pr in profs.items():
+            if a != "uring" or md not in ("rm1", "rm2"):
+                continue
+            e = pr.get("cycles:u") or next((v for kk, v in pr.items() if kk.startswith("cycles")), {})
+            c = sum(v for v, cl, mm, dso, sym in e.get("per_op", []) if mm == "u" and sym == "_aesni_ctr32_ghash_6x")
+            if c:
+                late[(md, i)] = c
+        if late:
+            out("\n## Rule 8: round class by D's `_aesni_ctr32_ghash_6x` cycles:u row (late at >= %.0f per op)\n\n" % LATE_CUT)
+            out("| mode | slot | D cipher cycles:u per op | class |\n|---|---|---|---|\n")
+            for (md, i), c in sorted(late.items()):
+                out("| %s | %d | %.0f | %s |\n" % (md, i, c, "late" if c >= LATE_CUT else "normal"))
+            jc["round_class"] = {"%s:%d" % k: v for k, v in late.items()}
+
         # 3. Attribution of user cycles.
         early = [int(x) for x in os.environ.get("R204_EARLY_SLOTS", "").split(",") if x]
         for mode, ev, which in (("rs", "cycles:u", "kept"), ("rs", "instructions:u", "kept"), ("rs", "cycles:u", "all"),
                                 ("rs", "cycles:u", "early"), ("rs", "cycles:u", "late"), ("r1", "cycles:u", "all"),
                                 ("rm1", "cycles:u", "kept"), ("rm1", "l2d_miss", "kept"), ("rm1", "dram_refill", "kept"),
-                                ("rm2", "cycles:u", "kept"), ("rm2", "l1d_miss", "kept")):
+                                ("rm2", "cycles:u", "kept"), ("rm2", "l1d_miss", "kept"),
+                                ("rm1", "cycles:u", "normal"), ("rm1", "l2d_miss", "normal"), ("rm1", "dram_refill", "normal"),
+                                ("rm2", "cycles:u", "normal"), ("rm2", "l1d_miss", "normal")):
             rounds = {a: sorted(i for (md, aa, i) in profs if md == mode and aa == a) for a in ARMS}
             n = min(len(v) for v in rounds.values())
             if not n:
@@ -395,6 +419,10 @@ def main(argv):
             slots = [i for i in rounds["uring"] if all(i in rounds[a] for a in ARMS)]
             if which != "all":
                 slots = [i for i in slots if (mode, i) not in dropped_rounds]
+            if which == "normal":
+                if not late:
+                    continue
+                slots = [i for i in slots if late.get((mode, i), 0.0) < LATE_CUT]
             if which == "early":
                 slots = [i for i in slots if i in early]
             elif which == "late":
@@ -462,6 +490,20 @@ def main(argv):
             for gname, u, p, dp, mp, fl, cs in sorted(gres, key=lambda x: -abs(x[4])):
                 out("| %s | %.0f | %.0f | %s | %.0f | %.0f | %.0f |\n" % (gname, u, p, ", ".join("%.0f" % x for x in dp), mp, fl, cs))
                 jc.setdefault("groups_%s_%s_%s" % (mode, ev, which), {})[gname] = dict(uring=u, portable=p, per_round=dp, median=mp, floor=fl, claimed=cs)
+            # Rule 9: the driver's and the payload's share of each round's
+            # counted gap (driver = every "driver: ..." group, payload =
+            # every "payload: ..." group). A group with more than half is
+            # the round's majority; otherwise the round is Indeterminate.
+            gd = {g[0]: g[3] for g in gres}
+            drv = [sum(v[j] for k, v in gd.items() if k.startswith("driver:")) for j in range(n)]
+            pay = [sum(v[j] for k, v in gd.items() if k.startswith("payload:")) for j in range(n)]
+            out("\nper round (slot: counted gap; driver share; payload share; majority): %s\n" % "; ".join(
+                "%d: %.0f; %s; %s; %s" % (slots[j], gap[j],
+                                          "%.0f%%" % (100 * drv[j] / gap[j]) if gap[j] else "",
+                                          "%.0f%%" % (100 * pay[j] / gap[j]) if gap[j] else "",
+                                          ("driver" if gap[j] and drv[j] > gap[j] / 2 else
+                                           "payload" if gap[j] and pay[j] > gap[j] / 2 else "Indeterminate"))
+                for j in range(n)))
             out("\n| class | dso | symbol | group | uring | uring2 | portable | portable - uring (per round) | floor | claimed |\n"
                 "|---|---|---|---|---|---|---|---|---|---|\n")
             for k, med, mp, fl, claim, dp in sorted(rows, key=lambda r: -abs(r[2]))[:top]:
