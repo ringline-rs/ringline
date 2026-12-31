@@ -625,7 +625,12 @@ pub(crate) struct UringBackend {
     kernel_sqes: usize,
     /// Operations the submission queue had no room for, in order.
     overflow: VecDeque<Sqe>,
+    /// Completions posted and not yet collected, in order.
     ready: Vec<Completion>,
+    /// How many of `ready` are final completions (neither `F_PROGRESS` nor
+    /// `F_MORE`), counted as they are posted (`post`) so that `collect`
+    /// need not count them again.
+    ready_final: usize,
     cqes: Vec<(u64, i32, u32)>,
     efd: Arc<OwnedFd>,
     wake_buf: Box<u64>,
@@ -754,6 +759,7 @@ impl UringBackend {
             kernel_sqes: 0,
             overflow: VecDeque::new(),
             ready: Vec::new(),
+            ready_final: 0,
             cqes: Vec::new(),
             efd,
             wake_buf: Box::new(0),
@@ -1185,21 +1191,24 @@ impl UringBackend {
     /// completions and `SendZc` operation completions carrying `F_MORE` leave
     /// it in flight.
     fn collect(&mut self, out: &mut Vec<Completion>) {
-        // `UringBackend` never sets `F_MORE` on `Recv` (no `Caps::RECV_HINTS`),
-        // so `F_MORE` here appears only on a `SendZc` operation completion
-        // whose `F_NOTIF` completion is still owed or on a `RecvMsgMulti`
-        // completion while the multishot stays armed.
-        let ended = self
-            .ready
-            .iter()
-            .filter(|c| c.flags & (F_PROGRESS | F_MORE) == 0)
-            .count();
-        self.in_flight -= ended;
+        self.in_flight -= std::mem::take(&mut self.ready_final);
         out.append(&mut self.ready);
     }
 
+    /// Post `c` for the next `collect`, counting it in `ready_final` when it
+    /// is an operation's final completion. `UringBackend` never sets
+    /// `F_MORE` on `Recv` (no `Caps::RECV_HINTS`), so `F_MORE` appears only
+    /// on a `SendZc` operation completion whose `F_NOTIF` completion is
+    /// still owed or on a `RecvMsgMulti` completion while the multishot
+    /// stays armed.
+    #[inline]
+    fn post(&mut self, c: Completion) {
+        self.ready_final += usize::from(c.flags & (F_PROGRESS | F_MORE) == 0);
+        self.ready.push(c);
+    }
+
     fn complete_now(&mut self, user_data: u64, result: i32) {
-        self.ready.push(Completion {
+        self.post(Completion {
             user_data,
             result,
             flags: 0,
@@ -1218,7 +1227,7 @@ impl UringBackend {
             let target = encode(TAG_ROOM, index, e.generation);
             self.push_cancel(target);
         }
-        self.ready.push(Completion {
+        self.post(Completion {
             user_data: ud,
             result,
             flags,
@@ -1275,7 +1284,7 @@ impl UringBackend {
                 self.push_cancel(target);
             }
             let flags = (if waited { F_WAITED } else { 0 }) | F_MORE;
-            self.ready.push(Completion {
+            self.post(Completion {
                 user_data: ud,
                 result,
                 flags,
@@ -1438,7 +1447,7 @@ impl UringBackend {
         let list = !st.in_backstop;
         st.in_backstop = true;
         if let Some(p) = progress {
-            self.ready.push(Completion {
+            self.post(Completion {
                 user_data: ud,
                 result: p,
                 flags: F_PROGRESS | F_WAITED,
@@ -1673,7 +1682,7 @@ impl UringBackend {
         let user_data = e.user_data;
         self.kernel_sqes -= 1;
         self.free_ops.push(index);
-        self.ready.push(Completion {
+        self.post(Completion {
             user_data,
             result: res,
             flags: 0,
@@ -1938,7 +1947,7 @@ impl UringBackend {
                 if cqueue::more(flags) {
                     out_flags |= F_MORE;
                     let ud = self.ops[index as usize].user_data;
-                    self.ready.push(Completion {
+                    self.post(Completion {
                         user_data: ud,
                         result: res,
                         flags: out_flags,
