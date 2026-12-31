@@ -184,10 +184,15 @@ def parse_sym(path):
     return out
 
 
+REREPORT = None
+
+
 def sampled(r, logs):
-    """(prof, secs): prof as parse_sym plus per-op values per row ('per_op')."""
+    """(prof, secs): prof as parse_sym plus per-op values per row ('per_op').
+    With --rereport DIR, the rows come from DIR/<n>-<mode>.sym.txt
+    (ringline-204-rereport.py: no percent limit, libc symbolized)."""
     b = os.path.join(logs, "perf", "%d-%s" % (r["n"], r["mode"]))
-    prof = parse_sym(b + ".sym.txt")
+    prof = parse_sym(os.path.join(REREPORT, "%d-%s.sym.txt" % (r["n"], r["mode"])) if REREPORT else b + ".sym.txt")
     secs = pcsp.sample_secs(b + ".header.txt")
     if not secs:
         return prof, None
@@ -215,6 +220,13 @@ def group(sym, dso, mode):
             return "driver: " + name
     if re.search(r"malloc|free|alloc|realloc|__rust_", s):
         return "allocator"
+    # ringline functions outside the role patterns (ArrivalLog, the
+    # accumulator's bookkeeping, connection-table lookups and so on): the
+    # driver's, by crate.
+    if sym.startswith("ringline::") or sym.startswith("<ringline::"):
+        return "driver: other ringline"
+    if "bench_server" in sym:
+        return "app: bench-server"
     return "other"
 
 
@@ -232,6 +244,8 @@ def main(argv):
     top = int(argv[argv.index("--top") + 1]) if "--top" in argv else 40
     only = argv[argv.index("--cell") + 1] if "--cell" in argv else None
     jout = argv[argv.index("--json") + 1] if "--json" in argv else None
+    global REREPORT
+    REREPORT = argv[argv.index("--rereport") + 1] if "--rereport" in argv else None
     runs = [json.loads(l) for l in open(runs_path) if l.strip()]
     out = sys.stdout.write
     out("# RINGLINE-204 analysis\n\nCommand: %s\n\n" % " ".join(["ringline-204-analyze.py"] + argv[1:]))
@@ -258,37 +272,64 @@ def main(argv):
                 if m:
                     per[(r["mode"], r["arm"], r["idx"])] = m
 
-        # 1. Counters.
-        out("\n## Counters (perf stat), per op unless named\n\n")
-        out("| mode | metric | uring | uring2 | portable | portable - uring | uring2 - uring (floor) | outside floor | dom portable % | dom uring2 % |\n")
-        out("|---|---|---|---|---|---|---|---|---|---|\n")
-        for mode in STAT_MODES:
-            keys = set()
-            for (md, a, i), m in per.items():
-                if md == mode:
-                    keys |= set(m)
-            for k in sorted(keys):
-                if k == "window_s":
-                    continue
-                if mode in REC_MODES and not k.startswith("all:cycles") and k not in ("all:u_ipc",):
-                    continue
-                av = {a: [m[k] for (md, aa, i), m in per.items() if md == mode and aa == a and k in m] for a in ARMS}
-                if not all(av.values()):
-                    continue
-                d = {}
-                for o in ("portable", "uring2"):
-                    x = [per[(mode, o, i)][k] - m[k] for (md, aa, i), m in per.items()
-                         if md == mode and aa == "uring" and k in m and (mode, o, i) in per and k in per[(mode, o, i)]]
-                    d[o] = summ(x) if x else None
-                s = {a: summ(v) for a, v in av.items()}
-                p, fl = d["portable"], d["uring2"]
-                outside = ("yes" if (p[0] > fl[2] or p[0] < fl[1]) else "no") if p and fl else ""
-                dom = {o: 100.0 * (s[o][0] / s["uring"][0] - 1) if s["uring"][0] else None for o in ("portable", "uring2")}
-                out("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n" % (
-                    mode, k, f4(s["uring"]), f4(s["uring2"]), f4(s["portable"]), f4(p) if p else "",
-                    f4(fl) if fl else "", outside,
-                    *("%+.2f" % dom[o] if dom[o] is not None else "" for o in ("portable", "uring2"))))
-                jc.setdefault("counters", {}).setdefault(mode, {})[k] = {"arms": s, "p_minus_u": p, "floor": fl, "dom": dom}
+        # 0. Rounds polluted by user work off the busy vCPUs (method review
+        # rule 1): a round (mode, slot) is dropped, all three arms, when any
+        # arm has more than 1% of the guest's user instructions outside the
+        # busy workers' vCPUs. Modes without instructions:u (rs, r1, rc) use
+        # cycles:u instead, and say so.
+        out("\n## Off-busy-vCPU user share per round (rule: drop the round if any arm > 1%)\n\n")
+        out("| mode | slot | event | uring % | uring2 % | portable % | dropped |\n|---|---|---|---|---|---|---|\n")
+        dropped_rounds = set()
+        for (mode, idx) in sorted({(md, i) for (md, a, i) in per}):
+            ev = "instructions:u"
+            if not all("all:" + ev in per.get((mode, a, idx), {}) for a in ARMS):
+                ev = "cycles:u"
+            sh = {}
+            for a in ARMS:
+                m = per.get((mode, a, idx))
+                if m and m.get("all:" + ev):
+                    sh[a] = 100.0 * (m["all:" + ev] - m.get("act:" + ev, 0.0)) / m["all:" + ev]
+            drop = any(v > 1.0 for v in sh.values())
+            if drop:
+                dropped_rounds.add((mode, idx))
+            out("| %s | %d | %s | %s | %s | %s | %s |\n" % (mode, idx, ev, *("%.2f" % sh[a] if a in sh else "" for a in ARMS),
+                                                         "yes" if drop else ""))
+        jc["dropped_rounds"] = sorted(dropped_rounds)
+        per_all = per
+        for variant in ("all rounds", "rounds kept"):
+          per = per_all if variant == "all rounds" else {k: v for k, v in per_all.items() if (k[0], k[2]) not in dropped_rounds}
+          # 1. Counters.
+          out("\n## Counters (perf stat), per op unless named, %s\n\n" % variant)
+          out("| mode | metric | uring | uring2 | portable | portable - uring | uring2 - uring (floor) | outside floor | dom portable % | dom uring2 % |\n")
+          out("|---|---|---|---|---|---|---|---|---|---|\n")
+          for mode in STAT_MODES:
+              keys = set()
+              for (md, a, i), m in per.items():
+                  if md == mode:
+                      keys |= set(m)
+              for k in sorted(keys):
+                  if k == "window_s":
+                      continue
+                  if mode in REC_MODES and not k.startswith("all:cycles") and k not in ("all:u_ipc",):
+                      continue
+                  av = {a: [m[k] for (md, aa, i), m in per.items() if md == mode and aa == a and k in m] for a in ARMS}
+                  if not all(av.values()):
+                      continue
+                  d = {}
+                  for o in ("portable", "uring2"):
+                      x = [per[(mode, o, i)][k] - m[k] for (md, aa, i), m in per.items()
+                           if md == mode and aa == "uring" and k in m and (mode, o, i) in per and k in per[(mode, o, i)]]
+                      d[o] = summ(x) if x else None
+                  s = {a: summ(v) for a, v in av.items()}
+                  p, fl = d["portable"], d["uring2"]
+                  outside = ("yes" if (p[0] > fl[2] or p[0] < fl[1]) else "no") if p and fl else ""
+                  dom = {o: 100.0 * (s[o][0] / s["uring"][0] - 1) if s["uring"][0] else None for o in ("portable", "uring2")}
+                  out("| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n" % (
+                      mode, k, f4(s["uring"]), f4(s["uring2"]), f4(s["portable"]), f4(p) if p else "",
+                      f4(fl) if fl else "", outside,
+                      *("%+.2f" % dom[o] if dom[o] is not None else "" for o in ("portable", "uring2"))))
+                  jc.setdefault("counters " + variant, {}).setdefault(mode, {})[k] = {"arms": s, "p_minus_u": p, "floor": fl, "dom": dom}
+        per = per_all
 
         # 2. Sampling against counting.
         out("\n## Sampled against counted, per run (all vCPUs, per op)\n\n")
@@ -338,15 +379,25 @@ def main(argv):
                                                                    "passes" if all(oks) else "FAILS"))
 
         # 3. Attribution of user cycles.
-        for mode, ev in (("rs", "cycles:u"), ("r1", "cycles:u")):
+        early = [int(x) for x in os.environ.get("R204_EARLY_SLOTS", "").split(",") if x]
+        for mode, ev, which in (("rs", "cycles:u", "kept"), ("rs", "instructions:u", "kept"), ("rs", "cycles:u", "all"),
+                                ("rs", "cycles:u", "early"), ("rs", "cycles:u", "late"), ("r1", "cycles:u", "all")):
             rounds = {a: sorted(i for (md, aa, i) in profs if md == mode and aa == a) for a in ARMS}
             n = min(len(v) for v in rounds.values())
             if not n:
                 continue
-            slots = [i for i in rounds["uring"][:n] if all(i in rounds[a] for a in ARMS)]
+            slots = [i for i in rounds["uring"] if all(i in rounds[a] for a in ARMS)]
+            if which != "all":
+                slots = [i for i in slots if (mode, i) not in dropped_rounds]
+            if which == "early":
+                slots = [i for i in slots if i in early]
+            elif which == "late":
+                slots = [i for i in slots if i not in early]
             n = len(slots)
-            out("\n## User cycles per op by function, %s runs (%s, [.] rows, unscaled), %d rounds (slots %s)\n\n"
-                % (mode, ev, n, ",".join(map(str, slots))))
+            if n < 2 or (which in ("early", "late") and not early):
+                continue
+            out("\n## User %s per op by function, %s runs ([.] rows, unscaled), rounds %s: %d (slots %s)\n\n"
+                % (ev, mode, which, n, ",".join(map(str, slots))))
             vals = {a: [] for a in ARMS}
             for a in ARMS:
                 for i in slots:
@@ -356,12 +407,18 @@ def main(argv):
                         if md == "u":
                             d[(c, dso, sym)] = d.get((c, dso, sym), 0.0) + v
                     vals[a].append(d)
-            gap = [per[(mode, "portable", i)]["all:cycles:u"] - per[(mode, "uring", i)]["all:cycles:u"] for i in slots]
-            gfl = [per[(mode, "uring2", i)]["all:cycles:u"] - per[(mode, "uring", i)]["all:cycles:u"] for i in slots]
             samp_gap = [sum(vals["portable"][j].values()) - sum(vals["uring"][j].values()) for j in range(n)]
-            out("counted cycles:u per op (perf stat, same runs, all vCPUs): portable - uring per round %s (median %.0f); "
-                "uring2 - uring %s\n\nsampled [.] cycles:u portable - uring per round: %s\n\n"
-                % (", ".join("%.0f" % x for x in gap), st.median(gap), ", ".join("%.0f" % x for x in gfl),
+            ck_ = "all:" + ev
+            if all(ck_ in per[(mode, a, i)] for a in ARMS for i in slots):
+                gap = [per[(mode, "portable", i)][ck_] - per[(mode, "uring", i)][ck_] for i in slots]
+                gfl = [per[(mode, "uring2", i)][ck_] - per[(mode, "uring", i)][ck_] for i in slots]
+            else:
+                out("(%s is not counted in %s runs: the gap below is the sampled one)\n\n" % (ev, mode))
+                gap = samp_gap
+                gfl = [sum(vals["uring2"][j].values()) - sum(vals["uring"][j].values()) for j in range(n)]
+            out("counted %s per op (perf stat, same runs, all vCPUs): portable - uring per round %s (median %.0f); "
+                "uring2 - uring %s\n\nsampled [.] portable - uring per round: %s\n\n"
+                % (ev, ", ".join("%.0f" % x for x in gap), st.median(gap), ", ".join("%.0f" % x for x in gfl),
                    ", ".join("%.0f" % x for x in samp_gap)))
             keys = set()
             for a in ARMS:
@@ -397,14 +454,14 @@ def main(argv):
                 gres.append((gname, st.median(s["uring"]), st.median(s["portable"]), dp, st.median(dp), max(abs(x) for x in df), cs))
             for gname, u, p, dp, mp, fl, cs in sorted(gres, key=lambda x: -abs(x[4])):
                 out("| %s | %.0f | %.0f | %s | %.0f | %.0f | %.0f |\n" % (gname, u, p, ", ".join("%.0f" % x for x in dp), mp, fl, cs))
-                jc.setdefault("groups_" + mode, {})[gname] = dict(uring=u, portable=p, per_round=dp, median=mp, floor=fl, claimed=cs)
+                jc.setdefault("groups_%s_%s_%s" % (mode, ev, which), {})[gname] = dict(uring=u, portable=p, per_round=dp, median=mp, floor=fl, claimed=cs)
             out("\n| class | dso | symbol | group | uring | uring2 | portable | portable - uring (per round) | floor | claimed |\n"
                 "|---|---|---|---|---|---|---|---|---|---|\n")
             for k, med, mp, fl, claim, dp in sorted(rows, key=lambda r: -abs(r[2]))[:top]:
                 out("| %s | %s | `%s` | %s | %.0f | %.0f | %.0f | %.0f (%s) | %.0f | %s |\n" % (
                     k[0], k[1], k[2][:100], group(k[2], k[1], "u"), med[0], med[1], med[2], mp,
                     ", ".join("%.0f" % x for x in dp), fl, "yes" if claim else ""))
-            jc.setdefault("attribution_" + mode, dict(gap=gap, floor=gfl, claimed=csum, remainder=rem,
+            jc.setdefault("attribution_%s_%s_%s" % (mode, ev, which), dict(gap=gap, floor=gfl, claimed=csum, remainder=rem,
                                                       claimed_rows=[list(k) for k in ck]))
     if jout:
         json.dump(js, open(jout, "w"), indent=1, default=str)
