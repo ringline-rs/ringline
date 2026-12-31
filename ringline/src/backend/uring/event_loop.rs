@@ -1414,19 +1414,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             self.executor.wake_connect(conn_index, Err(err));
                         }
                         // Refuse every later send. When the pool ran out
-                        // flushing TLS output, the records it could not hold
-                        // are dropped and the stream has a gap; after a
-                        // rustls error, its fatal alert (queued above) is the
-                        // last record the peer accepts. (rustls refuses to
-                        // seal after that error by itself, and on an
-                        // established connection it only produces output
-                        // while reading for such an alert, a KeyUpdate reply
-                        // waiting for its next write; the flag does not rely
-                        // on either.) (On an accumulator
-                        // overflow the peer is being cut off; no reply is
-                        // owed.) The queue is kept so
-                        // that what was sealed before (and the alert) still
-                        // drains ahead of the Close.
+                        // flushing TLS output that a read produced (an
+                        // alert, a warning answering a TLS 1.2
+                        // renegotiation request, and on either engine
+                        // whatever else a read may yield), the records it
+                        // could not hold are dropped and the stream has a
+                        // gap. After a rustls error, any alert queued above
+                        // is the last record the peer should accept, and
+                        // the unbuffered engine may queue none. On an
+                        // accumulator overflow the peer is being cut off and
+                        // no reply is owed. The flag does not depend on
+                        // what rustls would refuse by itself. The queue is
+                        // kept so that what was sealed before (and an
+                        // alert) still drains ahead of the Close.
                         self.driver.send_queues[conn_index as usize].send_failed = true;
                         self.executor.wake_recv(conn_index);
                         self.driver.close_connection(conn_index);
@@ -5624,6 +5624,32 @@ mod tests {
             .is_none_or(|c| matches!(c.recv_mode, crate::connection::RecvMode::Closed))
     }
 
+    /// After a failed send, `DriverCtx::close` on a TLS connection seals no
+    /// close_notify (it would reach the peer after the gap) but still arms
+    /// the close_notify deadline, so a peer that stops reading cannot hold
+    /// the connection open: the deadline forces the Close.
+    #[test]
+    fn a_close_after_a_failed_send_arms_the_close_notify_deadline() {
+        let mut el = tls_test_loop();
+        let ci = accept_connection(&mut el);
+        let g = el.driver.connections.generation(ci);
+        let token = crate::handler::ConnToken::new(ci, g);
+        let (_ours, _peer_fd) = attach_socketpair(&mut el, ci);
+        let _peer = install_handshaked_tls_with_peer(&mut el, ci);
+        // A send is still in the kernel, so the close cannot commit at once.
+        el.driver.send_queues[ci as usize].in_flight = true;
+        el.driver.send_queues[ci as usize].send_failed = true;
+        el.driver.make_ctx().close(token);
+        let state = &el.driver.send_queues[ci as usize];
+        assert!(state.queue.is_empty(), "no close_notify is sealed");
+        assert!(state.close_pending);
+        assert!(
+            state.close_notify_deadline.is_some(),
+            "the deadline must be armed after a failed send too"
+        );
+        assert!(el.driver.close_notify_armed.contains(&ci));
+    }
+
     /// The control: with room in the pool, a two-record TLS send goes out
     /// whole and the peer decrypts it.
     #[test]
@@ -9313,6 +9339,76 @@ mod tests {
         assert_eq!(el.driver.send_queues[ci as usize].queue.len(), 1);
         let pushed = el.driver.ring.pushed_sqes();
         let ud = UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g));
+        el.test_dispatch_cqe(ud.raw(), 0, 0);
+        let state = &el.driver.send_queues[ci as usize];
+        assert!(!state.send_failed && !state.close_pending);
+        assert!(state.in_flight, "the queued send was not submitted");
+        assert!(el.driver.ring.pushed_sqes() > pushed);
+    }
+
+    /// 0 for a send that still has bytes left is an error (`WriteZero`), not
+    /// a completion: the plain and the coalesced arm each end the
+    /// connection, refuse later sends, release the send queued behind and
+    /// wake the sender with the error.
+    #[test]
+    fn a_zero_result_for_a_send_with_bytes_left_ends_the_connection() {
+        for case in ["Send", "SendMsgCoalesced"] {
+            let mut el = make_test_loop();
+            let ci = accept_connection(&mut el);
+            let g = el.driver.connections.generation(ci);
+            let ud = if case == "Send" {
+                let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
+                UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g))
+            } else {
+                let idx = alloc_coalesced_entry(&mut el, ci);
+                UserData::encode(OpTag::SendMsgCoalesced, ci, idx as u32)
+            };
+            let queued = built_copy_send(&mut el, ci, b"behind");
+            let queued_slot = queued.pool_slot;
+            el.driver.send_queues[ci as usize].queue.push_back(queued);
+            el.driver.send_queues[ci as usize].in_flight = true;
+            el.executor.send_waiters[ci as usize] = true;
+            el.test_dispatch_cqe(ud.raw(), 0, 0);
+            let state = &el.driver.send_queues[ci as usize];
+            assert!(state.send_failed, "{case}: later sends must be refused");
+            assert!(state.close_submitted, "{case}: the Close is committed");
+            assert!(state.queue.is_empty(), "{case}: the queue is dropped");
+            assert!(!el.driver.send_copy_pool.in_use(queued_slot), "{case}");
+            match &el.executor.io_results[ci as usize] {
+                Some(crate::runtime::IoResult::Send(Err(e))) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WriteZero, "{case}")
+                }
+                _ => panic!("{case}: the sender must get WriteZero"),
+            }
+        }
+    }
+
+    /// The coalesced arm's form of `an_empty_send_completing_with_zero_keeps_the_queue`:
+    /// an empty coalesced send completing with 0 is complete, and the send
+    /// queued behind it is submitted.
+    #[test]
+    fn an_empty_coalesced_send_completing_with_zero_keeps_the_queue() {
+        let mut el = make_test_loop();
+        let ci = accept_connection(&mut el);
+        let g = el.driver.connections.generation(ci);
+        let token = crate::handler::ConnToken::new(ci, g);
+        let (slot, ptr, len) = el.driver.send_copy_pool.copy_in(b"").unwrap();
+        let iov = [libc::iovec {
+            iov_base: ptr as *mut _,
+            iov_len: len as usize,
+        }];
+        let idx = el
+            .driver
+            .send_slab
+            .allocate_coalesced(ci, g, &iov, &[slot], len, true)
+            .unwrap()
+            .0;
+        assert_eq!(el.driver.send_slab.total_len(idx), 0);
+        el.driver.send_queues[ci as usize].in_flight = true;
+        el.driver.make_ctx().send(token, b"behind").unwrap();
+        assert_eq!(el.driver.send_queues[ci as usize].queue.len(), 1);
+        let pushed = el.driver.ring.pushed_sqes();
+        let ud = UserData::encode(OpTag::SendMsgCoalesced, ci, idx as u32);
         el.test_dispatch_cqe(ud.raw(), 0, 0);
         let state = &el.driver.send_queues[ci as usize];
         assert!(!state.send_failed && !state.close_pending);

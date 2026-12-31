@@ -51,9 +51,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 
 - io_uring: a reply sent after the peer's end of stream is delivered. A
-  close the runtime requested (the peer's FIN or close_notify, a read
-  error, the task returning) committed the Close before the task woken by
-  the end was polled: at once on a connection with nothing queued, and
+  close the peer or the runtime requested (the peer's FIN or close_notify,
+  a read error) committed the Close before the task woken by the end was
+  polled: at once on a connection with nothing queued, and
   from the completion of the last outstanding send when that completion
   came in the same batch as the end. A task that read to the end and then
   replied had its `send` refused: a 5-byte echo followed by a FIN lost 100
@@ -73,6 +73,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   I/O) once the pass in which the connection's last send completed has
   ended, since the Close is committed then. Send the reply in the poll
   that sees the end, or in the polls its own sends' completions wake.
+  A close the application asks for (`ConnCtx::close()`, the connection
+  task returning or panicking) is committed as before: at once when
+  nothing is outstanding, otherwise by the completion of the last
+  outstanding send, chain or shutdown, so a task that loops on awaited
+  sends is refused and the peer sees the end promptly, and a send made
+  after `close()` with nothing queued before it is refused. What was
+  queued before the close still goes out. After the peer's FIN or
+  close_notify, a task that keeps sending, each send in the poll the
+  previous one's completion woke, keeps the connection open for as long as
+  it does, as mio does for plaintext; until now io_uring refused its first
+  send. The connection ends when the task stops sending, returns or closes
+  it, or a send fails (as when the peer has closed its read side too).
 - io_uring: once a send has failed, no later send on that connection is
   accepted, since the stream has a gap. That covers an error completion, a
   resubmit or parked send that gave up after three full-SQ attempts, a
