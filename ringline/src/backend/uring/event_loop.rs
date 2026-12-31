@@ -947,6 +947,27 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         !self.driver.accumulators.data(conn_index).is_empty()
     }
 
+    /// The peer's end of stream on `conn_index` (a recv that read 0 bytes, or
+    /// a TLS close_notify). With `keep_open_after_peer_fin` on and the
+    /// connection established, ends the read half only
+    /// (`Driver::end_read_half`), wakes the reader and returns `true`.
+    /// Otherwise (the flag off, or a TLS handshake not yet complete, which
+    /// a FIN fails as with the flag off) does nothing and returns `false`:
+    /// the caller closes.
+    fn end_read_half_at_peer_end(&mut self, conn_index: u32) -> bool {
+        let keep = self.driver.keep_open_after_peer_fin
+            && self
+                .driver
+                .connections
+                .get(conn_index)
+                .is_some_and(|c| c.established);
+        if keep {
+            self.driver.end_read_half(conn_index);
+            self.executor.wake_recv(conn_index);
+        }
+        keep
+    }
+
     /// Completion of a fallback one-shot recv (`OpTag::RecvFallback`).
     ///
     /// The payload carries the fallback pool slot; the recorded
@@ -1012,8 +1033,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 .as_mut()
                 .expect("checked in_use above")
                 .release(slot);
-            self.executor.wake_recv(conn_index);
-            self.driver.close_connection(conn_index);
+            if !self.end_read_half_at_peer_end(conn_index) {
+                self.executor.wake_recv(conn_index);
+                self.driver.close_connection(conn_index);
+            }
             return;
         }
 
@@ -1209,12 +1232,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // them, a `ForwardToFuture` when it resolves, and the end of
                 // the task closes in any case. (TLS plaintext never lands in
                 // `recv_hold`; on a TLS `forward_to` it is `Owned` segments.)
-                // `keep_open_after_peer_fin`: the FIN ends the read half and
-                // closes nothing, whatever a forward still holds (the task's
-                // end closes). The task can reply from any later poll.
-                if self.driver.keep_open_after_peer_fin {
-                    self.driver.end_read_half(conn_index);
-                    self.executor.wake_recv(conn_index);
+                // `keep_open_after_peer_fin`: on an established connection the
+                // FIN ends the read half and closes nothing, whatever a forward
+                // still holds (the task's end closes). The task can reply from
+                // any later poll. A FIN mid-handshake closes, as below.
+                if self.end_read_half_at_peer_end(conn_index) {
                     return;
                 }
                 let ci = conn_index as usize;
@@ -1421,12 +1443,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             .as_mut()
                             .and_then(|t| t.get_mut(conn_index))
                             .is_some_and(|tc| tc.peer_sent_close_notify);
-                        if peer_closed {
-                            if self.driver.keep_open_after_peer_fin {
-                                self.driver.end_read_half(conn_index);
-                            } else {
-                                self.driver.close_connection(conn_index);
-                            }
+                        if peer_closed && !self.end_read_half_at_peer_end(conn_index) {
+                            self.driver.close_connection(conn_index);
                         }
                     }
                     crate::tls::TlsRecvResult::Ok => {
@@ -1463,12 +1481,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         self.driver.close_connection(conn_index);
                     }
                     crate::tls::TlsRecvResult::Closed => {
-                        self.executor.wake_recv(conn_index);
-                        if self.driver.keep_open_after_peer_fin {
-                            // The peer's close_notify ends the read half; the
-                            // FIN that follows it lands in the branch above.
-                            self.driver.end_read_half(conn_index);
-                        } else {
+                        // With the flag on, an established connection's
+                        // close_notify ends the read half; the FIN that
+                        // follows it lands in the result-0 branch above.
+                        if !self.end_read_half_at_peer_end(conn_index) {
+                            self.executor.wake_recv(conn_index);
                             self.driver.close_connection(conn_index);
                         }
                     }
@@ -1735,8 +1752,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         if result <= 0 {
             if result == 0 {
-                self.executor.wake_recv(conn_index);
-                self.driver.close_connection(conn_index);
+                // A TLS connection reaches this handler only before its
+                // handshake (it never decrypts, so none completes here), and
+                // the helper closes it.
+                if !self.end_read_half_at_peer_end(conn_index) {
+                    self.executor.wake_recv(conn_index);
+                    self.driver.close_connection(conn_index);
+                }
                 return;
             }
             let errno = -result;
@@ -1789,8 +1811,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let payload = msg_out.payload_data();
         if payload.is_empty() {
             // EOF via recvmsg.
-            self.executor.wake_recv(conn_index);
-            self.driver.close_connection(conn_index);
+            if !self.end_read_half_at_peer_end(conn_index) {
+                self.executor.wake_recv(conn_index);
+                self.driver.close_connection(conn_index);
+            }
             return;
         }
 
