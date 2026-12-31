@@ -144,8 +144,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // 2. Compute poll timeout from nearest timer deadline. Don't
             // block at all while tasks are already runnable (self-wakes
             // collected after the last poll pass, tasks woken from on_tick).
-            // First release the timer slots of sleeps dropped with a closed
-            // connection's task, so an idle worker does not hold them until
+            // First release what was dropped with a closed connection's
+            // task (timer slots, connects, process waits and spawns, closes
+            // made in destructors), so an idle worker does not hold it until
             // its next event (and, on mio, a released timer no longer sets
             // the poll timeout).
             crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
@@ -761,6 +762,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if result.is_ok() {
                 cs.recv_mode = RecvMode::Multi;
 
+                // The `ConnectFuture` was dropped while the connect was in
+                // flight, so no task will use the connection. Close it,
+                // plain or TLS, rather than leave it established with no
+                // owner. A connect with no future at all (`DriverCtx`) is
+                // not marked and stays open.
+                if cs.connect_abandoned {
+                    self.driver.close_connection(conn_index);
+                    return;
+                }
+
                 // Set TCP_NODELAY if configured.
                 if self.driver.tcp_nodelay
                     && let Some(ref stream) = self.driver.tcp_streams[idx]
@@ -1145,10 +1156,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Poll all tasks in the ready queue (both connection and standalone tasks).
     fn poll_ready_tasks(&mut self) {
-        // First release the timer slots of sleeps dropped outside a task
-        // poll (a closed connection's task), so tasks polled in this pass can
-        // reuse them. Before the driver state is installed below: the release
-        // takes `&mut` driver and executor.
+        // First release what was dropped outside a task poll (a closed
+        // connection's task): timer slots, connects, process waits and
+        // spawns, and closes made in destructors, so tasks polled in this
+        // pass see them released. Before the driver state is installed
+        // below: the release takes `&mut` driver and executor.
         crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
         // Form raw pointers once and access driver/executor exclusively through
         // them for the duration of this method. This avoids Stacked Borrows

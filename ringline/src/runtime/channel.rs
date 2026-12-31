@@ -8,7 +8,9 @@
 //!
 //! Sending and receiving must happen within the ringline executor (connection
 //! tasks or standalone tasks). The wakeup mechanism uses
-//! [`Executor::wake_task`] via the thread-local driver state.
+//! [`Executor::wake_task`] via the thread-local driver state. A wake outside a
+//! task poll (a sender or receiver dropped with its connection's task) goes on
+//! the worker's ready queue.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -21,14 +23,18 @@ use std::task::{Context, Poll};
 use super::CURRENT_TASK_ID;
 use super::io::try_with_state;
 
-/// Wake a task if a waiter is registered. Handles the case where we're
-/// called outside the executor (e.g. in a unit test or during drop after
-/// shutdown) by silently doing nothing.
+/// Wake a task if a waiter is registered. Outside a task poll (a sender or
+/// receiver dropped with its connection's task at connection teardown) the
+/// id goes on this worker's ready queue, which the executor drains on its
+/// next iteration; the channel is `!Send`, so this is the waiter's worker.
 fn wake_waiter(waiter: Option<u32>) {
     if let Some(id) = waiter {
-        try_with_state(|_driver, executor| {
+        let woken = try_with_state(|_driver, executor| {
             executor.wake_task(id);
         });
+        if woken.is_none() {
+            let _ = super::waker::READY_QUEUE.try_with(|q| q.borrow_mut().push_back(id));
+        }
     }
 }
 

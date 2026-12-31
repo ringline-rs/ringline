@@ -419,6 +419,8 @@ pub fn connect(addr: SocketAddr) -> io::Result<ConnectFuture> {
         Ok(ConnectFuture {
             conn_index: token.index,
             generation: token.generation,
+            owner: executor.timer_pool.id,
+            done: false,
         })
     })
 }
@@ -442,6 +444,8 @@ pub fn connect_with_timeout(addr: SocketAddr, timeout_ms: u64) -> io::Result<Con
         Ok(ConnectFuture {
             conn_index: token.index,
             generation: token.generation,
+            owner: executor.timer_pool.id,
+            done: false,
         })
     })
 }
@@ -467,6 +471,8 @@ pub fn connect_unix(path: impl AsRef<std::path::Path>) -> io::Result<ConnectFutu
         Ok(ConnectFuture {
             conn_index: token.index,
             generation: token.generation,
+            owner: executor.timer_pool.id,
+            done: false,
         })
     })
 }
@@ -500,6 +506,8 @@ pub fn connect_tls(addr: SocketAddr, server_name: &str) -> io::Result<ConnectFut
         Ok(ConnectFuture {
             conn_index: token.index,
             generation: token.generation,
+            owner: executor.timer_pool.id,
+            done: false,
         })
     })
 }
@@ -533,6 +541,8 @@ pub fn connect_tls_with_timeout(
         Ok(ConnectFuture {
             conn_index: token.index,
             generation: token.generation,
+            owner: executor.timer_pool.id,
+            done: false,
         })
     })
 }
@@ -1730,6 +1740,8 @@ impl ConnCtx {
             Ok(ConnectFuture {
                 conn_index: token.index,
                 generation: token.generation,
+                owner: executor.timer_pool.id,
+                done: false,
             })
         })
     }
@@ -1751,6 +1763,8 @@ impl ConnCtx {
             Ok(ConnectFuture {
                 conn_index: token.index,
                 generation: token.generation,
+                owner: executor.timer_pool.id,
+                done: false,
             })
         })
     }
@@ -1770,6 +1784,8 @@ impl ConnCtx {
             Ok(ConnectFuture {
                 conn_index: token.index,
                 generation: token.generation,
+                owner: executor.timer_pool.id,
+                done: false,
             })
         })
     }
@@ -1899,6 +1915,8 @@ impl ConnCtx {
             Ok(ConnectFuture {
                 conn_index: token.index,
                 generation: token.generation,
+                owner: executor.timer_pool.id,
+                done: false,
             })
         })
     }
@@ -1924,6 +1942,8 @@ impl ConnCtx {
             Ok(ConnectFuture {
                 conn_index: token.index,
                 generation: token.generation,
+                owner: executor.timer_pool.id,
+                done: false,
             })
         })
     }
@@ -1954,23 +1974,23 @@ impl ConnCtx {
     /// Close this connection.
     ///
     /// Does nothing if the connection has already been released (its slot may
-    /// now hold another connection), or when called outside the worker's
-    /// executor.
+    /// now hold another connection). Called outside a task poll, such as from
+    /// a destructor run when a connection's task is dropped at connection
+    /// teardown, the close is queued and made before the worker's next
+    /// task-poll pass.
     pub fn close(&self) {
-        let opt_non_null = CURRENT_DRIVER.with(|c| c.get());
-        if opt_non_null.is_none() {
-            return;
+        match CURRENT_DRIVER.with(|c| c.get()) {
+            Some(mut non_null) => {
+                let state = unsafe { non_null.as_mut() };
+                let driver = unsafe { &mut *state.driver.as_mut() };
+                close_by_app(driver, self.conn_index, self.generation);
+            }
+            // `ConnCtx` is `!Send`, so this thread is the connection's worker.
+            None => crate::runtime::defer_release(crate::runtime::Orphan::Close {
+                conn_index: self.conn_index,
+                generation: self.generation,
+            }),
         }
-        let mut non_null = opt_non_null.unwrap();
-        let state = unsafe { non_null.as_mut() };
-        let driver = unsafe { &mut *state.driver.as_mut() };
-        if driver.connections.generation(self.conn_index) != self.generation {
-            return;
-        }
-        #[cfg(has_io_uring)]
-        driver.close_by_app(self.conn_index);
-        #[cfg(not(has_io_uring))]
-        driver.close_connection(self.conn_index);
     }
 
     /// Access peer address.
@@ -3914,57 +3934,128 @@ impl Drop for DirectEchoFuture {
 
 /// Future that awaits an outbound TCP connection. The connect SQE was submitted
 /// eagerly by [`ConnCtx::connect`] — this future waits for the CQE result.
+///
+/// Dropped before it resolves, the connection is given up: closed now if the
+/// connect has completed, or by the completion handler when it does. Dropped
+/// outside a task poll (with its connection's task, at connection teardown),
+/// this happens before the event loop's next task-poll pass.
 pub struct ConnectFuture {
     conn_index: u32,
     generation: u32,
+    /// The worker whose connection table holds `conn_index`
+    /// (`timer_pool_id`).
+    owner: usize,
+    /// Resolved: the connection belongs to the returned `ConnCtx`, or the
+    /// connect failed.
+    done: bool,
 }
 
 impl Future for ConnectFuture {
     type Output = io::Result<ConnCtx>;
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<ConnCtx>> {
-        with_state(|driver, executor| {
+        let this = self.get_mut();
+        let (conn_index, generation) = (this.conn_index, this.generation);
+        let poll = with_state(|driver, executor| {
             // Slot-reuse safety.
-            if driver.connections.generation(self.conn_index) != self.generation {
+            if driver.connections.generation(conn_index) != generation {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "connection closed",
                 )));
             }
-            match executor.io_results[self.conn_index as usize].take() {
+            match executor.io_results[conn_index as usize].take() {
                 Some(IoResult::Connect(result)) => match result {
-                    Ok(()) => Poll::Ready(Ok(ConnCtx::new(self.conn_index, self.generation))),
+                    Ok(()) => Poll::Ready(Ok(ConnCtx::new(conn_index, generation))),
                     Err(e) => Poll::Ready(Err(e)),
                 },
                 _ => {
                     // Not ready yet — re-register waiter.
-                    executor.connect_waiters[self.conn_index as usize] = true;
+                    executor.connect_waiters[conn_index as usize] = true;
                     Poll::Pending
                 }
             }
-        })
+        });
+        if poll.is_ready() {
+            this.done = true;
+        }
+        poll
     }
 }
 
 impl Drop for ConnectFuture {
     fn drop(&mut self) {
-        let opt_non_null = CURRENT_DRIVER.with(|c| c.get());
-        if opt_non_null.is_none() {
+        if self.done {
             return;
         }
-        let mut non_null = opt_non_null.unwrap();
-        let state = unsafe { non_null.as_mut() };
-        let driver = unsafe { &mut *state.driver.as_mut() };
-        // Don't clear another connection's waiter flag if the slot has
-        // already been reused. (Quite rare for connect: drop usually
-        // happens before any close/reuse cycle on the same slot, but
-        // belt-and-suspenders.)
-        if driver.connections.generation(self.conn_index) != self.generation {
-            return;
+        match CURRENT_DRIVER.with(|c| c.get()) {
+            Some(mut non_null) => {
+                let state = unsafe { non_null.as_mut() };
+                let driver = unsafe { &mut *state.driver.as_mut() };
+                let executor = unsafe { &mut *state.executor.as_mut() };
+                // Only the owning worker's table holds the connection.
+                // Dropped elsewhere (the future is `Send`), it stays there.
+                if timer_pool_id(executor) == self.owner {
+                    release_connect(driver, executor, self.conn_index, self.generation);
+                }
+            }
+            // Outside a task poll (a connection's task dropped at teardown).
+            None => crate::runtime::defer_release(crate::runtime::Orphan::Connect {
+                owner: self.owner,
+                conn_index: self.conn_index,
+                generation: self.generation,
+            }),
         }
-        let executor = unsafe { &mut *state.executor.as_mut() };
-        executor.connect_waiters[self.conn_index as usize] = false;
     }
+}
+
+/// Give up an outbound connection whose `ConnectFuture` was dropped before it
+/// resolved. Still connecting: clear the waiter, and the completion handler
+/// closes the connection when the connect completes. Already connected (the
+/// future had not been polled since, or a TLS handshake is in progress):
+/// close it now, since no task will.
+pub(crate) fn release_connect(
+    driver: &mut crate::backend::Driver,
+    executor: &mut crate::runtime::Executor,
+    conn_index: u32,
+    generation: u32,
+) {
+    // The slot may already hold another connection.
+    if driver.connections.generation(conn_index) != generation {
+        return;
+    }
+    let idx = conn_index as usize;
+    executor.connect_waiters[idx] = false;
+    executor.io_results[idx] = None;
+    let connecting = match driver.connections.get_mut(conn_index) {
+        Some(c) => {
+            let connecting = matches!(c.recv_mode, crate::connection::RecvMode::Connecting);
+            // mio's completion handler closes only a connect marked
+            // abandoned; one with no future (`DriverCtx::connect`) stays open.
+            #[cfg(not(has_io_uring))]
+            if connecting {
+                c.connect_abandoned = true;
+            }
+            connecting
+        }
+        None => return,
+    };
+    if !connecting {
+        // As `ConnCtx::close`: the owner gave the connection up.
+        close_by_app(driver, conn_index, generation);
+    }
+}
+
+/// Close a connection the application gave up (`ConnCtx::close`), unless its
+/// slot now holds another connection.
+pub(crate) fn close_by_app(driver: &mut crate::backend::Driver, conn_index: u32, generation: u32) {
+    if driver.connections.generation(conn_index) != generation {
+        return;
+    }
+    #[cfg(has_io_uring)]
+    driver.close_by_app(conn_index);
+    #[cfg(not(has_io_uring))]
+    driver.close_connection(conn_index);
 }
 
 // ── Sleep ────────────────────────────────────────────────────────────

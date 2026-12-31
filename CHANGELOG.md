@@ -276,6 +276,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   other than the one that armed it, such as a later runtime's worker, no
   longer touches that worker's timer slot of the same index. Polled there,
   it could resolve early on that worker's timer; it now stays pending.
+- `ringline`: a `oneshot::Sender`, the last `mpsc::Sender`, an
+  `mpsc::Receiver` or an `mpsc` `SendFuture` dropped with its connection's
+  task wakes the task on the other end. The task is dropped at connection
+  teardown, outside any task poll, where the wake was lost: the other side
+  stayed parked until something else polled it (a receiver behind a 5 s
+  `timeout` saw the closed channel only when the timeout fired), or for
+  ever. The wake now goes on the worker's ready queue. Backport of the
+  channel part of #578.
+- `ringline`: an outbound connect whose `ConnectFuture` is dropped with its
+  connection's task is closed. The task is dropped at connection teardown,
+  outside any task poll, where the future left its waiter set, so on
+  io_uring the guard that closes an abandoned connect let the connection
+  through, and it stayed open with no owner until the peer closed it; mio
+  had no such guard. A `ConnectFuture` dropped unresolved (at teardown or
+  in a task poll) now closes a connection that has connected, or, while
+  the connect is in flight, the connection is closed when the connect
+  completes. On mio a connect made with `DriverCtx::connect` (no future)
+  still stays open when it completes; io_uring closes such a connect, as
+  before. Backport of the connect part of #578.
+- `ringline` (io_uring): a `Child::wait` future dropped with its
+  connection's task leaves no waiter behind, and an exit completion that
+  arrives with no waiter is no longer stored. The task is dropped at
+  connection teardown, outside any task poll, where the future removed
+  nothing; when the child exited, its result was stored with no future to
+  take it and stayed for the worker's lifetime. Backport of the wait part
+  of #578.
+- `ringline`: a `process::Command::spawn` future dropped with its
+  connection's task removes its entry, and closes the child's pidfd if the
+  spawn's result had arrived. The task is dropped at connection teardown,
+  outside any task poll, where the future removed nothing, so each such
+  spawn kept its child's pidfd open for the worker's lifetime (10 of 10 in
+  a test). Backport of the spawn part of #578.
+- `ringline`: `ConnCtx::close` called outside a task poll, such as from a
+  destructor run when a connection's task is dropped at connection
+  teardown, closes the connection. It did nothing there, so a connection a
+  torn-down task owned and closed on drop (a proxy's upstream, say) stayed
+  open. The close is now queued and made before the worker's next
+  task-poll pass, as a close the application asked for.
 - A stopped runtime's acceptor no longer takes a connection meant for a
   socket opened after the shutdown. `ShutdownHandle::shutdown` closed the
   listening descriptor while the acceptor thread could still use its number;

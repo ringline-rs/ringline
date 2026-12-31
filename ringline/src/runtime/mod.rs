@@ -433,6 +433,40 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Something a future owned by a connection's task must release when the
+/// task is dropped at connection teardown, outside any task poll, where the
+/// driver is not reachable. Each `owner` names the worker that holds it
+/// (`io::timer_pool_id`); [`release_orphans`] on another worker skips it.
+pub(crate) enum Orphan {
+    /// A `ConnectFuture`'s outbound connection.
+    Connect {
+        owner: usize,
+        conn_index: u32,
+        generation: u32,
+    },
+    /// A `Child::wait` future's `pidfd_waiters` and `pidfd_results` entries.
+    Wait { owner: usize, seq: u32 },
+    /// A `SpawnFuture`'s `pending_spawns` entry, and with it a delivered
+    /// child's pidfd.
+    Spawn { owner: usize, request_id: u64 },
+    /// A `ConnCtx::close` called outside a task poll. `ConnCtx` is `!Send`,
+    /// so it was queued on the connection's worker.
+    Close { conn_index: u32, generation: u32 },
+}
+
+thread_local! {
+    static ORPHANS: std::cell::RefCell<Vec<Orphan>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Queue `orphan` for [`release_orphans`], which the event loop calls at the
+/// start of every task-poll pass and before it waits for I/O. Entries queued
+/// after the worker's last loop iteration are never released; the worker's
+/// tables go with it.
+pub(crate) fn defer_release(orphan: Orphan) {
+    let _ = ORPHANS.try_with(|orphans| orphans.borrow_mut().push(orphan));
+}
+
 /// Queue a dropped `ForwardToFuture` for [`release_orphans`].
 #[cfg(has_io_uring)]
 pub(crate) fn defer_forward_drop(owner: usize, conn_index: u32, generation: u32) {
@@ -447,10 +481,47 @@ pub(crate) fn defer_timer_release(orphan: OrphanTimer) {
     let _ = ORPHAN_TIMERS.try_with(|orphans| orphans.borrow_mut().push(orphan));
 }
 
-/// Release the timer slots queued with [`defer_timer_release`], and stop the
-/// forwards queued with `defer_forward_drop`. Must not be called while
-/// `CURRENT_DRIVER` aliases `driver`/`executor`.
+/// Release the timer slots queued with [`defer_timer_release`] and what was
+/// queued with [`defer_release`], and stop the forwards queued with
+/// `defer_forward_drop`. Must not be called while `CURRENT_DRIVER` aliases
+/// `driver`/`executor`.
 pub(crate) fn release_orphans(driver: &mut crate::backend::Driver, executor: &mut Executor) {
+    let queued = ORPHANS.with(|orphans| {
+        let mut orphans = orphans.borrow_mut();
+        if orphans.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *orphans)
+        }
+    });
+    let worker = io::timer_pool_id(executor);
+    for orphan in queued {
+        match orphan {
+            Orphan::Connect {
+                owner,
+                conn_index,
+                generation,
+            } => {
+                if owner == worker {
+                    io::release_connect(driver, executor, conn_index, generation);
+                }
+            }
+            Orphan::Wait { owner, seq } => {
+                if owner == worker {
+                    executor.release_wait(seq);
+                }
+            }
+            Orphan::Spawn { owner, request_id } => {
+                if owner == worker {
+                    crate::process::release_spawn(executor, request_id);
+                }
+            }
+            Orphan::Close {
+                conn_index,
+                generation,
+            } => io::close_by_app(driver, conn_index, generation),
+        }
+    }
     let orphans = ORPHAN_TIMERS.with(|orphans| {
         let mut orphans = orphans.borrow_mut();
         if orphans.is_empty() {
@@ -824,10 +895,19 @@ impl Executor {
     /// Wake a task waiting for pidfd poll completion (child process exit).
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub(crate) fn wake_pidfd(&mut self, seq: u32, result: i32) {
-        self.pidfd_results.insert(seq, result);
+        // The waiter is registered from `Child::wait` until its completion
+        // arrives or the future is released; with none, nothing will take
+        // the result.
         if let Some(task_id) = self.pidfd_waiters.remove(&seq) {
+            self.pidfd_results.insert(seq, result);
             self.wake_task(task_id);
         }
+    }
+
+    /// Remove a dropped `Child::wait` future's waiter and result.
+    pub(crate) fn release_wait(&mut self, seq: u32) {
+        self.pidfd_waiters.remove(&seq);
+        self.pidfd_results.remove(&seq);
     }
 
     /// Deliver a blocking response and wake the waiting task.
@@ -899,6 +979,20 @@ mod tests {
         exec.task_slab.park(2, fut);
         assert!(exec.wake_task(2));
         assert!(exec.task_slab.take_ready(2).is_some());
+    }
+
+    /// A pidfd completion that arrives after its `WaitFuture` was dropped,
+    /// with no waiter left, is not stored: nothing would remove it.
+    #[test]
+    fn a_pidfd_completion_with_no_waiter_is_not_stored() {
+        let mut exec = Executor::new(8, 8, 8, 0, 0);
+        exec.wake_pidfd(5, 0);
+        assert!(!exec.pidfd_results.contains_key(&5));
+
+        // With a waiter, the result is stored for the future to take.
+        exec.pidfd_waiters.insert(6, 0);
+        exec.wake_pidfd(6, 0);
+        assert_eq!(exec.pidfd_results.get(&6), Some(&0));
     }
 
     #[test]

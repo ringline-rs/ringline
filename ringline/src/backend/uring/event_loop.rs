@@ -218,9 +218,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // on_tick): submit SQEs but return immediately so the ready
             // queue is polled now instead of after the next CQE or tick
             // timeout (indefinitely, with tick_timeout_us = 0).
-            // First release the timer slots of sleeps dropped with a closed
-            // connection's task, so an idle worker does not hold them until
-            // its next event.
+            // First release what was dropped with a closed connection's
+            // task (timer slots, forwards, connects, process waits and
+            // spawns, closes made in destructors), so an idle worker does
+            // not hold it until its next event.
             crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
             self.close_ownerless_fins();
             self.executor.collect_wakeups();
@@ -504,10 +505,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Poll all tasks in the ready queue (both connection and standalone tasks).
     fn poll_ready_tasks(&mut self) {
-        // First release the timer slots of sleeps dropped outside a task
-        // poll (a closed connection's task), so tasks polled in this pass can
-        // reuse them. Before the driver state is installed below: the release
-        // takes `&mut` driver and executor.
+        // First release what was dropped outside a task poll (a closed
+        // connection's task): timer slots, forwards, connects, process waits
+        // and spawns, and closes made in destructors, so tasks polled in this
+        // pass see them released. Before the driver state is installed
+        // below: the release takes `&mut` driver and executor.
         crate::runtime::release_orphans(&mut self.driver, &mut self.executor);
         // Form raw pointers once and access driver/executor exclusively through
         // them for the duration of this method. This avoids Stacked Borrows
@@ -12290,6 +12292,38 @@ mod tests {
             !el.executor.timer_pool.is_fired(slot),
             "stale timer should not be fired"
         );
+    }
+
+    /// A `Child::wait` future dropped outside a task poll (a closed
+    /// connection's task) leaves no waiter, and the exit completion that
+    /// arrives later is not stored.
+    #[test]
+    fn orphaned_wait_leaves_no_waiter_or_result() {
+        let mut el = make_test_loop();
+        // Any pollable descriptor stands in for the pidfd.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let child = crate::process::Child::for_test(0, fd);
+        let wait = with_driver_state(&mut el, || child.wait().expect("submit the wait"));
+        let seqs: Vec<u32> = el.executor.pidfd_waiters.keys().copied().collect();
+        assert_eq!(seqs.len(), 1);
+        let seq = seqs[0];
+
+        // Dropped with no driver installed: queued, then released.
+        drop(wait);
+        crate::runtime::release_orphans(&mut el.driver, &mut el.executor);
+        assert!(
+            !el.executor.pidfd_waiters.contains_key(&seq),
+            "the dropped wait's waiter is still registered"
+        );
+
+        // The exit completion arrives late: nothing is left to take it.
+        el.executor.wake_pidfd(seq, 0);
+        assert!(
+            !el.executor.pidfd_results.contains_key(&seq),
+            "a completion with no waiter was stored"
+        );
+        drop(child);
     }
 
     /// A sleep dropped outside a task poll (a closed connection's task) is
