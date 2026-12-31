@@ -73,13 +73,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   I/O) once the pass in which the connection's last send completed has
   ended, since the Close is committed then. Send the reply in the poll
   that sees the end, or in the polls its own sends' completions wake.
+  Also still lost, as before this change: a reply sent after a
+  `forward_to` that was started once the peer's FIN had been processed.
   A close the application asks for (`ConnCtx::close()`, the connection
   task returning or panicking) is committed as before: at once when
   nothing is outstanding, otherwise by the completion of the last
-  outstanding send, chain or shutdown, so a task that loops on awaited
-  sends is refused and the peer sees the end promptly, and a send made
-  after `close()` with nothing queued before it is refused. What was
-  queued before the close still goes out. After the peer's FIN or
+  outstanding send, chain or shutdown. So a send made after `close()`
+  with nothing queued before it is refused, and a task that loops on
+  awaited sends is refused and the peer sees the end promptly, as long as
+  no other send of that connection is outstanding when the task's send
+  completes; while one is, that completion is not the last, and the
+  task's next send is accepted. What was queued before the close still
+  goes out. After the peer's FIN or
   close_notify, a task that keeps sending, each send in the poll the
   previous one's completion woke, keeps the connection open for as long as
   it does, as mio does for plaintext; until now io_uring refused its first

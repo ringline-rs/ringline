@@ -2,9 +2,9 @@
 //! send land in one completion batch: the task the FIN woke still gets its
 //! reply delivered. The worker is held in `on_tick` while the client takes
 //! what the kernel holds and sends its FIN, so the rest of a large first
-//! send and the FIN complete together. On io_uring the send's completion
-//! used to commit the Close inside the completion drain, before the task
-//! was polled, so its reply was refused (#771).
+//! send and the FIN complete together. The send's completion must not
+//! commit the Close inside the completion drain, before the task is
+//! polled, or the task's reply is refused (#771).
 
 #![allow(clippy::manual_async_fn)]
 

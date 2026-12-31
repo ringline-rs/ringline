@@ -1,15 +1,15 @@
 //! A close the application asks for (`ConnCtx::close()`, or the connection
-//! task returning) is committed as soon as nothing is outstanding: a task
-//! that loops on awaited sends is refused, and the peer sees the end
-//! promptly, plaintext and TLS. A send made after `close()` in the same
-//! poll, with nothing queued before it, is refused (io_uring; mio accepts
-//! and delivers it, as it always has).
+//! task returning or panicking) is committed as soon as nothing is
+//! outstanding: a task that loops on awaited sends is refused, and the peer
+//! sees the end promptly, plaintext and TLS. A send made after `close()` in
+//! the same poll, with nothing queued before it, is refused (io_uring; mio
+//! accepts and delivers it).
 //!
 //! The deferral that lets a task reply after the peer's end of stream
-//! (#371) is for a close the peer or the runtime asked for. On io_uring it
-//! used to apply to the application's close as well, so each awaited send's
-//! completion deferred the Close again, the writer polled first and sent
-//! once more, and the connection stayed open for as long as the writer went
+//! (#371) is for a close the peer or the runtime asked for, and must not
+//! apply to the application's close: each awaited send's completion would
+//! defer the Close again, the writer would be polled first and send once
+//! more, and the connection would stay open for as long as the writer went
 //! on.
 
 #![allow(clippy::manual_async_fn)]
@@ -30,6 +30,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 const MODE_CLOSE_WRITER: u8 = 0;
 const MODE_RETURN_WRITER: u8 = 1;
 const MODE_CLOSE_SEND: u8 = 2;
+const MODE_PANIC_WRITER: u8 = 3;
 
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// When the connection task closed (or returned).
@@ -93,6 +94,9 @@ impl AsyncEventHandler for AppClose {
                 // Stay alive, so the close is `close()`'s and not the
                 // task's return.
                 ringline::sleep(WRITER_LIMIT + Duration::from_secs(1)).await;
+            }
+            if mode == MODE_PANIC_WRITER {
+                panic!("app_close_commits: the connection task panics on purpose");
             }
         }
     }
@@ -294,9 +298,18 @@ fn task_return_refuses_a_looping_writer_tls() {
     writer_case(MODE_RETURN_WRITER, true);
 }
 
+#[test]
+fn task_panic_refuses_a_looping_writer_plaintext() {
+    writer_case(MODE_PANIC_WRITER, false);
+}
+
+#[test]
+fn task_panic_refuses_a_looping_writer_tls() {
+    writer_case(MODE_PANIC_WRITER, true);
+}
+
 // mio accepts a send made after `close()` and delivers it before the
-// end; it did so before the #371 backport too, and its close is not
-// changed here.
+// end.
 #[cfg(has_io_uring)]
 #[test]
 fn a_send_after_close_in_the_same_poll_is_refused_plaintext() {
@@ -304,8 +317,7 @@ fn a_send_after_close_in_the_same_poll_is_refused_plaintext() {
 }
 
 // mio accepts a send made after `close()` and delivers it before the
-// end; it did so before the #371 backport too, and its close is not
-// changed here.
+// end.
 #[cfg(has_io_uring)]
 #[test]
 fn a_send_after_close_in_the_same_poll_is_refused_tls() {

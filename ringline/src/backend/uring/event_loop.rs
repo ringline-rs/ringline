@@ -400,14 +400,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             drop(guard);
 
             // Finalize every close registered this iteration — by
-            // `close_connection` from a CQE handler or the task-exit arm, by
-            // `DriverCtx::close`, or by `defer_finalize_close` from the
-            // completion that drained the connection's sends, chain or
-            // `Shutdown`. Deliberately after `poll_ready_tasks`, so a task
-            // woken by the peer's FIN gets its poll and a send it queues
-            // there drains before the Close is committed (#371, #771).
-            // try_finalize_close is guarded, so a connection with work still
-            // outstanding waits for the completion that registers it again.
+            // `close_connection` from a CQE handler, by `DriverCtx::close`,
+            // or by `defer_finalize_close` from the completion that drained
+            // the connection's sends, chain or `Shutdown`. Deliberately after
+            // `poll_ready_tasks`, so a task woken by the peer's FIN gets its
+            // poll and a send it queues there drains before the Close is
+            // committed (#371, #771). try_finalize_close is guarded, so a
+            // connection with work still outstanding waits for the
+            // completion that drains it: that completion registers it again,
+            // or, for an application's close (`close_by_app`, which
+            // `DriverCtx::close` also sets), commits it. Other application
+            // closes (`ConnCtx::close()`, the task's return or panic) are
+            // committed by `Driver::close_by_app` or by that completion and
+            // are not registered here.
             self.finalize_pending_closes();
 
             // Record work-phase (everything except the blocking wait) duration.
@@ -6700,7 +6705,7 @@ mod tests {
             UserData::send_payload(slot, generation),
         );
         // An application's close: the CQE commits it at once, before any
-        // task is polled, as before the #371 backport.
+        // task is polled.
         el.test_dispatch_cqe(ud.raw(), b"in flight".len() as i32, 0);
         assert!(
             !el.driver.send_queues[conn_index as usize].close_pending
@@ -8811,9 +8816,9 @@ mod tests {
         );
     }
 
-    /// #371: a close requested by the driver (peer FIN, read error, task
-    /// exit) must not commit the Close SQE synchronously — the task gets its
-    /// poll window first. The event loop's end-of-iteration drain of
+    /// #371: a close the peer or the runtime requests (`close_connection`:
+    /// peer FIN, close_notify, read error) must not commit the Close SQE
+    /// synchronously — the task gets its poll window first. The event loop's end-of-iteration drain of
     /// `pending_finalize_closes` commits it, and a send queued before the
     /// drain goes out before the Close.
     #[test]
@@ -9146,10 +9151,9 @@ mod tests {
     }
 
     /// An application's close (`close_by_app`: `ConnCtx::close()`, a task's
-    /// return or panic) is committed as before the #371 backport: at once
-    /// when nothing is outstanding, otherwise by the completion that ends
-    /// the last outstanding send, chain or `Shutdown`, not by the
-    /// end-of-iteration drain. Also when the peer's FIN registered the close
+    /// return or panic) is committed at once when nothing is outstanding,
+    /// otherwise by the completion that ends the last outstanding send,
+    /// chain or `Shutdown`, not by the end-of-iteration drain. Also when the peer's FIN registered the close
     /// first. The drain that follows commits nothing more.
     #[test]
     fn an_application_close_is_committed_without_the_drain() {
@@ -9218,6 +9222,44 @@ mod tests {
             let pushed = el.driver.ring.pushed_sqes();
             el.finalize_pending_closes();
             assert_eq!(el.driver.ring.pushed_sqes(), pushed, "{case}: a second SQE");
+        }
+    }
+
+    /// `DriverCtx::close` after the peer's FIN requested the close takes it
+    /// over as an application's close: the completion of the outstanding
+    /// send commits the Close at once instead of registering it for the
+    /// end-of-iteration drain, as when nothing had requested it before.
+    #[test]
+    fn driver_ctx_close_takes_over_a_close_the_peer_requested() {
+        for after_fin in [false, true] {
+            let mut el = make_test_loop();
+            let ci = accept_connection(&mut el);
+            let g = el.driver.connections.generation(ci);
+            let slot = el.driver.send_copy_pool.copy_in(b"queued").unwrap().0;
+            el.driver.send_queues[ci as usize].in_flight = true;
+            if after_fin {
+                // The peer's FIN: the close is pending behind the send.
+                el.driver.close_connection(ci);
+                assert!(el.driver.send_queues[ci as usize].close_pending);
+                assert!(!el.driver.send_queues[ci as usize].close_by_app);
+            }
+            el.driver
+                .make_ctx()
+                .close(crate::handler::ConnToken::new(ci, g));
+            assert!(
+                el.driver.send_queues[ci as usize].close_by_app,
+                "after_fin {after_fin}: DriverCtx::close marks an application's close"
+            );
+            // The drain that follows the callback waits for the send.
+            el.finalize_pending_closes();
+            assert!(!el.driver.send_queues[ci as usize].close_submitted);
+            let ud = UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g));
+            el.test_dispatch_cqe(ud.raw(), b"queued".len() as i32, 0);
+            assert!(
+                el.driver.send_queues[ci as usize].close_submitted,
+                "after_fin {after_fin}: the send's completion commits the close"
+            );
+            assert!(!el.driver.pending_finalize_closes.contains(&ci));
         }
     }
 
@@ -12701,8 +12743,8 @@ mod tests {
 
     /// A handshake past its limit has no task to poll, so its close must
     /// not wait for a task's poll window: `check_handshake_deadlines`
-    /// commits the Close itself, and the end-of-iteration drain that the
-    /// #371 backport added does not submit a second one.
+    /// commits the Close itself, and the end-of-iteration drain does not
+    /// submit a second one.
     #[test]
     fn a_handshake_limit_close_is_committed_without_a_task_poll() {
         let mut el = make_test_loop();

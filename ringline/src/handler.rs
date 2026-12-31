@@ -583,8 +583,9 @@ impl<'a> DriverCtx<'a> {
     ///
     /// The close is serialized behind the connection's outstanding work:
     /// queued and in-flight sends drain first (their bytes still reach the
-    /// wire), then the deferred Close SQE is submitted by the event loop's
-    /// `try_finalize_close`. An earlier version drained the queue without
+    /// wire), then the deferred Close SQE is submitted by
+    /// `try_finalize_close`: from the event loop's drain after this callback
+    /// returns, or from the completion of the last outstanding work. An earlier version drained the queue without
     /// submitting it, forced `in_flight = false` while a send SQE was still
     /// in the kernel, and submitted Close directly — orphaning the send's
     /// CQE past its connection slot's lifetime.
@@ -594,10 +595,10 @@ impl<'a> DriverCtx<'a> {
                 return;
             }
             // The application asked for this close: the completion that
-            // drains the last outstanding send commits it at once, as
-            // before the #371 backport (`Driver::close_by_app`). Set before
-            // the guard below, so it also takes over a close the peer's FIN
-            // registered for the end-of-iteration drain.
+            // drains the last outstanding send commits it at once
+            // (`Driver::close_by_app`), rather than registering it for the
+            // end-of-iteration drain. Set before the guard below, so it also
+            // takes over a close the peer's FIN registered for that drain.
             self.send_queues[conn.index as usize].close_by_app = true;
             // Already closing (e.g. a task-side close raced this one):
             // re-running would queue a duplicate close_notify and, after the
@@ -649,9 +650,9 @@ impl<'a> DriverCtx<'a> {
             }
 
             // Defer the Close behind whatever is outstanding; the event loop
-            // re-drives try_finalize_close after this callback returns, and
-            // the completion that drains the last outstanding send registers
-            // it again (`defer_finalize_close`).
+            // re-drives try_finalize_close after this callback returns, and,
+            // `close_by_app` being set, the completion that drains the last
+            // outstanding send commits it (`defer_finalize_close`).
             self.send_queues[conn.index as usize].close_pending = true;
             if !self.pending_finalize_closes.contains(&conn.index) {
                 self.pending_finalize_closes.push(conn.index);
