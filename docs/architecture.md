@@ -66,7 +66,9 @@ entry point; `on_tick` is a synchronous callback inside the worker loop.
 The auxiliary thread names are `rl-rslv-{i}` (resolver), `rl-spwn-{i}`
 (process spawner), `rl-blok-{i}` (blocking pool), and, on Mio (outside
 `ringline_uring_backend`), `rl-disk-{worker_index}-{i}`, since each worker has
-its own disk-I/O pool.
+its own disk-I/O pool. In merged accept mode (`unstable-accept`) on io_uring,
+`rl-reap` starts once a worker that stopped while the runtime ran on has
+drained; it closes what reaches the stopped workers' sockets (below).
 Linux keeps the first 15 bytes of a thread name. A name with one index fits
 up to a 7-digit index; a disk-I/O name fits while its two indexes have 6
 digits between them.
@@ -398,7 +400,7 @@ an accept error within 10 ms. Each listener's sockets are owned
 by a shared `ListenerSockets`. Every thread that passes their fd numbers to a
 syscall holds it, and the sockets close when the last holder drops it: after
 shutdown, when the acceptor thread or, in merged accept mode
-(`unstable-accept`), the workers exit. Dropping `Runtime` invokes the same idempotent path. io_uring workers
+(`unstable-accept`), the workers and the `rl-reap` thread exit. Dropping `Runtime` invokes the same idempotent path. io_uring workers
 observe shutdown after draining a CQE batch and run backend shutdown drainage;
 Mio workers finish the current event/task/send/close cycle before returning.
 
@@ -431,7 +433,15 @@ its ring or poll, such as `EBADR` when the kernel dropped completions. It leaves
 the accept rotation, closes its connections (on io_uring through
 `run_shutdown`), and wakes `Runtime::wait_on_signal` with
 `Signal::WorkerExited`, which shuts the runtime down so a supervisor can restart
-the process. `Runtime::next_signal` returns the same events without shutting
+the process. In merged accept mode (`unstable-accept`) on io_uring, its
+`SO_REUSEPORT` sockets stay bound, since closing one would reorder the group
+the steering program indexes. A handshake whose SYN chose such a socket before
+the steering changed can finish on it after the worker has drained, so from
+then on the `rl-reap` thread accepts and closes whatever reaches them, until
+the runtime shuts down or stops accepting; it waits 10 ms after an
+`EMFILE`-class accept error, as the acceptor does, and keeps the socket. A
+worker that stops itself with `request_shutdown()` does the same, without the
+`WorkerExited` signal. `Runtime::next_signal` returns the same events without shutting
 down; it reads the byte it was woken by from the panic or worker-exit pipe, so
 each event is returned once. Until `wait_on_signal` shuts the runtime down,
 and in a process that does not call it, the other workers keep serving. A

@@ -655,8 +655,9 @@ pub(crate) struct RuntimeShutdown {
     /// The `stop_accepting()` flag and the per-worker accept counts, shared
     /// with the acceptors and the workers.
     accept: Arc<crate::acceptor::AcceptState>,
-    /// The acceptor threads `launch()` started, joined by `shutdown()`, or by
-    /// `stop_accepting()` once they have exited.
+    /// The acceptor threads `launch()` started, and the reaper thread
+    /// (`start_reaper`), joined by `shutdown()`, or by `stop_accepting()` once
+    /// they have exited.
     acceptors: std::sync::Mutex<Vec<thread::JoinHandle<()>>>,
     wake: crate::wakeup::WakeKeepAlive,
     /// Readable once a task panic has shut the runtime down;
@@ -706,11 +707,30 @@ impl Drop for WorkerDone {
 /// the workers have taken what was placed in their channels.
 const STOP_ACCEPTING_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
-/// Accept and close every connection queued on a listening socket. Returns
-/// false when `accept` failed for a reason other than an empty queue, as it
-/// does on a socket that is not listening.
+/// What [`close_queued`] found once it stopped accepting.
 #[cfg(target_os = "linux")]
-fn close_queued(fd: RawFd) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueClosed {
+    /// The queue is empty.
+    Empty,
+    /// `accept` failed with an error that a retry at once would likely meet
+    /// again, such as a full fd table (`AcceptErrorAction::Backoff`). Connections
+    /// may still be queued; the caller tries again later.
+    Backoff,
+    /// The socket cannot accept (`AcceptErrorAction::Stop`), as a socket that
+    /// is not listening cannot.
+    Stopped,
+}
+
+/// Accept and close every connection queued on a listening socket, until the
+/// queue is empty or `accept` fails with an error that a retry at once would
+/// not get past. Errors that end one pending connection
+/// ([`classify_accept_error`](crate::acceptor::classify_accept_error) returns
+/// `Retry`) are retried at once. It does not wait: worker threads call it on
+/// their exit path, and the reaper waits out a `Backoff` itself.
+#[cfg(target_os = "linux")]
+fn close_queued(fd: RawFd) -> QueueClosed {
+    use crate::acceptor::AcceptErrorAction;
     let nonblocking: libc::c_int = 1;
     unsafe { libc::ioctl(fd, libc::FIONBIO, &nonblocking) };
     loop {
@@ -723,11 +743,15 @@ fn close_queued(fd: RawFd) -> bool {
             )
         };
         if conn < 0 {
-            return match io::Error::last_os_error().raw_os_error() {
-                Some(libc::ECONNABORTED | libc::EINTR) => continue,
-                Some(libc::EAGAIN) => true,
-                _ => false,
-            };
+            let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            if errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+                return QueueClosed::Empty;
+            }
+            match crate::acceptor::classify_accept_error(errno) {
+                AcceptErrorAction::Retry => continue,
+                AcceptErrorAction::Backoff => return QueueClosed::Backoff,
+                AcceptErrorAction::Stop => return QueueClosed::Stopped,
+            }
         }
         unsafe { libc::close(conn) };
     }
@@ -1118,6 +1142,13 @@ impl RuntimeShutdown {
     /// [`steer_away_from`](Self::steer_away_from)), so the reaper thread
     /// (`reap`) accepts and closes each such connection as it arrives, and its
     /// client sees the connection end.
+    ///
+    /// The close here, before the reaper takes the sockets, is redundant with
+    /// the reaper, which would close the same connections once it polls them,
+    /// but closes them at once. If the reaper thread cannot be spawned, the
+    /// failure is logged at `warn` and nothing closes what reaches the
+    /// worker's sockets after this close; the next drain tries to start it
+    /// again.
     pub(crate) fn worker_drained(self: &Arc<Self>, worker: usize) {
         #[cfg(target_os = "linux")]
         {
@@ -1205,18 +1236,28 @@ impl RuntimeShutdown {
     /// The reaper thread: wait on the merged sockets of every drained worker,
     /// and accept and close whatever reaches them, until the stop signal is
     /// raised (`shutdown()`, `stop_accepting()`). A socket that reports a
-    /// hangup or an error, such as one the last worker's stop shut down, is
-    /// left out until the set changes, so that it does not spin the thread.
+    /// hangup or an error, or that `accept` reports cannot accept, such as one
+    /// the last worker's stop shut down, is left out until the set changes, so
+    /// that it does not spin the thread. A socket whose `accept` failed with an
+    /// error a retry at once would likely meet again (a full fd table, no
+    /// memory) stays in the set but is not polled for
+    /// [`ACCEPT_ERROR_BACKOFF`](crate::acceptor::ACCEPT_ERROR_BACKOFF), counted
+    /// in `ACCEPT_ERROR_BACKOFF` as the acceptors count it; the stop signal
+    /// still ends the wait.
     #[cfg(target_os = "linux")]
     fn reap(&self) {
         let stop_fd = self.stop.fd();
         let changed_fd = self.reap_read.as_raw_fd();
         // (listener, worker) pairs left out of the poll set.
         let mut given_up: Vec<(usize, usize)> = Vec::new();
+        // (listener, worker) pairs not polled until the time given.
+        let mut backing_off: Vec<((usize, usize), Instant)> = Vec::new();
         loop {
             if self.flag.load(Ordering::Acquire) {
                 return;
             }
+            let now = Instant::now();
+            backing_off.retain(|(_, until)| *until > now);
             let drained = self
                 .drained
                 .lock()
@@ -1235,10 +1276,12 @@ impl RuntimeShutdown {
             for s in &sockets {
                 let listener = Arc::as_ptr(s) as usize;
                 for &w in &drained {
+                    let key = (listener, w);
                     if let Some(fd) = s.fds().nth(w)
-                        && !given_up.contains(&(listener, w))
+                        && !given_up.contains(&key)
+                        && !backing_off.iter().any(|(k, _)| *k == key)
                     {
-                        targets.push(((listener, w), fd));
+                        targets.push((key, fd));
                     }
                 }
             }
@@ -1251,15 +1294,48 @@ impl RuntimeShutdown {
                     revents: 0,
                 })
                 .collect();
-            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            let timeout = backing_off
+                .iter()
+                .map(|(_, until)| until.saturating_duration_since(now))
+                .min()
+                .map_or(-1, |d| {
+                    // Round up, so the wait does not end before the backoff.
+                    d.as_nanos()
+                        .div_ceil(1_000_000)
+                        .min(libc::c_int::MAX as u128) as libc::c_int
+                });
+            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
             if n < 0 {
-                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
+                let err = io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    // No memory for the poll's own tables: wait, as the
+                    // acceptors do for an `accept` that meets it, and try
+                    // again. The stop signal still ends the wait.
+                    Some(libc::ENOMEM) => {
+                        let mut stop = libc::pollfd {
+                            fd: stop_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let ms = crate::acceptor::ACCEPT_ERROR_BACKOFF.as_millis() as libc::c_int;
+                        if unsafe { libc::poll(&mut stop, 1, ms) } < 0 {
+                            thread::sleep(crate::acceptor::ACCEPT_ERROR_BACKOFF);
+                        } else if stop.revents != 0 {
+                            return;
+                        }
+                        continue;
+                    }
+                    _ => {}
                 }
+                // Let the next drain start the reaper again.
+                *self
+                    .reaper_started
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = false;
                 crate::task_panic::log_guarded(|| {
                     log::warn!(
-                        "the thread that closes a stopped worker's connections stopped: {}",
-                        io::Error::last_os_error()
+                        "the thread that closes a stopped worker's connections stopped: {err}"
                     )
                 });
                 return;
@@ -1275,9 +1351,21 @@ impl RuntimeShutdown {
                 if pfd.revents == 0 {
                     continue;
                 }
-                let listening = pfd.revents & libc::POLLIN == 0 || close_queued(*fd);
-                if !listening || pfd.revents & REAP_GIVE_UP != 0 {
-                    given_up.push(*key);
+                let found = if pfd.revents & libc::POLLIN != 0 {
+                    close_queued(*fd)
+                } else {
+                    QueueClosed::Stopped
+                };
+                match found {
+                    QueueClosed::Backoff => {
+                        crate::metrics::CONNECTIONS
+                            .increment(crate::metrics::conn::ACCEPT_ERROR_BACKOFF);
+                        backing_off
+                            .push((*key, Instant::now() + crate::acceptor::ACCEPT_ERROR_BACKOFF));
+                    }
+                    QueueClosed::Stopped => given_up.push(*key),
+                    QueueClosed::Empty if pfd.revents & REAP_GIVE_UP != 0 => given_up.push(*key),
+                    QueueClosed::Empty => {}
                 }
             }
         }
@@ -4596,8 +4684,9 @@ mod worker_exit_tests {
     /// The burst of RINGLINE-214's measurement, for a long round trip:
     /// 40 clients connect at once, each on its own thread, to a two-worker
     /// merged runtime, worker 0 stops on its first accept (on request, then
-    /// failing), and 20 more connect after worker 0's thread has ended. Each client of the burst must be served or see
-    /// its connection end within 2 s, and every later one must be served.
+    /// failing), and 20 more connect after worker 0's thread has ended. Each
+    /// client of the burst must be served or see its connection end within
+    /// 2 s, and every later one must be served.
     ///
     /// On loopback the round trip is too short for a handshake to outlast
     /// the drain, so this is ignored by default. Run it in a network
@@ -4788,8 +4877,148 @@ mod worker_exit_tests {
         use std::os::fd::AsRawFd;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut queued = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        super::close_queued(listener.as_raw_fd());
+        assert_eq!(
+            super::close_queued(listener.as_raw_fd()),
+            super::QueueClosed::Empty
+        );
         assert_eq!(echo(&mut queued), Echoed::Closed);
+    }
+
+    const REAP_EMFILE_CHILD: &str =
+        "worker::worker_exit_tests::the_reaper_keeps_a_socket_through_a_full_fd_table_child";
+
+    /// An `accept` that fails with `EMFILE` does not end the reaping of a
+    /// stopped worker's socket: once descriptors are free again, the reaper
+    /// closes the connection that waited and the ones after it
+    /// (RINGLINE-214). `RLIMIT_NOFILE` is per process, and `cargo test` runs
+    /// this binary's tests in one process, so the test runs in a child process
+    /// of its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_reaper_keeps_a_socket_through_a_full_fd_table() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture", REAP_EMFILE_CHILD])
+            .env("RINGLINE_REAP_EMFILE_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&status.stdout);
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        assert!(
+            status.status.success() && stdout.contains("1 passed"),
+            "child: {}\n{stdout}\n{stderr}",
+            status.status
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "spawned by the_reaper_keeps_a_socket_through_a_full_fd_table"]
+    fn the_reaper_keeps_a_socket_through_a_full_fd_table_child() {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        if std::env::var("RINGLINE_REAP_EMFILE_CHILD").as_deref() != Ok("1") {
+            return;
+        }
+        let listeners: Vec<std::net::TcpListener> = (0..2)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let addr = listeners[1].local_addr().unwrap();
+        let std::net::SocketAddr::V4(v4) = addr else {
+            unreachable!("bound on 127.0.0.1")
+        };
+        let fds: Vec<OwnedFd> = listeners.into_iter().map(OwnedFd::from).collect();
+        let sockets = super::ListenerSockets::new(fds);
+        let shutdown = Arc::new(
+            super::RuntimeShutdown::new(
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                crate::listen_gate::ListenGates::new(0, 128),
+                Arc::from(Vec::new()),
+                2,
+            )
+            .unwrap(),
+        );
+        let accepting = (0..2)
+            .map(|_| std::sync::atomic::AtomicBool::new(true))
+            .collect();
+        let _ = shutdown.accepting.set(Arc::new(accepting));
+        shutdown.add_listener(sockets, true);
+        shutdown.worker_exited(1, false);
+        // Starts the reaper on worker 1's socket.
+        shutdown.worker_drained(1);
+
+        // The client's socket exists before the limit is lowered; connecting
+        // it needs no new descriptor in this process, accepting it does.
+        let client =
+            unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(client >= 0);
+        let mut during = unsafe { TcpStream::from(OwnedFd::from_raw_fd(client)) };
+        let sin = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: v4.port().to_be(),
+            sin_addr: libc::in_addr {
+                s_addr: u32::from(*v4.ip()).to_be(),
+            },
+            sin_zero: [0; 8],
+        };
+
+        // The lowest free descriptor: with the soft limit there, no new one
+        // can be made.
+        let lowest = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(lowest >= 0);
+        unsafe { libc::close(lowest) };
+        let mut saved = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut saved) },
+            0
+        );
+        let lowered = libc::rlimit {
+            rlim_cur: lowest as libc::rlim_t,
+            rlim_max: saved.rlim_max,
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+        let connected = unsafe {
+            libc::connect(
+                client,
+                (&raw const sin).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            )
+        };
+        let connect_err = std::io::Error::last_os_error();
+        // The reaper's `accept` meets `EMFILE` while the limit holds.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
+        assert_eq!(connected, 0, "connect: {connect_err}");
+        assert!(
+            crate::metrics::CONNECTIONS
+                .value(crate::metrics::conn::ACCEPT_ERROR_BACKOFF)
+                .unwrap_or(0)
+                > 0,
+            "the reaper did not back off"
+        );
+
+        assert_eq!(echo(&mut during), Echoed::Closed);
+        let mut after = TcpStream::connect(addr).unwrap();
+        assert_eq!(echo(&mut after), Echoed::Closed);
+        // Ends and joins the reaper.
+        shutdown.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn close_queued_reports_a_socket_that_is_not_listening() {
+        use std::os::fd::AsRawFd;
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // A TCP socket that was never put in the listening state, as one
+        // after `shutdown(SHUT_RD)` is not: `accept` fails with `EINVAL`.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+        assert_eq!(
+            super::close_queued(socket.as_raw_fd()),
+            super::QueueClosed::Stopped
+        );
     }
 
     /// A task panic under `Shutdown` is the worker's result on a failed drain

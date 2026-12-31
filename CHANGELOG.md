@@ -2587,7 +2587,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   changed, and nothing accepted on that socket any more. A thread (`rl-reap`),
   started when the first such worker's drain ends, now accepts and closes
   whatever reaches a stopped worker's merged sockets until the runtime shuts
-  down or stops accepting, so the client sees its connection end. Measured
+  down or stops accepting, so the client sees its connection end. An
+  `accept` error such as `EMFILE` makes it wait 10 ms, counted in
+  `accept_error_backoff` as the acceptors count it, and keep the socket; it
+  gives a socket up only when `accept` reports it cannot accept (`EBADF`,
+  `ENOTSOCK`, `EINVAL`) or the poll reports a hangup or an error. If the
+  thread cannot be started, or its `poll` fails with an error other than
+  `EINTR` or `ENOMEM`, a warning is logged and the next worker's drain starts
+  it again. Measured
   with 40 clients connecting at once over an 80 ms round trip (netem), worker
   0 of two stopping, ten rounds of each kind: before, up to 17 of the 40 were
   left open and silent in a round (in 8 of 10 rounds) for a requested stop,
