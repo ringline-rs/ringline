@@ -332,6 +332,12 @@ impl<'a> DriverCtx<'a> {
         ) {
             Ok(sends) => Ok(sends),
             Err(e) => {
+                // The records sealed before the pool ran out are dropped, so
+                // the stream has a gap: refuse every later send of this
+                // connection (the task may send again in this same poll,
+                // before the close is committed) and do not seal a
+                // close_notify behind the gap (`close` checks the flag).
+                self.send_queues[conn.index as usize].send_failed = true;
                 self.close(conn);
                 Err(e)
             }
@@ -594,7 +600,9 @@ impl<'a> DriverCtx<'a> {
             // the per-connection send queue so it serializes behind any
             // in-flight sends (the linked-SQE variant is only sound when
             // the Close SQE immediately follows in the same push).
-            if !self.tls_table.is_null() {
+            // After a failed send the stream has a gap; a close_notify
+            // sealed now would reach the peer as a record out of sequence.
+            if !self.tls_table.is_null() && !self.send_queues[conn.index as usize].send_failed {
                 let tls_table = unsafe { &mut *self.tls_table };
                 if tls_table.has(conn.index) {
                     let mut sends = Vec::new();

@@ -74,13 +74,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   ended, since the Close is committed then. Send the reply in the poll
   that sees the end, or in the polls its own sends' completions wake.
 - io_uring: once a send has failed, no later send on that connection is
-  accepted. A failed send (an error completion, a resubmit or parked send
-  that gave up after three full-SQ attempts, a failed `send_chain`, a TLS
-  record that failed) drops the queue and ends the connection, since the
-  stream has a gap; the Close is now committed at once, before any task is
-  polled, and the connection refuses sends until its slot is reused. With
+  accepted, since the stream has a gap. That covers an error completion, a
+  resubmit or parked send that gave up after three full-SQ attempts, a
+  failed `send_chain`, a TLS record that failed, a TLS send that ran the
+  send pool out partway through sealing (the records sealed so far are
+  dropped; before, the next send in the same poll was accepted, on an open
+  connection as well as after the peer's close_notify), and TLS output the
+  pool could not hold while reading (or a TLS protocol error). The
+  connection refuses `send`, `send_nowait`, `send_parts`, `send_chain`,
+  `forward_recv_buf` and direct echo until its slot is reused, and does
+  not seal a close_notify behind the gap. A failed send's completion drops
+  the queue and commits the Close at once, before any task is polled. With
   the end-of-pass commit above, a send the task made in the same pass
   would otherwise have been accepted and reached the peer after the gap.
+  Also, an empty send (an empty `send_parts` batch) completing with 0 no
+  longer drops the sends queued behind it.
 - On Linux, the blocking pool's threads (`spawn_blocking`) run at
   `SCHED_BATCH` instead of `SCHED_IDLE`. On a host whose CPUs were busy, a
   `SCHED_IDLE` pool thread inside `munmap`, `mmap` or `madvise` (freeing a

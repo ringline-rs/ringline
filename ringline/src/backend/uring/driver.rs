@@ -1293,12 +1293,10 @@ impl Driver {
             // behind it until it drains or the retry cap fails the send.
             self.submit_next_queued(conn_index);
         } else if !self.pending_finalize_closes.contains(&conn_index) {
-            // Nothing queued: do NOT finalize here. Committing the Close
-            // inside this call ran before the task was polled, so a task that
-            // read the end of stream and then sent its reply found the Close
-            // committed and the send refused (#371). The event loop's
-            // end-of-iteration drain finalizes it, after the task's poll, and
-            // a send queued in that poll drains under `close_pending` first.
+            // Nothing queued: register the close for the event loop's
+            // end-of-iteration drain, which commits it after the task's
+            // poll; a send queued in that poll drains under `close_pending`
+            // first (#371).
             self.pending_finalize_closes.push(conn_index);
         }
     }
@@ -1317,19 +1315,21 @@ impl Driver {
         // An in-flight Mode A forward write still owns a provided buffer (or Owned
         // copy) the kernel is reading as the write source; do not submit `Close`
         // (which recycles the slot) until its CQE has landed and released the
-        // backing. `handle_forward_write` / `fail_forward_write` re-drive this
-        // finalize once `forward_write[conn]` is cleared.
+        // backing. `handle_forward_write` / `fail_forward_write` register the
+        // close for the drain (`defer_finalize_close`) once `forward_write[conn]`
+        // is cleared.
         let forward_drained = self.forward_write[conn_index as usize].is_none();
         // An active send chain has SQEs in the kernel whose CQEs drive its
-        // accounting; the chain completion handlers re-drive this finalize
-        // once the chain drains.
+        // accounting; the chain completion handlers register the close for
+        // the drain once the chain drains (a failed chain goes through
+        // `end_after_send_error`, which calls this at once).
         let chain_drained = !self.chain_table.is_active(conn_index);
         // A `Shutdown` SQE still in the kernel names this slot as
         // `Fixed(conn_index)`. `Close` frees the slot for the next accept to
         // register, so submitting it now lets the FIN land on that next
         // connection instead — a live peer, cleanly half-closed, whose next send
-        // fails `EPIPE`. `handle_shutdown` re-drives this finalize once the CQE
-        // clears the flag (#518).
+        // fails `EPIPE`. `handle_shutdown` registers the close for the drain
+        // once the CQE clears the flag (#518).
         let shutdown_drained = !state.shutdown_inflight;
         if !(state.close_pending
             && sends_drained
