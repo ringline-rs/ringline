@@ -1137,8 +1137,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   than `PATH_MAX`, and the requests queued behind it (sends, receive arms,
   close chains, file I/O) waited for the next enter, which the worker
   counted as a refused submit (`ringline/ring/push_retries_pending`,
-  `op=push_retry_waits`), retried after the refused-push backoff. Each
-  such request still completes with its error; the requests behind it are
+  `op=push_retry_waits`). Each such request still completes with its error; the requests behind it are
   now submitted in the same enter (RINGLINE-196).
 
 - bench-server `--registered-region` now leaves the copied-report fallback

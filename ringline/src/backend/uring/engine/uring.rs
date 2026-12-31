@@ -333,8 +333,8 @@ impl UringEngine {
     /// submitted only some of them (it stops at a request it cannot
     /// allocate; [`Engine::setup`] sets `IORING_SETUP_SUBMIT_ALL`, without
     /// which it also stopped at one that fails while it is submitted) and
-    /// skipped its wait. Under SQPOLL the SQ
-    /// thread consumes the SQ, and queued SQEs are not a refusal.
+    /// skipped its wait. Under SQPOLL the SQ thread consumes the SQ, and
+    /// queued SQEs are not a refusal.
     fn note_submitted(&self) {
         let partial = !self.ring.params().is_setup_sqpoll() && self.sq_len() > 0;
         self.submit_refused
