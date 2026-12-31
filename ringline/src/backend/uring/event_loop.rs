@@ -494,9 +494,19 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Whether the run loop may block in `submit_and_wait(1)`: not while a
     /// task is runnable, nor while a close waits for the end-of-iteration
-    /// drain.
+    /// drain, nor once a shutdown is pending. A task's `request_shutdown()`
+    /// only sets `shutdown_local`, and nothing wakes the ring for it, so with
+    /// `tick_timeout_us(0)` an idle worker blocked here would not reach the
+    /// shutdown check after the wait. `ShutdownHandle::shutdown()` sets
+    /// `shutdown_flag` and writes the eventfd, but the loop may already have
+    /// taken that wake, and it does not re-arm the eventfd read once the flag
+    /// is set.
     fn may_block(&self) -> bool {
-        self.executor.ready_queue.is_empty() && self.driver.pending_finalize_closes.is_empty()
+        let shutting_down =
+            self.driver.shutdown_local || self.driver.shutdown_flag.load(Ordering::Relaxed);
+        self.executor.ready_queue.is_empty()
+            && self.driver.pending_finalize_closes.is_empty()
+            && !shutting_down
     }
 
     /// The end-of-iteration drain of `pending_finalize_closes`.
@@ -9001,6 +9011,20 @@ mod tests {
         );
         el.finalize_pending_closes();
         assert!(el.may_block());
+    }
+
+    /// The loop does not block in `submit_and_wait` once a shutdown is
+    /// pending: with `tick_timeout_us(0)` nothing else wakes an idle worker
+    /// whose task called `request_shutdown()` (RINGLINE-211).
+    #[test]
+    fn the_loop_does_not_block_once_shutdown_is_pending() {
+        let mut el = make_test_loop();
+        assert!(el.may_block());
+        el.driver.shutdown_local = true;
+        assert!(!el.may_block(), "a local shutdown request must not wait");
+        el.driver.shutdown_local = false;
+        el.driver.shutdown_flag.store(true, Ordering::Relaxed);
+        assert!(!el.may_block(), "a runtime shutdown must not wait");
     }
 
     /// Worker exit submits one Close for each live connection: for an idle
