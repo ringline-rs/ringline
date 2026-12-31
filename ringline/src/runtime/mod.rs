@@ -950,6 +950,20 @@ mod tests {
         assert!(exec.task_slab.take_ready(2).is_some());
     }
 
+    /// A pidfd completion that arrives after its `WaitFuture` was dropped,
+    /// with no waiter left, is not stored: nothing would remove it.
+    #[test]
+    fn a_pidfd_completion_with_no_waiter_is_not_stored() {
+        let mut exec = Executor::new(8, 8, 8, 0, 0);
+        exec.wake_pidfd(5, 0);
+        assert!(!exec.pidfd_results.contains_key(&5));
+
+        // With a waiter, the result is stored for the future to take.
+        exec.pidfd_waiters.insert(6, 0);
+        exec.wake_pidfd(6, 0);
+        assert_eq!(exec.pidfd_results.get(&6), Some(&0));
+    }
+
     #[test]
     fn remove_connection_wakes_cross_index_connection_task_owner() {
         // Proxy pattern: connection task 3 (inbound) awaits recv on

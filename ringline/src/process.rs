@@ -43,6 +43,12 @@ pub struct Child {
 }
 
 impl Child {
+    /// A `Child` for `pidfd`, which it closes when dropped.
+    #[cfg(all(test, has_io_uring))]
+    pub(crate) fn for_test(pid: u32, pidfd: RawFd) -> Child {
+        Child { pid, pidfd }
+    }
+
     /// Get the process ID.
     pub fn id(&self) -> u32 {
         self.pid

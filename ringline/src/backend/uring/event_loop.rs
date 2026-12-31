@@ -12292,6 +12292,38 @@ mod tests {
         );
     }
 
+    /// A `Child::wait` future dropped outside a task poll (a closed
+    /// connection's task) leaves no waiter, and the exit completion that
+    /// arrives later is not stored.
+    #[test]
+    fn orphaned_wait_leaves_no_waiter_or_result() {
+        let mut el = make_test_loop();
+        // Any pollable descriptor stands in for the pidfd.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(fd >= 0);
+        let child = crate::process::Child::for_test(0, fd);
+        let wait = with_driver_state(&mut el, || child.wait().expect("submit the wait"));
+        let seqs: Vec<u32> = el.executor.pidfd_waiters.keys().copied().collect();
+        assert_eq!(seqs.len(), 1);
+        let seq = seqs[0];
+
+        // Dropped with no driver installed: queued, then released.
+        drop(wait);
+        crate::runtime::release_orphans(&mut el.driver, &mut el.executor);
+        assert!(
+            !el.executor.pidfd_waiters.contains_key(&seq),
+            "the dropped wait's waiter is still registered"
+        );
+
+        // The exit completion arrives late: nothing is left to take it.
+        el.executor.wake_pidfd(seq, 0);
+        assert!(
+            !el.executor.pidfd_results.contains_key(&seq),
+            "a completion with no waiter was stored"
+        );
+        drop(child);
+    }
+
     /// A sleep dropped outside a task poll (a closed connection's task) is
     /// released by the event loop, and a late completion of its old timeout
     /// does not fire the timer that reuses its slot.
