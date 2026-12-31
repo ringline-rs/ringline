@@ -2,7 +2,8 @@
 //! task returning) is committed as soon as nothing is outstanding: a task
 //! that loops on awaited sends is refused, and the peer sees the end
 //! promptly, plaintext and TLS. A send made after `close()` in the same
-//! poll, with nothing queued before it, is refused.
+//! poll, with nothing queued before it, is refused (io_uring; mio accepts
+//! and delivers it, as it always has).
 //!
 //! The deferral that lets a task reply after the peer's end of stream
 //! (#371) is for a close the peer or the runtime asked for. On io_uring it
@@ -243,6 +244,7 @@ fn writer_case(mode: u8, tls: bool) {
     stop(runtime, handles);
 }
 
+#[cfg(has_io_uring)]
 fn close_send_case(tls: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     MODE.store(MODE_CLOSE_SEND, Ordering::SeqCst);
@@ -292,11 +294,19 @@ fn task_return_refuses_a_looping_writer_tls() {
     writer_case(MODE_RETURN_WRITER, true);
 }
 
+// mio accepts a send made after `close()` and delivers it before the
+// end; it did so before the #371 backport too, and its close is not
+// changed here.
+#[cfg(has_io_uring)]
 #[test]
 fn a_send_after_close_in_the_same_poll_is_refused_plaintext() {
     close_send_case(false);
 }
 
+// mio accepts a send made after `close()` and delivers it before the
+// end; it did so before the #371 backport too, and its close is not
+// changed here.
+#[cfg(has_io_uring)]
 #[test]
 fn a_send_after_close_in_the_same_poll_is_refused_tls() {
     close_send_case(true);
