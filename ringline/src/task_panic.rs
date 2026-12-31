@@ -225,6 +225,9 @@ pub(crate) struct PanicReporter {
     runtime_shutdown: Option<std::sync::Arc<crate::worker::RuntimeShutdown>>,
     /// The first panic on this worker under `Shutdown`.
     first: Option<JoinError>,
+    /// This worker stopped on its own `request_shutdown()` and was taken out
+    /// of the accept rotation ([`report_worker_stopped`](Self::report_worker_stopped)).
+    stopped_itself: bool,
 }
 
 impl PanicReporter {
@@ -238,6 +241,7 @@ impl PanicReporter {
             shutdown_flag,
             runtime_shutdown,
             first: None,
+            stopped_itself: false,
         }
     }
 
@@ -283,6 +287,25 @@ impl PanicReporter {
             None if shutdown => self.shutdown_flag.store(true, Ordering::Release),
             None => {}
         }
+    }
+
+    /// Report that worker `worker` is stopping because a task called
+    /// `request_shutdown()`. Unless the runtime is shutting down, the worker is
+    /// taken out of the accept rotation (`RuntimeShutdown::worker_stopped`);
+    /// nothing is logged as an error and `wait_on_signal` is not woken.
+    pub(crate) fn report_worker_stopped(&mut self, worker: usize) {
+        if let Some(runtime) = &self.runtime_shutdown
+            && runtime.worker_stopped(worker)
+        {
+            self.stopped_itself = true;
+            log_guarded(|| log::info!("worker {worker} stopped on request; others continue"));
+        }
+    }
+
+    /// Whether [`report_worker_stopped`](Self::report_worker_stopped) took this
+    /// worker out of the accept rotation.
+    pub(crate) fn stopped_itself(&self) -> bool {
+        self.stopped_itself
     }
 
     /// Close what reached `worker`'s sockets during its drain.

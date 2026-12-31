@@ -978,6 +978,33 @@ impl RuntimeShutdown {
         }
     }
 
+    /// Record that `worker` is stopping because its handler called
+    /// [`request_shutdown`](crate::request_shutdown), while the runtime runs
+    /// on: take it out of the accept rotation and close what is queued on its
+    /// merged sockets, as [`worker_exited`](Self::worker_exited) does, but
+    /// wake no [`Runtime::wait_on_signal`] and shut nothing else down, since a
+    /// requested stop is not a failure. If it was the last worker accepting,
+    /// the merged listeners are shut down, so a connect is refused rather than
+    /// left queued with nobody to accept it. Returns `false`, and does
+    /// nothing, once the runtime is shutting down: every worker then stops
+    /// and the shutdown closes the listeners. Runs on that worker's thread,
+    /// before it closes its connections.
+    pub(crate) fn worker_stopped(&self, worker: usize) -> bool {
+        if self.flag.load(Ordering::Acquire) {
+            return false;
+        }
+        {
+            let mut exited = self.exited.lock().unwrap_or_else(|e| e.into_inner());
+            if exited.contains(&worker) {
+                return false;
+            }
+            exited.push(worker);
+        }
+        #[cfg(target_os = "linux")]
+        self.steer_away_from(worker);
+        true
+    }
+
     #[cfg(all(target_os = "linux", any(feature = "unstable-accept", test)))]
     fn has_exited(&self, worker: usize) -> bool {
         self.exited
@@ -1807,6 +1834,12 @@ impl RinglineBuilder {
                     Err(payload) => Some(format!("panic: {}", panic_payload(&**payload))),
                 };
                 let mut drain_panicked = false;
+                // A worker that stopped itself while the runtime runs on was
+                // steered away before its drain (`report_worker_stopped`):
+                // close what reached its merged sockets meanwhile.
+                if cause.is_none() && event_loop.stopped_itself() {
+                    event_loop.report_worker_drained(worker_id);
+                }
                 if let Some(cause) = cause {
                     event_loop.report_worker_exit(worker_id, &cause);
                     let drained =
@@ -4118,6 +4151,67 @@ mod worker_exit_tests {
             );
             unsafe { libc::close(accepted) };
         }
+    }
+
+    /// A worker that stops itself is steered around and what its socket holds
+    /// is closed, as for a failed worker, but no exit is signalled
+    /// (RINGLINE-210). Once the runtime is shutting down, a stop changes
+    /// nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_requested_stop_steers_away_without_signalling_an_exit() {
+        use std::os::fd::AsRawFd;
+        let first = super::bind_reuseport_socket("127.0.0.1:0".parse().unwrap(), false).unwrap();
+        let addr = super::getsockname_v4_v6(first.as_raw_fd()).unwrap();
+        let second = super::bind_reuseport_socket(addr, false).unwrap();
+        for fd in [first.as_raw_fd(), second.as_raw_fd()] {
+            assert_eq!(unsafe { libc::listen(fd, 128) }, 0);
+        }
+        let sockets = super::ListenerSockets::new(vec![first, second]);
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shutdown = super::RuntimeShutdown::new(
+            Arc::clone(&flag),
+            crate::listen_gate::ListenGates::new(0, 128),
+            Arc::from(Vec::new()),
+            2,
+        )
+        .unwrap();
+        let accepting = (0..2)
+            .map(|_| std::sync::atomic::AtomicBool::new(true))
+            .collect();
+        let _ = shutdown.accepting.set(Arc::new(accepting));
+        shutdown.add_listener(Arc::clone(&sockets), true);
+
+        crate::reuseport_bpf::attach_live_set(sockets.fd(0), &[1]).unwrap();
+        let mut queued = TcpStream::connect(addr).unwrap();
+        assert!(shutdown.worker_stopped(1));
+        assert_eq!(echo(&mut queued), Echoed::Closed);
+        assert!(shutdown.has_exited(1));
+        // A second report is not a second stop.
+        assert!(!shutdown.worker_stopped(1));
+
+        // No token on the exit pipe: `wait_on_signal` is not woken.
+        let mut byte = 0u8;
+        let n = unsafe { libc::read(shutdown.exit_fd(), (&raw mut byte).cast(), 1) };
+        assert_eq!(n, -1, "a requested stop signalled a worker exit");
+
+        // Every later connection reaches worker 0's socket.
+        let nonblocking: libc::c_int = 1;
+        unsafe { libc::ioctl(sockets.fd(0), libc::FIONBIO, &nonblocking) };
+        for _ in 0..8 {
+            let _conn = TcpStream::connect(addr).unwrap();
+            let accepted = accept_within(sockets.fd(0), Duration::from_secs(5));
+            assert!(
+                accepted >= 0,
+                "a connection did not reach worker 0's socket"
+            );
+            unsafe { libc::close(accepted) };
+        }
+
+        // During a shutdown the stop of worker 0 leaves the rotation alone.
+        flag.store(true, Ordering::Release);
+        assert!(!shutdown.worker_stopped(0));
+        assert!(!shutdown.has_exited(0));
     }
 
     /// Accept one connection from the non-blocking listener `fd`, waiting for

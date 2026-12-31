@@ -2579,6 +2579,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring, `AcceptMode::Merged` (`unstable-accept`): a worker that stops
+  because its handler called `request_shutdown()`, while the runtime and its
+  other workers run on, now leaves the `SO_REUSEPORT` rotation as a failed
+  worker does. Before, its socket stayed listening with nobody accepting, so
+  connections queued on it, and a share of every later one, stayed open and
+  silent until the runtime shut down. The connections already queued on it
+  are closed, and later ones reach the workers still running; the stop is not
+  reported as a worker exit (no `Signal::WorkerExited`). When the last worker
+  stops itself the merged listeners are shut down, so a connect is refused.
+  A stop during a whole-runtime shutdown is unchanged. The portable driver
+  runs `AcceptMode::Merged` as the pool and was not affected (RINGLINE-210).
+
 - On the mio backend, a send that fails with `EPIPE` after the backend's
   hangup check has read the socket's error now reports that error
   (`ECONNRESET` for a peer's reset, `ETIMEDOUT` when the kernel times the
