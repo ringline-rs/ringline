@@ -90,9 +90,9 @@ pub(crate) trait Engine: Sized {
 
     /// Whether the last submitting enter left SQEs queued: it failed with
     /// `EBUSY` or `EAGAIN`, or submitted only some of them (a request the
-    /// kernel could not allocate, or one that failed its prep). The kernel returns such an enter
-    /// before it waits, so the run loop bounds its next wait by the push
-    /// retry backoff while this holds (`Driver::push_retries_pending`).
+    /// kernel could not allocate). The kernel returns such an enter before
+    /// it waits, so the run loop bounds its next wait by the push retry
+    /// backoff while this holds (`Driver::push_retries_pending`).
     /// `UringBackend` bounds it by `OVERFLOW_RETRY`.
     fn submit_refused(&self) -> bool;
 

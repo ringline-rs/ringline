@@ -331,10 +331,10 @@ impl UringEngine {
     /// After an enter that did not fail: the refusal ends unless SQEs are
     /// still queued, which on a ring without SQPOLL means the kernel
     /// submitted only some of them (it stops at a request it cannot
-    /// allocate, or, without `IORING_SETUP_SUBMIT_ALL`, at one that fails its
-    /// prep; io_uring_setup(2) documents `IORING_SETUP_SUBMIT_ALL`) and
-    /// skipped its wait. Under SQPOLL the SQ
-    /// thread consumes the SQ, and queued SQEs are not a refusal.
+    /// allocate; [`Engine::setup`] sets `IORING_SETUP_SUBMIT_ALL`, without
+    /// which it also stopped at one that fails while it is submitted) and
+    /// skipped its wait. Under SQPOLL the SQ thread consumes the SQ, and
+    /// queued SQEs are not a refusal.
     fn note_submitted(&self) {
         let partial = !self.ring.params().is_setup_sqpoll() && self.sq_len() > 0;
         self.submit_refused
@@ -572,6 +572,14 @@ impl Engine for UringEngine {
             let mut builder = IoUring::<squeue::Entry128, cqueue::Entry32>::builder();
             builder.setup_cqsize(cq_entries);
             builder.setup_single_issuer();
+            // Without it the kernel stops a submit at a request that fails
+            // while it is submitted (an fs path that is empty or longer than
+            // `PATH_MAX`, say) and leaves the requests behind it queued until
+            // the next enter, which `note_submitted` then counts as a refused
+            // submit (io_uring_setup(2); measured in
+            // `submit_error_tests`, RINGLINE-196). Every request still posts
+            // its completion either way. Linux 5.18; the floor is 6.8.
+            builder.setup_submit_all();
 
             if config.sqpoll {
                 builder.setup_sqpoll(config.sqpoll_idle_ms);
@@ -2443,5 +2451,96 @@ mod sparse_table_limit_tests {
             .register_buffers_sparse(max + 1)
             .expect_err("16385 slots are refused");
         assert_eq!(err.raw_os_error(), Some(libc::EINVAL), "{err}");
+    }
+}
+
+#[cfg(all(test, uring_engine))]
+mod submit_error_tests {
+    use super::*;
+    use crate::config::ConfigBuilder;
+    use std::ffi::CString;
+
+    fn engine() -> UringEngine {
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .sq_entries(64)
+            .cq_entries(256)
+            .build()
+            .expect("valid config");
+        UringEngine::setup(&config).expect("ring")
+    }
+
+    fn unlink(path: &CString, user_data: u64) -> squeue::Entry128 {
+        opcode::UnlinkAt::new(types::Fd(libc::AT_FDCWD), path.as_ptr())
+            .build()
+            .user_data(user_data)
+            .into()
+    }
+
+    fn nop(user_data: u64) -> squeue::Entry128 {
+        opcode::Nop::new().build().user_data(user_data).into()
+    }
+
+    /// Requests that fail while the kernel submits them (an unlink of an
+    /// empty path, `ENOENT`, and of one longer than `PATH_MAX`,
+    /// `ENAMETOOLONG`) do not hold back the requests queued behind them:
+    /// one flush submits every queued SQE, every request posts its
+    /// completion, and no refusal is recorded. A failing request in a chain
+    /// cancels the rest of its chain and nothing else. Without
+    /// `IORING_SETUP_SUBMIT_ALL` the kernel stopped at the first failing
+    /// request and left the rest queued (RINGLINE-196).
+    #[test]
+    fn a_request_that_fails_at_submission_does_not_hold_back_the_rest() {
+        let empty = CString::new("").unwrap();
+        let long = CString::new("a".repeat(5000)).unwrap();
+        let mut e = engine();
+        let entries = [
+            unlink(&empty, 1),
+            nop(2),
+            unlink(&long, 3),
+            nop(4),
+            // A chain whose head fails, then one whose second link fails.
+            unlink(&empty, 5).flags(squeue::Flags::IO_LINK),
+            nop(6),
+            nop(7).flags(squeue::Flags::IO_LINK),
+            unlink(&long, 8).flags(squeue::Flags::IO_LINK),
+            nop(9),
+            nop(10),
+        ];
+        for entry in &entries {
+            unsafe { e.ring.submission().push(entry) }.expect("room");
+        }
+        e.flush().expect("flush");
+        assert_eq!(e.sq_len(), 0, "SQEs left queued after one flush");
+        assert!(!e.submit_refused(), "a refusal was recorded");
+
+        let mut out = Vec::new();
+        while out.len() < entries.len() {
+            e.submit_and_wait_timeout(1, std::time::Duration::from_secs(5))
+                .expect("wait");
+            let before = out.len();
+            e.reap(&mut out);
+            assert!(out.len() > before, "completions missing: {out:?}");
+        }
+        let mut got: Vec<(u64, i32)> = out.iter().map(|&(ud, res, _)| (ud, res)).collect();
+        got.sort_unstable();
+        let enoent = -libc::ENOENT;
+        let toolong = -libc::ENAMETOOLONG;
+        let cancelled = -libc::ECANCELED;
+        assert_eq!(
+            got,
+            [
+                (1, enoent),
+                (2, 0),
+                (3, toolong),
+                (4, 0),
+                (5, enoent),
+                (6, cancelled),
+                (7, cancelled),
+                (8, toolong),
+                (9, cancelled),
+                (10, 0),
+            ]
+        );
     }
 }
