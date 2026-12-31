@@ -64,8 +64,8 @@ pcsa = _load("pcsa", "portable-cpu-split-analyze.py")
 pcsp = _load("pcsp", "portable-cpu-split-profile.py")
 
 ARMS = ("uring", "uring2", "portable")
-STAT_MODES = ("hwc", "miss1", "miss2", "rs", "r1", "rc")
-REC_MODES = ("rs", "r1", "rc")
+STAT_MODES = ("hwc", "miss1", "miss2", "rs", "r1", "rc", "rm1", "rm2")
+REC_MODES = ("rs", "r1", "rc", "rm1", "rm2")
 MISS = ("l1d_miss", "l2d_miss", "dram_refill", "dtlb_l1_miss", "dtlb_l2_miss", "ic_l2_req",
         "itlb_l1_miss", "br_misp")
 
@@ -310,7 +310,7 @@ def main(argv):
               for k in sorted(keys):
                   if k == "window_s":
                       continue
-                  if mode in REC_MODES and not k.startswith("all:cycles") and k not in ("all:u_ipc",):
+                  if mode in ("rs", "r1", "rc") and not k.startswith("all:cycles") and k not in ("all:u_ipc",):
                       continue
                   av = {a: [m[k] for (md, aa, i), m in per.items() if md == mode and aa == a and k in m] for a in ARMS}
                   if not all(av.values()):
@@ -353,6 +353,10 @@ def main(argv):
                 base = ev.split(":")[0]
                 mod = ev.split(":")[1] if ":" in ev else ""
                 cu, ck = m.get("all:%s:u" % base), m.get("all:%s:k" % base)
+                if evname(ev) in MISS:
+                    # rm1/rm2 miss events, recorded and counted user-only.
+                    base, mod = evname(ev), "u"
+                    cu, ck = m.get("all:" + base), None
                 if mod == "u":
                     row = (u, cu, None, None, 100.0 * k / tot if tot else 0)
                 elif mod == "k":
@@ -381,7 +385,9 @@ def main(argv):
         # 3. Attribution of user cycles.
         early = [int(x) for x in os.environ.get("R204_EARLY_SLOTS", "").split(",") if x]
         for mode, ev, which in (("rs", "cycles:u", "kept"), ("rs", "instructions:u", "kept"), ("rs", "cycles:u", "all"),
-                                ("rs", "cycles:u", "early"), ("rs", "cycles:u", "late"), ("r1", "cycles:u", "all")):
+                                ("rs", "cycles:u", "early"), ("rs", "cycles:u", "late"), ("r1", "cycles:u", "all"),
+                                ("rm1", "cycles:u", "kept"), ("rm1", "l2d_miss", "kept"), ("rm1", "dram_refill", "kept"),
+                                ("rm2", "cycles:u", "kept"), ("rm2", "l1d_miss", "kept")):
             rounds = {a: sorted(i for (md, aa, i) in profs if md == mode and aa == a) for a in ARMS}
             n = min(len(v) for v in rounds.values())
             if not n:
@@ -401,7 +407,8 @@ def main(argv):
             vals = {a: [] for a in ARMS}
             for a in ARMS:
                 for i in slots:
-                    e = profs[(mode, a, i)].get(ev, {})
+                    pr = profs[(mode, a, i)]
+                    e = pr.get(ev) or next((v for kk, v in pr.items() if evname(kk) == ev), {})
                     d = {}
                     for v, c, md, dso, sym in e.get("per_op", []):
                         if md == "u":
