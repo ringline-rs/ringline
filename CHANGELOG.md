@@ -2579,6 +2579,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring, `AcceptMode::Merged` (`unstable-accept`): a connection whose
+  handshake was still in progress when a worker stopped, failed or on its own
+  `request_shutdown()` while the runtime ran on, and that finished after the
+  worker's drain, stayed open and silent until the runtime shut down: its SYN
+  had chosen the stopped worker's `SO_REUSEPORT` socket before the steering
+  changed, and nothing accepted on that socket any more. A thread (`rl-reap`),
+  started when the first such worker's drain ends, now accepts and closes
+  whatever reaches a stopped worker's merged sockets until the runtime shuts
+  down or stops accepting, so the client sees its connection end. Measured
+  with 40 clients connecting at once over an 80 ms round trip (netem), ten
+  rounds each: before, 3 to 15 of the 40 were left open and silent in each
+  round; after, none (RINGLINE-214).
+
 - io_uring, `AcceptMode::Merged` (`unstable-accept`): a worker that stops
   because its handler called `request_shutdown()`, while the runtime and its
   other workers run on, now leaves the `SO_REUSEPORT` rotation as a failed
@@ -2588,9 +2601,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   are closed, and later ones reach the workers still running; the stop is not
   reported as a worker exit (no `Signal::WorkerExited`). When the last worker
   stops itself the merged listeners are shut down, so a connect is refused.
-  As when a worker fails, a connection whose handshake is still in progress
-  when the worker's drain ends can stay open and silent until the runtime
-  shuts down.
+  A connection whose handshake finishes after the worker's drain is closed
+  too (RINGLINE-214, above).
   A stop during a whole-runtime shutdown is unchanged. The portable driver
   runs `AcceptMode::Merged` as the pool and was not affected (RINGLINE-210).
 

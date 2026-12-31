@@ -188,15 +188,21 @@ fn the_last_merged_worker_to_stop_itself_shuts_the_listeners() {
         .launch::<StopsWorkerZero>()
         .expect("launch");
     let addr = runtime.bound_addr().expect("bound");
+    // The worker stops on its first accept, so over a long round trip a
+    // connect late in the burst can be refused: it counts as closed.
+    let mut burst_fates = Fates::default();
     let burst: Vec<TcpStream> = (0..40)
-        .map(|_| TcpStream::connect(addr).expect("connect"))
+        .filter_map(|_| {
+            let c = TcpStream::connect(addr).ok();
+            burst_fates.closed += usize::from(c.is_none());
+            c
+        })
         .collect();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !handles[0].is_finished() {
         assert!(Instant::now() < deadline, "worker 0 never exited");
         std::thread::sleep(Duration::from_millis(1));
     }
-    let mut burst_fates = Fates::default();
     for c in burst {
         probe(c, &mut burst_fates);
     }

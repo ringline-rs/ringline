@@ -4566,9 +4566,9 @@ mod worker_exit_tests {
     }
 
     /// The burst of RINGLINE-214's measurement, for a long round trip:
-    /// 40 clients connect at once to a two-worker merged runtime, worker 0
-    /// stops on its first accept (`kind`), and 20 more connect after worker
-    /// 0's thread has ended. Each client of the burst must be served or see
+    /// 40 clients connect at once, each on its own thread, to a two-worker
+    /// merged runtime, worker 0 stops on its first accept (on request, then
+    /// failing), and 20 more connect after worker 0's thread has ended. Each client of the burst must be served or see
     /// its connection end within 2 s, and every later one must be served.
     ///
     /// On loopback the round trip is too short for a handshake to outlast
@@ -4577,7 +4577,7 @@ mod worker_exit_tests {
     ///
     /// ```text
     /// unshare -rn sh -c 'ip link set lo up && \
-    ///   tc qdisc add dev lo root netem delay 40ms && \
+    ///   /usr/sbin/tc qdisc add dev lo root netem delay 40ms && \
     ///   RINGLINE_214_ROUNDS=10 cargo test -p ringline --lib \
     ///   merged_stop_with_handshakes_in_flight -- --ignored --nocapture'
     /// ```
@@ -4676,9 +4676,12 @@ mod worker_exit_tests {
             }
             .expect("launch");
             let addr = runtime.bound_addr().unwrap();
-            let burst: Vec<TcpStream> = (0..40)
-                .map(|_| TcpStream::connect(addr).expect("connect"))
+            // Concurrent, so that many handshakes are in flight as worker 0
+            // stops.
+            let connects: Vec<_> = (0..40)
+                .map(|_| std::thread::spawn(move || TcpStream::connect(addr).expect("connect")))
                 .collect();
+            let burst: Vec<TcpStream> = connects.into_iter().map(|t| t.join().unwrap()).collect();
             let deadline = Instant::now() + Duration::from_secs(10);
             while !handles[0].is_finished() {
                 assert!(Instant::now() < deadline, "worker 0 never exited");
