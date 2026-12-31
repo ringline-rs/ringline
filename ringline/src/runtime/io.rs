@@ -1133,6 +1133,11 @@ impl ConnCtx {
     /// task ends with the connection. The same holds for a second forward
     /// after one whose end closed the connection.
     ///
+    /// With [`ConfigBuilder::keep_open_after_peer_fin`](crate::ConfigBuilder::keep_open_after_peer_fin)
+    /// on, the peer's FIN or close_notify closes nothing, before or during a
+    /// forward: what was received before it is forwarded, and the connection
+    /// stays open until the task ends or closes it.
+    ///
     /// # Dropping the future
     ///
     /// A forward dropped before it resolves (a timeout, say) cancels its write

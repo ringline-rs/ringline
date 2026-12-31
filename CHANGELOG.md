@@ -24,6 +24,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   first. Backport of #1184, an agreed exception to this line taking only
   fixes.
 
+- `ConfigBuilder::keep_open_after_peer_fin(bool)`, **off by default**.
+  With it on, the peer's end of stream (its FIN, or on TLS its
+  close_notify) ends only the read half: reads return 0 as before, but
+  nothing is closed and the task is not dropped. The task can keep
+  sending from any poll, whatever woke it (a timer, a channel, another
+  connection's I/O such as a proxy's backend), and the sends reach the
+  peer in order. The connection closes when the task returns or calls
+  `close()`, on a failed send (a peer that closed fully answers the first
+  send with a reset, and the next send fails and closes), on a TLS error,
+  and on io_uring on a reset or read error, which still closes at once and
+  drops the task. An outbound connection from `connect` whose peer ended
+  closes once no live task owns it. A half-open connection whose task is
+  idle does not spin the worker. **A task that never returns after the
+  peer's end keeps its connection and slot open.** With the flag off
+  nothing changes. It fixes, when on, the reply still lost on io_uring
+  after #1207 (a send made in a poll something other than the connection
+  woke), a reply after a `forward_to` started once the peer's FIN had
+  been read, and on mio a reply sent after a TLS close_notify that an
+  established connection read, from a later poll (20 of 20 lost with a
+  50 ms timer before the reply; mio's plaintext FIN already closes
+  nothing). Backport of the semantics of #809, opt-in on this line.
+
 ### Security
 
 - `ringline-http` and `ringline-grpc` require `zstd` 0.13.4 or later (with
@@ -84,6 +106,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that sees the end, or in the polls its own sends' completions wake.
   Also still lost, as before this change: a reply sent after a
   `forward_to` that was started once the peer's FIN had been processed.
+  `ConfigBuilder::keep_open_after_peer_fin(true)` (see Added) delivers
+  both.
   A close the application asks for (`ConnCtx::close()`, the connection
   task returning or panicking) is committed as before: at once when
   nothing is outstanding, otherwise by the completion of the last

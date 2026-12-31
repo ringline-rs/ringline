@@ -37,6 +37,12 @@ const MODE_PARK: u8 = 2;
 const MODE_SEND_UNTIL_FAIL: u8 = 3;
 /// Read to the end, stay idle for `IDLE`, reply, return.
 const MODE_IDLE_THEN_REPLY: u8 = 4;
+/// io_uring: read the `GO\n` line, wait until the body and the FIN have been
+/// read, `forward_to` the body to the sink at `BACKEND`, then reply `OK\r\n`.
+#[cfg(has_io_uring)]
+const MODE_FORWARD_THEN_REPLY: u8 = 5;
+#[cfg(has_io_uring)]
+const BODY_LEN: usize = 4096;
 
 static BACKEND: Mutex<Option<SocketAddr>> = Mutex::new(None);
 /// For `MODE_PARK`: stop at the first line rather than at the end.
@@ -149,6 +155,40 @@ impl AsyncEventHandler for Handler {
                     let (request, _) = read_request(&conn, false).await;
                     ringline::sleep(IDLE).await;
                     if let Ok(sending) = conn.send(&request) {
+                        let _ = sending.await;
+                    }
+                }
+                #[cfg(has_io_uring)]
+                MODE_FORWARD_THEN_REPLY => {
+                    use std::os::fd::AsFd;
+                    let mut line = Vec::new();
+                    while !line.ends_with(b"\n") {
+                        let n = conn
+                            .with_data(|d| {
+                                let take = d
+                                    .iter()
+                                    .position(|&b| b == b'\n')
+                                    .map_or(d.len(), |p| p + 1);
+                                line.extend_from_slice(&d[..take]);
+                                ParseResult::Consumed(take)
+                            })
+                            .await;
+                        if n == 0 {
+                            return;
+                        }
+                    }
+                    // The body and the FIN arrive meanwhile, and are read.
+                    ringline::sleep(Duration::from_millis(100)).await;
+                    let backend = BACKEND.lock().unwrap().expect("sink address");
+                    let Ok(sink) = TcpStream::connect(backend) else {
+                        return;
+                    };
+                    let sink_fd = ringline::SinkFd::socket(sink.as_fd());
+                    let forwarded = conn.forward_to(&sink_fd, BODY_LEN).await;
+                    if forwarded.as_ref().ok() != Some(&BODY_LEN) {
+                        return;
+                    }
+                    if let Ok(sending) = conn.send(b"OK\r\n") {
                         let _ = sending.await;
                     }
                 }
@@ -564,4 +604,69 @@ fn flag_on_slot_is_freed_when_the_task_returns() {
         });
     }
     stop(shutdown, handles);
+}
+
+/// RINGLINE-212 fault A, with the flag on: a `forward_to` started after the
+/// peer's FIN has been read forwards the body that came before the FIN, and
+/// a reply sent after it arrives. (With the flag off this reply is lost;
+/// that is RINGLINE-212's to fix.)
+#[cfg(has_io_uring)]
+#[test]
+fn flag_on_reply_after_a_forward_started_behind_the_fin_is_delivered() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    const RUNS: usize = 10;
+    let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+    *BACKEND.lock().unwrap() = Some(sink.local_addr().unwrap());
+    sink.set_nonblocking(true).unwrap();
+    let stop_sink = Arc::new(AtomicBool::new(false));
+    let sunk = Arc::new(AtomicUsize::new(0));
+    let sink_thread = {
+        let (stop_sink, sunk) = (stop_sink.clone(), sunk.clone());
+        std::thread::spawn(move || {
+            while !stop_sink.load(Ordering::SeqCst) {
+                let Ok((mut sock, _)) = sink.accept() else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let sunk = sunk.clone();
+                std::thread::spawn(move || {
+                    sock.set_nonblocking(false).unwrap();
+                    sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    let mut got = Vec::new();
+                    let _ = sock.read_to_end(&mut got);
+                    if got.len() == BODY_LEN {
+                        sunk.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        })
+    };
+    let (shutdown, handles, addr) = launch(MODE_FORWARD_THEN_REPLY, builder(true).build().unwrap());
+    let mut lost = Vec::new();
+    for i in 0..RUNS {
+        let mut stream = connect(addr);
+        stream.write_all(b"GO\n").unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        stream.write_all(&vec![b'b'; BODY_LEN]).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut got = Vec::new();
+        match stream.read_to_end(&mut got) {
+            Ok(_) if got == b"OK\r\n" => {}
+            Ok(_) => lost.push(format!("run {i}: {got:?}")),
+            Err(e) => lost.push(format!("run {i}: {e}")),
+        }
+    }
+    stop(shutdown, handles);
+    wait_until(
+        "the sink to read every body",
+        Duration::from_secs(5),
+        || sunk.load(Ordering::SeqCst) == RUNS,
+    );
+    stop_sink.store(true, Ordering::SeqCst);
+    sink_thread.join().unwrap();
+    assert!(
+        lost.is_empty(),
+        "{} of {RUNS} replies lost: {lost:?}",
+        lost.len()
+    );
 }
