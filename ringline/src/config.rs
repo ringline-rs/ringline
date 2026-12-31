@@ -210,6 +210,10 @@ pub struct Config {
     /// `TCP_USER_TIMEOUT` for accepted TCP connections, or `None` to leave the
     /// kernel's default. See [`ConfigBuilder::tcp_user_timeout`].
     pub(crate) tcp_user_timeout: Option<std::time::Duration>,
+    /// Whether the peer's end of stream (its FIN, or on TLS its
+    /// close_notify) only ends the read half. See
+    /// [`ConfigBuilder::keep_open_after_peer_fin`].
+    pub(crate) keep_open_after_peer_fin: bool,
     /// Print per-worker event-loop diagnostics to stderr at shutdown: the
     /// iteration mix (`[ringline diag]`) and wait/work stall buckets
     /// (`[ringline stall]`). The stall buckets cost ~4 clock reads per
@@ -365,6 +369,7 @@ impl Default for Config {
             tls_client: None,
             tcp_nodelay: true,
             tcp_user_timeout: None,
+            keep_open_after_peer_fin: false,
             loop_diag: false,
             #[cfg(feature = "timestamps")]
             timestamps: false,
@@ -744,6 +749,40 @@ impl ConfigBuilder {
     /// other platforms, which have no such option.
     pub fn tcp_user_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.config.tcp_user_timeout = Some(timeout);
+        self
+    }
+
+    /// Keep a connection open after the peer's end of stream: its FIN, or on
+    /// TLS its close_notify. Off by default.
+    ///
+    /// Off, the peer's end of stream closes the connection. On io_uring the
+    /// Close is committed at the end of the event-loop pass that read the
+    /// end, so a reply the task sends in the poll the end woke it for (or in
+    /// the polls its own sends' completions wake) still goes out, but a reply
+    /// that waits on anything else, such as a timer, a channel or another
+    /// connection's I/O (a proxy's backend), is refused, and the task is
+    /// dropped when the Close completes. On mio the same holds for a TLS
+    /// close_notify; a plaintext FIN already closes nothing there.
+    ///
+    /// On, the peer's end of stream only ends the read half: the task's reads
+    /// return 0 (`with_data`, `with_bytes` and the other reads see the end,
+    /// as before), and nothing is closed. The task can go on sending, from
+    /// any poll and whatever woke it, and its sends reach the peer in order,
+    /// for as long as the peer reads. The connection closes when the task
+    /// returns or calls [`ConnCtx::close`](crate::ConnCtx::close), or, for a
+    /// connection from `connect`, once no live task owns it. It also closes
+    /// on a reset or other read error, on a failed send (as when the peer has
+    /// closed fully and answered a send with a reset, so the next send fails
+    /// with `EPIPE` or `ECONNRESET`), and on a TLS error; a reset is still
+    /// closed at once and the task dropped.
+    ///
+    /// **The cost:** a connection task that never returns after the peer's
+    /// end of stream keeps its connection, and its slot of
+    /// `max_connections`, open, since nothing else closes it. A task that
+    /// reads in a loop must stop at the end (a read that returns 0) and
+    /// return or close the connection.
+    pub fn keep_open_after_peer_fin(mut self, enable: bool) -> Self {
+        self.config.keep_open_after_peer_fin = enable;
         self
     }
 

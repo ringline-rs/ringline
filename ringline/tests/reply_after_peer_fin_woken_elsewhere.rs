@@ -71,6 +71,7 @@ fn run(read_to_end_first: bool) {
         .workers(1)
         .pin_to_core(false)
         .max_connections(4)
+        .keep_open_after_peer_fin(true)
         .build()
         .unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

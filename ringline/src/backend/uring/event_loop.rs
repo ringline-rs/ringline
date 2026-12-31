@@ -1209,6 +1209,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // them, a `ForwardToFuture` when it resolves, and the end of
                 // the task closes in any case. (TLS plaintext never lands in
                 // `recv_hold`; on a TLS `forward_to` it is `Owned` segments.)
+                // `keep_open_after_peer_fin`: the FIN ends the read half and
+                // closes nothing, whatever a forward still holds (the task's
+                // end closes). The task can reply from any later poll.
+                if self.driver.keep_open_after_peer_fin {
+                    self.driver.end_read_half(conn_index);
+                    self.executor.wake_recv(conn_index);
+                    return;
+                }
                 let ci = conn_index as usize;
                 let forward_held_pending =
                     self.driver.recv_forward[ci] && !self.driver.recv_hold[ci].is_empty();
@@ -1414,7 +1422,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             .and_then(|t| t.get_mut(conn_index))
                             .is_some_and(|tc| tc.peer_sent_close_notify);
                         if peer_closed {
-                            self.driver.close_connection(conn_index);
+                            if self.driver.keep_open_after_peer_fin {
+                                self.driver.end_read_half(conn_index);
+                            } else {
+                                self.driver.close_connection(conn_index);
+                            }
                         }
                     }
                     crate::tls::TlsRecvResult::Ok => {
@@ -1452,7 +1464,13 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     }
                     crate::tls::TlsRecvResult::Closed => {
                         self.executor.wake_recv(conn_index);
-                        self.driver.close_connection(conn_index);
+                        if self.driver.keep_open_after_peer_fin {
+                            // The peer's close_notify ends the read half; the
+                            // FIN that follows it lands in the branch above.
+                            self.driver.end_read_half(conn_index);
+                        } else {
+                            self.driver.close_connection(conn_index);
+                        }
                     }
                 }
             }
@@ -2664,7 +2682,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     fn close_ownerless_fins(&mut self) {
         let mut i = 0;
         while let Some(&conn_index) = self.driver.fin_deferred_outbound.get(i) {
-            let deferred = self.driver.recv_fin_deferred[conn_index as usize];
+            let deferred = self.driver.recv_fin_deferred[conn_index as usize]
+                || self.driver.read_half_ended[conn_index as usize];
             if deferred && self.executor.has_owner(conn_index) {
                 i += 1;
                 continue;
