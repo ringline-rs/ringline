@@ -193,7 +193,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   called `enable_recv_forward`; call `close()` if it stops calling
   `forward_held` before that has sent everything and goes on to other work.
   A FIN that arrives before `forward_to` is called, and a TLS peer's
-  `close_notify`, still close at once.
+  `close_notify`, still close the connection without waiting for the
+  forward to finish.
 - io_uring: a `ConnCtx::forward_to` started after the peer's FIN had closed
   the connection could send another connection's bytes to its sink. When the
   sink was slow, the close finished first and freed the buffer the write was

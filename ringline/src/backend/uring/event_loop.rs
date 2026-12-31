@@ -399,20 +399,22 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             drop(guard);
 
-            // Finalize every close registered this iteration — by
-            // `close_connection` from a CQE handler, by `DriverCtx::close`,
-            // or by `defer_finalize_close` from the completion that drained
-            // the connection's sends, chain or `Shutdown`. Deliberately after
-            // `poll_ready_tasks`, so a task woken by the peer's FIN gets its
-            // poll and a send it queues there drains before the Close is
-            // committed (#371, #771). try_finalize_close is guarded, so a
-            // connection with work still outstanding waits for the
-            // completion that drains it: that completion registers it again,
-            // or, for an application's close (`close_by_app`, which
-            // `DriverCtx::close` also sets), commits it. Other application
-            // closes (`ConnCtx::close()`, the task's return or panic) are
-            // committed by `Driver::close_by_app` or by that completion and
-            // are not registered here.
+            // Commit the closes registered since the last drain.
+            // `close_connection` registers a connection it closes with
+            // nothing outstanding, whoever called it; `DriverCtx::close`
+            // registers every close it requests; `defer_finalize_close`
+            // registers a close the peer or the runtime asked for once the
+            // connection's sends, chain, `Shutdown` or forward write have
+            // drained. Deliberately after `poll_ready_tasks`, so a task woken
+            // by the peer's FIN gets its poll and a send it queues there
+            // drains before the Close is committed (#371, #771).
+            // `try_finalize_close` is guarded: a connection with work still
+            // outstanding waits for the completion that drains it, which
+            // registers it again or, with `close_by_app` set (by
+            // `DriverCtx::close` too), commits the close. An entry whose
+            // Close is already committed is skipped: `close_by_app` and
+            // `end_after_send_error` commit right after `close_connection`
+            // has registered it.
             self.finalize_pending_closes();
 
             // Record work-phase (everything except the blocking wait) duration.
@@ -2897,8 +2899,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             if close_pending {
                 // The forward write was the last thing pinning this slot; its bid
-                // is now released, so register the deferred close for the
-                // end-of-iteration drain.
+                // is now released, so it no longer holds the close
+                // back: hand it to `defer_finalize_close`.
                 self.driver.defer_finalize_close(conn_index);
                 return;
             }
@@ -3784,7 +3786,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
         // A close_connection that arrived while the chain was active deferred
         // its Close on chain_drained. The chain state was just taken, so
-        // register the close for the end-of-iteration drain.
+        // hand the close to `defer_finalize_close`.
         self.driver.defer_finalize_close(conn_index);
     }
 
@@ -8818,9 +8820,9 @@ mod tests {
 
     /// #371: a close the peer or the runtime requests (`close_connection`:
     /// peer FIN, close_notify, read error) must not commit the Close SQE
-    /// synchronously — the task gets its poll window first. The event loop's end-of-iteration drain of
-    /// `pending_finalize_closes` commits it, and a send queued before the
-    /// drain goes out before the Close.
+    /// synchronously — the task gets its poll window first. The event
+    /// loop's end-of-iteration drain of `pending_finalize_closes` commits
+    /// it, and a send queued before the drain goes out before the Close.
     #[test]
     fn close_connection_on_idle_connection_defers_finalize_to_the_drain() {
         let mut el = make_test_loop();
@@ -9153,8 +9155,9 @@ mod tests {
     /// An application's close (`close_by_app`: `ConnCtx::close()`, a task's
     /// return or panic) is committed at once when nothing is outstanding,
     /// otherwise by the completion that ends the last outstanding send,
-    /// chain or `Shutdown`, not by the end-of-iteration drain. Also when the peer's FIN registered the close
-    /// first. The drain that follows commits nothing more.
+    /// chain or `Shutdown`, not by the end-of-iteration drain. Also when the
+    /// peer's FIN registered the close first. The drain that follows commits
+    /// nothing more.
     #[test]
     fn an_application_close_is_committed_without_the_drain() {
         for case in ["idle", "after_fin", "send", "chain", "shutdown"] {

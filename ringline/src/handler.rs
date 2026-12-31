@@ -68,10 +68,13 @@ pub(crate) struct ConnSendState {
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub send_failed: bool,
     /// io_uring: the application asked for this connection's close
-    /// (`ConnCtx::close()`, `DriverCtx::close`, the connection task
-    /// returning or panicking), so the close is committed as soon as
-    /// nothing is outstanding rather than at the end-of-iteration drain
-    /// (`Driver::close_by_app`). Cleared by `reset_send_state`.
+    /// (`ConnCtx::close()`, `DriverCtx::close`, a `ConnectFuture` dropped
+    /// after its TCP connect completed, the connection task returning or
+    /// panicking), so the completion that drains the last outstanding work
+    /// commits the close rather than registering it for the end-of-iteration
+    /// drain (`Driver::defer_finalize_close`). With nothing outstanding,
+    /// `Driver::close_by_app` commits it at once and `DriverCtx::close`
+    /// leaves it to the drain. Cleared by `reset_send_state`.
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub close_by_app: bool,
     /// Count of queued sends pushed during close. Each CQE decrements
@@ -585,10 +588,7 @@ impl<'a> DriverCtx<'a> {
     /// queued and in-flight sends drain first (their bytes still reach the
     /// wire), then the deferred Close SQE is submitted by
     /// `try_finalize_close`: from the event loop's drain after this callback
-    /// returns, or from the completion of the last outstanding work. An earlier version drained the queue without
-    /// submitting it, forced `in_flight = false` while a send SQE was still
-    /// in the kernel, and submitted Close directly — orphaning the send's
-    /// CQE past its connection slot's lifetime.
+    /// returns, or from the completion of the last outstanding work.
     pub fn close(&mut self, conn: ConnToken) {
         if let Some(conn_state) = self.connections.get_mut(conn.index) {
             if conn_state.generation != conn.generation {

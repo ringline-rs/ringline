@@ -33,7 +33,7 @@ const MODE_CLOSE_SEND: u8 = 2;
 const MODE_PANIC_WRITER: u8 = 3;
 
 static MODE: AtomicU8 = AtomicU8::new(0);
-/// When the connection task closed (or returned).
+/// When the connection task closed, returned or panicked.
 static CLOSED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 /// When the writer's send was refused or failed; `None` while it runs, or
 /// if it gave up after `WRITER_LIMIT` still being accepted.
@@ -46,8 +46,8 @@ static CLOSE_SENDS: AtomicUsize = AtomicUsize::new(0);
 
 const WRITER_LIMIT: Duration = Duration::from_secs(4);
 /// How soon after the close the writer must be refused and the peer see
-/// the end. On the base both took tens of milliseconds; the fault kept the
-/// connection open for the whole `WRITER_LIMIT`.
+/// the end. Below `WRITER_LIMIT`, so a connection the writer keeps open
+/// fails.
 const PROMPT: Duration = Duration::from_secs(2);
 const RUNS: usize = 5;
 
