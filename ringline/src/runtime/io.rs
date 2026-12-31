@@ -322,9 +322,9 @@ pub fn spawn_with_handle<T: 'static>(
 
 /// Offload a blocking closure to the dedicated blocking thread pool.
 ///
-/// The closure runs on a low-priority background thread (`SCHED_IDLE`),
-/// keeping the io_uring event loop unblocked. Returns a future that
-/// resolves to the closure's return value.
+/// The closure runs on a background thread, `SCHED_BATCH` on Linux, keeping
+/// the io_uring event loop unblocked. Returns a future that resolves to the
+/// closure's return value.
 ///
 /// # Errors
 ///

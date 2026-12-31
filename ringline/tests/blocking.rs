@@ -233,3 +233,59 @@ fn spawn_blocking_non_copy_type() {
     }
     assert_eq!(BLOCKING_STRING.load(Ordering::SeqCst), 1);
 }
+
+// ── Scheduling policy of the pool's threads ─────────────────────────
+
+/// The policy `sched_getscheduler` reported on a pool thread; -2 until then.
+#[cfg(target_os = "linux")]
+static POOL_POLICY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-2);
+
+#[cfg(target_os = "linux")]
+struct PoolPolicyHandler;
+
+#[cfg(target_os = "linux")]
+impl AsyncEventHandler for PoolPolicyHandler {
+    fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        Some(Box::pin(async {
+            // SAFETY: reads the calling thread's policy.
+            let policy = ringline::spawn_blocking(|| unsafe { libc::sched_getscheduler(0) })
+                .unwrap()
+                .await;
+            POOL_POLICY.store(policy, Ordering::SeqCst);
+            ringline::request_shutdown().ok();
+        }))
+    }
+
+    fn on_accept(&self, _conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async {}
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        PoolPolicyHandler
+    }
+}
+
+/// A blocking-pool thread runs at `SCHED_BATCH`, not `SCHED_IDLE`. On a busy
+/// host a `SCHED_IDLE` thread gets almost no CPU, and one inside `munmap`
+/// holds the process's memory-map lock meanwhile: the workers sleep behind it
+/// at their next page fault, for seconds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_blocking_pool_thread_runs_at_sched_batch() {
+    // SAFETY: reads the calling thread's policy.
+    if unsafe { libc::sched_getscheduler(0) } == libc::SCHED_IDLE {
+        // Started under `chrt -i`: the pool threads inherit SCHED_IDLE and,
+        // at the default `RLIMIT_NICE`, cannot leave it.
+        eprintln!("skipping: the test process runs at SCHED_IDLE");
+        return;
+    }
+    POOL_POLICY.store(-2, Ordering::SeqCst);
+
+    let (_shutdown, handles) = RinglineBuilder::new(test_config())
+        .launch::<PoolPolicyHandler>()
+        .expect("launch failed");
+
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    assert_eq!(POOL_POLICY.load(Ordering::SeqCst), libc::SCHED_BATCH);
+}
