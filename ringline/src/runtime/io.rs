@@ -1350,7 +1350,7 @@ impl ConnCtx {
             // without committing anything; the zero-copy branch would queue a
             // send that is never driven.
             #[cfg(has_io_uring)]
-            if !driver.send_queues[conn_index as usize].close_submitted {
+            if !driver.send_queues[conn_index as usize].refuses_sends() {
                 // Check for pending recv buffer.
                 if let Some(pending) = driver.pending_recv_bufs[conn_index as usize].take() {
                     // Verify the data pointer matches the pending buffer (sanity check).
