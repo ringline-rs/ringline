@@ -103,10 +103,13 @@ DRIVER_ROLES = [
              r"|SendCompletion as"),
     # The event loop: the run and wait functions, per-iteration housekeeping,
     # task polling and wakeup collection, and arming receives and hangups.
+    # Arming a receive: the portable driver's arm_recv and its backend's
+    # start_recv, the io_uring driver's arm_direct_recv_or_close (which
+    # builds the receive itself).
     ("loop", r"AsyncEventLoop<.*>>::(run|wait_for_io|poll_ready_tasks|recheck_hangups|finalize_closes"
              r"|arm_deferred_recvs|report_drop_panics|arm_merged_accepts|wake_writable|send_released_fsyncs)$"
              r"|arm_hangups|next_deadline|next_close_deadline|next_close_drain_deadline|next_udp_retry"
-             r"|next_connect_retry|>::arm_recv|collect_wakeups|take_drop_panics|fire_expired_timers"
+             r"|next_connect_retry|>::arm_recv|arm_direct_recv_or_close|UringBackend>::start_recv|collect_wakeups|take_drop_panics|fire_expired_timers"
              r"|drain_ready_queue|READY_QUEUE|WorkerWakes|submit_and_wait"
              r"|CompletionBackend>::wait$|TaskSlab>::(take_ready|park)|return_udp_buffers|retry_disk_pushes"
              r"|push_retries_pending|after_push_retries|rearm_delayed_udp|ConnectRetries>::pop_due"
