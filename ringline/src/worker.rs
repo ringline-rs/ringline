@@ -560,7 +560,7 @@ impl RinglineBuilder {
                         handler,
                         accept_rx,
                         eventfd.0.as_raw_fd(),
-                        eventfd.1,
+                        eventfd.1.as_wake_fd(),
                         shutdown_flag,
                         resolve_rx,
                         resolve_tx,
@@ -586,6 +586,8 @@ impl RinglineBuilder {
                         return Err(e);
                     }
                 };
+                // A runtime `Waker` woken on another thread writes this descriptor.
+                event_loop.set_task_wake_handle(eventfd.1.clone());
 
                 // Keep `event_loop` in this final local binding from
                 // preparation through `run()`: the io_uring eventfd-read SQE
@@ -617,7 +619,7 @@ impl RinglineBuilder {
                 usize,
                 Config,
                 Option<crossbeam_channel::Receiver<(OwnedFd, SocketAddr)>>,
-                (WorkerReadFd, crate::wakeup::WakeFd),
+                (WorkerReadFd, crate::wakeup::WakeHandle),
                 Arc<AtomicBool>,
                 Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
                 Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
@@ -656,9 +658,9 @@ impl RinglineBuilder {
 
         // Create per-worker channels and wake fds. `worker_wake_handles`
         // (Arc-based) is what `ShutdownHandle` and the acceptor keep and what
-        // `worker_wake_handle()` hands out to users; `worker_wake_fds`
-        // (Copy) is what the workers and internal request structs use on
-        // hot paths.
+        // `worker_wake_handle()` hands out to users, and each worker gets a
+        // clone. `worker_wake_fds` (Copy) is what `rollback_workers` writes
+        // when a launch fails.
         let mut worker_txs = Vec::with_capacity(num_threads);
         let mut worker_rxs = Vec::with_capacity(num_threads);
         let mut worker_eventfds = Vec::with_capacity(num_threads);
@@ -777,7 +779,14 @@ impl RinglineBuilder {
             // disk-I/O pool must write the WRITE end. It used to be handed
             // the read end, so every fs completion wake was an EBADF no-op
             // and completions were only noticed at the poll timeout.)
-            let eventfd = (worker_eventfds.remove(0), worker_wake_fds[worker_id]);
+            //
+            // The write end travels as an owning `WakeHandle`: the worker's
+            // executor keeps it for wakers woken on other threads, which can
+            // outlive the launch's own handles.
+            let eventfd = (
+                worker_eventfds.remove(0),
+                worker_wake_handles[worker_id].clone(),
+            );
             let worker_shutdown_flag = shutdown_flag.clone();
             let worker_fn = worker_fn.clone();
             let startup_tx = startup_tx.clone();

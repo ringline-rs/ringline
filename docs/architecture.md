@@ -77,11 +77,19 @@ queue is full or disconnected, it tries adjacent workers. It never blocks on a
 full channel. If every live worker is full, it closes the newly accepted
 descriptor so accepted descriptors cannot accumulate without bound.
 
-Worker-local raw task wakers are distinct from these cross-thread wake
-descriptors. A task waker encodes a connection index, or a standalone task
-index with `STANDALONE_BIT`, and pushes it into the thread-local `READY_QUEUE`.
-`Executor::collect_wakeups` drains that queue through `wake_task`, transitions
-parked tasks to ready, and appends them to the worker's `ready_queue`.
+A task waker encodes a connection index, or a standalone task index with
+`STANDALONE_BIT`, in its low 32 bits, and its worker's id (process-unique,
+never reused) in the high 32. Woken on that worker's thread, it pushes the
+index onto the thread-local `READY_QUEUE`. Woken on any other thread (a plain
+thread, a blocking-pool thread or another worker), it pushes the index into
+the worker's inbox and, if no wake since the worker last drained the inbox has
+done so, writes the worker's wake descriptor, which ends a blocking wait even
+with no tick. The inbox holds an owning `WakeHandle`, so the descriptor it
+writes stays open for as long as a waker can reach it. A wake for a worker
+that has exited is dropped. A wake for a task that has ended reaches at most a
+later task that took its index, as a spurious poll. `Executor::collect_wakeups`
+drains both through `wake_task`, transitions parked tasks to ready, and
+appends them to the worker's `ready_queue`.
 `CURRENT_DRIVER` and `CURRENT_TASK_ID` expose the current worker state only
 while a future is being polled.
 

@@ -99,6 +99,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         })
     }
 
+    /// Give the executor the worker's wake handle, so a runtime `Waker` woken
+    /// on another thread wakes this event loop.
+    pub(crate) fn set_task_wake_handle(&self, wake: crate::wakeup::WakeHandle) {
+        self.executor.wakes.set_wake_handle(wake);
+    }
+
     /// Complete the fallible backend setup known before the runtime is ready.
     ///
     /// `run()` can still return an error after the listener becomes live.
@@ -1216,7 +1222,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
                 let task_idx = task_idx as u32;
                 if let Some(mut fut) = executor.standalone_slab.take_ready(task_idx) {
-                    let waker = standalone_waker(task_idx);
+                    let waker = standalone_waker(executor.wakes.id(), task_idx);
                     let mut cx = Context::from_waker(&waker);
 
                     CURRENT_TASK_ID.with(|c| c.set(raw_id));
@@ -1256,7 +1262,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
                 let conn_index = conn_index as u32;
                 if let Some(mut fut) = executor.task_slab.take_ready(conn_index) {
-                    let waker = conn_waker(conn_index);
+                    let waker = conn_waker(executor.wakes.id(), conn_index);
                     let mut cx = Context::from_waker(&waker);
 
                     CURRENT_TASK_ID.with(|c| c.set(conn_index));

@@ -5,8 +5,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::task::Poll;
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use ringline::{AsyncEventHandler, ConfigBuilder, ConnCtx, RinglineBuilder, ShutdownHandle};
@@ -140,13 +141,10 @@ fn runtime_shutdown_while_worker_busy_ends_it() {
 //
 // The tests above request the shutdown before the worker first waits. In
 // these the worker is idle, blocked in its wait with no tick, and has 1 s to
-// exit. The first makes the request from a task the worker runs after a
-// timer; the second calls `ShutdownHandle::shutdown`.
+// exit. The first three make the request from a task the worker runs after a
+// timer or a cross-thread wake; the last calls `ShutdownHandle::shutdown`.
 //
-// Backported from main's 220b7ce6. Its two tests in which the requesting task
-// is woken from another thread or another worker are left out: this line does
-// not deliver a cross-thread wake to the owning worker (main's #569), so the
-// task never runs and the request is never made, on either backend.
+// Backported from main's 220b7ce6.
 
 /// Joins `handles` if they all exit within `limit`; otherwise shuts the
 /// runtime down, waits up to 5 s for them, and fails the test. Panics as soon
@@ -217,6 +215,34 @@ fn wait_for(flag: &AtomicBool, what: &str) {
     }
 }
 
+/// Pending until `go` is set, keeping its waker in `slot` (and setting
+/// `parked`) so another thread can wake it.
+struct WaitForGo {
+    go: &'static AtomicBool,
+    parked: &'static AtomicBool,
+    slot: &'static Mutex<Option<Waker>>,
+}
+
+impl Future for WaitForGo {
+    type Output = ();
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> Poll<()> {
+        if self.go.load(Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+        *self.slot.lock().unwrap() = Some(cx.waker().clone());
+        self.parked.store(true, Ordering::SeqCst);
+        Poll::Pending
+    }
+}
+
+/// Sets `go` and wakes the waker in `slot`.
+fn release(go: &AtomicBool, slot: &Mutex<Option<Waker>>) {
+    go.store(true, Ordering::SeqCst);
+    if let Some(w) = slot.lock().unwrap().take() {
+        w.wake();
+    }
+}
+
 static TIMER_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 struct SleepsThenShutsDown;
@@ -249,6 +275,132 @@ fn timer_woken_task_request_shutdown_ends_idle_worker() {
         .expect("launch");
     wait_for(&TIMER_REQUESTED, "the request");
     join_workers_within(&runtime, handles, Duration::from_secs(1));
+}
+
+static XT_GO: AtomicBool = AtomicBool::new(false);
+static XT_PARKED: AtomicBool = AtomicBool::new(false);
+static XT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static XT_WAKER: Mutex<Option<Waker>> = Mutex::new(None);
+
+struct WokenThenShutsDown;
+
+impl AsyncEventHandler for WokenThenShutsDown {
+    fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        Some(Box::pin(async {
+            ringline::spawn(async {
+                WaitForGo {
+                    go: &XT_GO,
+                    parked: &XT_PARKED,
+                    slot: &XT_WAKER,
+                }
+                .await;
+                ringline::request_shutdown().expect("inside the executor");
+                XT_REQUESTED.store(true, Ordering::SeqCst);
+            })
+            .expect("spawn");
+        }))
+    }
+    fn on_accept(&self, _conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async {}
+    }
+    fn create_for_worker(_id: usize) -> Self {
+        WokenThenShutsDown
+    }
+}
+
+/// A standalone task woken from another thread while its worker is idle
+/// with no tick requests the shutdown, and the worker exits within 1 s.
+#[test]
+fn cross_thread_woken_task_request_shutdown_ends_idle_worker() {
+    let (runtime, handles) = RinglineBuilder::new(idle_config(1))
+        .launch::<WokenThenShutsDown>()
+        .expect("launch");
+    wait_for(&XT_PARKED, "the task's park");
+    // Let the worker reach its blocking wait.
+    std::thread::sleep(Duration::from_millis(100));
+    release(&XT_GO, &XT_WAKER);
+    wait_for(&XT_REQUESTED, "the request");
+    join_workers_within(&runtime, handles, Duration::from_secs(1));
+}
+
+static XW_GO: AtomicBool = AtomicBool::new(false);
+static XW_PARKED: AtomicBool = AtomicBool::new(false);
+static XW_REQUESTED: AtomicBool = AtomicBool::new(false);
+static XW_WAKER: Mutex<Option<Waker>> = Mutex::new(None);
+
+/// Worker 0's task waits for worker 1's task to wake it, then requests the
+/// shutdown of worker 0.
+struct WokenByOtherWorker {
+    id: usize,
+}
+
+impl AsyncEventHandler for WokenByOtherWorker {
+    fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
+        if self.id == 0 {
+            Some(Box::pin(async {
+                ringline::spawn(async {
+                    WaitForGo {
+                        go: &XW_GO,
+                        parked: &XW_PARKED,
+                        slot: &XW_WAKER,
+                    }
+                    .await;
+                    ringline::request_shutdown().expect("inside the executor");
+                    XW_REQUESTED.store(true, Ordering::SeqCst);
+                })
+                .expect("spawn");
+            }))
+        } else {
+            Some(Box::pin(async {
+                ringline::spawn(async {
+                    while !XW_PARKED.load(Ordering::SeqCst) {
+                        ringline::sleep(Duration::from_millis(1)).await;
+                    }
+                    // Let worker 0 reach its blocking wait.
+                    ringline::sleep(Duration::from_millis(100)).await;
+                    release(&XW_GO, &XW_WAKER);
+                })
+                .expect("spawn");
+            }))
+        }
+    }
+    fn on_accept(&self, _conn: ConnCtx) -> impl Future<Output = ()> + 'static {
+        async {}
+    }
+    fn create_for_worker(id: usize) -> Self {
+        WokenByOtherWorker { id }
+    }
+}
+
+/// A task that another worker's task wakes, on an idle worker with no tick,
+/// requests the shutdown, and its worker exits within 1 s while the other
+/// worker keeps running.
+#[test]
+fn task_woken_by_another_worker_request_shutdown_ends_idle_worker() {
+    let (runtime, mut handles) = RinglineBuilder::new(idle_config(2))
+        .launch::<WokenByOtherWorker>()
+        .expect("launch");
+    wait_for(&XW_REQUESTED, "the request");
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    while !handles[0].is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let worker0_exited = handles[0].is_finished();
+    let worker1_running = !handles[1].is_finished();
+    let rest = handles.split_off(1);
+    if worker0_exited {
+        join_workers_within(&runtime, handles, Duration::from_secs(1));
+    }
+    runtime.shutdown();
+    join_workers_within(&runtime, rest, Duration::from_secs(5));
+    assert!(
+        worker0_exited,
+        "worker 0 did not exit within 1 s of its task's request_shutdown"
+    );
+    assert!(
+        worker1_running,
+        "worker 1 exited before ShutdownHandle::shutdown"
+    );
 }
 
 static RT_PARKED: AtomicUsize = AtomicUsize::new(0);
