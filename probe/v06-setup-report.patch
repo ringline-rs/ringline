@@ -1,0 +1,56 @@
+diff --git a/ringline/src/backend/uring/ring.rs b/ringline/src/backend/uring/ring.rs
+index 1cefd627..eaf31f3e 100644
+--- a/ringline/src/backend/uring/ring.rs
++++ b/ringline/src/backend/uring/ring.rs
+@@ -81,9 +81,48 @@ impl Ring {
+             builder.setup_defer_taskrun();
+         }
+ 
+-        let ring = builder
+-            .build(config.sq_entries)
+-            .map_err(Error::ring_setup)?;
++        // RINGLINE-219 probe: report every setup error, retry ENODEV.
++        let r219_fds = || {
++            std::fs::read_dir("/proc/self/fd")
++                .map(|d| {
++                    d.filter_map(|e| e.ok())
++                        .filter(|e| {
++                            std::fs::read_link(e.path())
++                                .map(|l| l.to_string_lossy().contains("io_uring"))
++                                .unwrap_or(false)
++                        })
++                        .count()
++                })
++                .unwrap_or(0)
++        };
++        let r219_name = || std::thread::current().name().unwrap_or("?").to_string();
++        let mut r219 = builder.build(config.sq_entries);
++        if let Err(e) = &r219 {
++            eprintln!(
++                "R219 setup error errno={:?} ({e}) test={} io_uring_fds={}",
++                e.raw_os_error(),
++                r219_name(),
++                r219_fds()
++            );
++            if e.raw_os_error() == Some(libc::ENODEV) {
++                for d in [10u64, 20, 40, 80] {
++                    std::thread::sleep(std::time::Duration::from_millis(d));
++                    r219 = builder.build(config.sq_entries);
++                    match &r219 {
++                        Ok(_) => {
++                            eprintln!("R219 retry after {d} ms: ok io_uring_fds={}", r219_fds());
++                            break;
++                        }
++                        Err(e2) => eprintln!(
++                            "R219 retry after {d} ms: errno={:?} io_uring_fds={}",
++                            e2.raw_os_error(),
++                            r219_fds()
++                        ),
++                    }
++                }
++            }
++        }
++        let ring = r219.map_err(Error::ring_setup)?;
+ 
+         Ok(Ring {
+             ring,

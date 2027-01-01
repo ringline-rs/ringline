@@ -31,29 +31,27 @@ jobs:
           (cd probe && cargo build --release -q)
           git worktree add -q v06 origin/release/0.6.x
           (cd v06 && cargo test --locked -p ringline --lib --no-run -q 2>&1 | tail -3)
-      - name: Probe
+      - name: release/0.6.x lib tests in a loop (8 MiB memlock), setup errors reported, ENODEV retried
         run: |
           set +e
-          P=probe/target/release/ring-setup-probe
-          T=$(( $(nproc) * 2 ))
-          echo "=== memlock $(ulimit -l) KiB"
-          $P 06-sizes-8MiB 32 128 $T 150
-          $P main-sizes-8MiB 32 65536 $T 60
-          sudo prlimit --pid $$ --memlock=unlimited:unlimited
-          echo "=== memlock $(ulimit -l)"
-          $P 06-sizes-unlimited 32 128 $T 150
-          $P main-sizes-unlimited 32 65536 $T 150
-          echo "uname -r: $(uname -r)"
-      - name: release/0.6.x lib tests in a loop (8 MiB memlock, as in the failures)
-        run: |
-          set +e
+          command -v strace || sudo apt-get install -y -q strace > /dev/null
           cd v06
+          git apply ../probe/v06-setup-report.patch
+          cargo test --locked -p ringline --lib --no-run -q 2>&1 | tail -3
           t0=$(cat /tmp/t0); n=0; enodev=0; fail=0
-          while [ $(( $(date +%s) - t0 )) -lt 960 ]; do
+          while [ $(( $(date +%s) - t0 )) -lt 1000 ]; do
             n=$((n+1))
-            timeout 240 cargo test --locked -p ringline --lib -q > /tmp/out.txt 2>&1
+            # Odd runs under strace (failed io_uring_setup and mmap calls only).
+            if [ $((n % 2)) -eq 1 ]; then
+              timeout 240 strace -f -qq --seccomp-bpf -e trace=io_uring_setup,mmap -e status=failed -o /tmp/st.txt cargo test --locked -p ringline --lib -q > /tmp/out.txt 2>&1
+            else
+              rm -f /tmp/st.txt
+              timeout 240 cargo test --locked -p ringline --lib -q > /tmp/out.txt 2>&1
+            fi
             rc=$?
-            if grep -q "No such device" /tmp/out.txt; then enodev=$((enodev+1)); grep -n "No such device" /tmp/out.txt; fi
-            if [ $rc -ne 0 ]; then fail=$((fail+1)); echo "run $n rc=$rc"; grep -E "^test .*FAILED|panicked|cannot create" /tmp/out.txt | head -10; fi
+            if grep -q "No such device" /tmp/out.txt; then enodev=$((enodev+1)); fi
+            grep -n "R219" /tmp/out.txt | sed "s/^/run $n: /"
+            if [ -f /tmp/st.txt ] && grep -q ENODEV /tmp/st.txt; then echo "run $n strace:"; grep -B2 -A2 ENODEV /tmp/st.txt | head -20; fi
+            if [ $rc -ne 0 ]; then fail=$((fail+1)); echo "run $n rc=$rc"; grep -E "FAILED|panicked|cannot create|ring setup|error" /tmp/out.txt | head -10; fi
           done
           echo "LIBLOOP runs=$n enodev=$enodev failed=$fail uname=$(uname -r) image=${ImageVersion:-?}"
