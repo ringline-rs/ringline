@@ -24,7 +24,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use ringline::{AsyncEventHandler, ConfigBuilder, ConnCtx, ParseResult, RinglineBuilder, SinkFd};
+use std::sync::Arc;
+
+use ringline::{
+    AsyncEventHandler, ConfigBuilder, ConnCtx, ParseResult, RinglineBuilder, SinkFd, TlsConfig,
+};
 
 /// The tests share the handler's statics, so they run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -39,6 +43,8 @@ static BODY_LEN: AtomicUsize = AtomicUsize::new(0);
 static TASK_ERRORS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Connection tasks that have returned or been dropped.
 static DONE: AtomicUsize = AtomicUsize::new(0);
+/// What the last `forward_to` resolved with: the count it reported.
+static FORWARDED: Mutex<Option<usize>> = Mutex::new(None);
 
 const REPLY_LEN: usize = 100_000;
 const HEADER: &[u8] = b"GO\n";
@@ -124,8 +130,12 @@ impl AsyncEventHandler for ForwardThenReply {
                 Sink::Socket(s) => SinkFd::socket(s.as_fd()),
             };
             match conn.forward_to(&sink_fd, len).await {
-                Ok(n) if n == len => {}
-                Ok(n) => task_error(format!("forwarded {n} of {len}")),
+                Ok(n) => {
+                    *FORWARDED.lock().unwrap() = Some(n);
+                    if n != len {
+                        task_error(format!("forwarded {n} of {len}"));
+                    }
+                }
                 Err(e) => task_error(format!("forward: {e}")),
             }
             match conn.send(&reply()) {
@@ -152,6 +162,22 @@ fn config(keep_open: bool) -> ConfigBuilder {
         .max_connections(8)
         .send_pool(64, 16 * 1024)
         .keep_open_after_peer_fin(keep_open)
+}
+
+fn tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let cert = rustls::pki_types::CertificateDer::from(cert.cert);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.clone()).unwrap();
+    let server = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key.into())
+        .unwrap();
+    let client = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (Arc::new(server), Arc::new(client))
 }
 
 /// A socket sink that reads slowly: 4 KiB, then a millisecond's pause. What
@@ -208,6 +234,46 @@ fn exchange(addr: SocketAddr, data: &[u8]) -> std::io::Result<Vec<u8>> {
     got
 }
 
+/// As `exchange`, over TLS: after the handshake, the header, the body, the
+/// peer's close_notify and its FIN are written at once. The server's
+/// plaintext is read until it ends, cleanly or not.
+fn exchange_tls(
+    addr: SocketAddr,
+    client: &Arc<rustls::ClientConfig>,
+    data: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut stream = TcpStream::connect(addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    let mut tls =
+        rustls::ClientConnection::new(client.clone(), "localhost".try_into().unwrap()).unwrap();
+    while tls.is_handshaking() {
+        tls.complete_io(&mut stream)?;
+    }
+    tls.set_buffer_limit(None);
+    tls.writer().write_all(HEADER)?;
+    tls.writer().write_all(data)?;
+    tls.send_close_notify();
+    let mut out = Vec::new();
+    while tls.wants_write() {
+        tls.write_tls(&mut out)?;
+    }
+    stream.write_all(&out)?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut got = Vec::new();
+    let mut buf = [0u8; 65536];
+    let mut s = rustls::Stream::new(&mut tls, &mut stream);
+    loop {
+        match s.read(&mut buf) {
+            Ok(0) => return Ok(got),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            // The server's end without a close_notify: what came before
+            // it is the reply.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(got),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done() {
@@ -217,6 +283,10 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn case(file_sink: bool, keep_open: bool) {
+    run_case(file_sink, keep_open, false, &[5, 60_000, 700_000]);
+}
+
+fn run_case(file_sink: bool, keep_open: bool, with_tls: bool, lens: &[usize]) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     FILE_SINK.store(file_sink, Ordering::SeqCst);
     DONE.store(0, Ordering::SeqCst);
@@ -225,7 +295,7 @@ fn case(file_sink: bool, keep_open: bool) {
         .unwrap_or_else(|p| p.into_inner())
         .clear();
     let dir = std::env::temp_dir().join(format!(
-        "ringline-forward-after-fin-{}-{file_sink}-{keep_open}",
+        "ringline-forward-after-fin-{}-{file_sink}-{keep_open}-{with_tls}",
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
@@ -235,7 +305,14 @@ fn case(file_sink: bool, keep_open: bool) {
     if let Some((addr, _, _)) = &sink {
         *SINK_ADDR.lock().unwrap() = Some(*addr);
     }
-    let (runtime, handles) = RinglineBuilder::new(config(keep_open).build().expect("config"))
+    let (server_tls, client_tls) = tls_configs();
+    let mut builder = config(keep_open);
+    if with_tls {
+        builder = builder
+            .recv_accumulator_max(8 << 20)
+            .tls(TlsConfig::new(server_tls));
+    }
+    let (runtime, handles) = RinglineBuilder::new(builder.build().expect("config"))
         .bind("127.0.0.1:0".parse().unwrap())
         .launch::<ForwardThenReply>()
         .expect("launch");
@@ -243,13 +320,18 @@ fn case(file_sink: bool, keep_open: bool) {
     let want_reply = reply();
     let mut failures = Vec::new();
     let mut total = 0;
-    for len in [5usize, 60_000, 700_000] {
+    for &len in lens {
         BODY_LEN.store(len, Ordering::SeqCst);
         let data = body(len);
         for run in 0..runs() {
             let _ = std::fs::remove_file(&path);
             total += 1;
-            let got = exchange(addr, &data);
+            *FORWARDED.lock().unwrap() = None;
+            let got = if with_tls {
+                exchange_tls(addr, &client_tls, &data)
+            } else {
+                exchange(addr, &data)
+            };
             wait_until("the task to end", || DONE.load(Ordering::SeqCst) == total);
             let sunk = match &sink {
                 None => std::fs::read(&path).unwrap_or_default(),
@@ -262,7 +344,20 @@ fn case(file_sink: bool, keep_open: bool) {
                 Err(e) => what.push(format!("reply: {e}")),
             }
             if sunk != data {
-                what.push(format!("sink holds {} of {len} bytes", sunk.len()));
+                let whole = sunk.iter().zip(&data).take_while(|(a, b)| a == b).count();
+                what.push(format!(
+                    "sink holds {} of {len} bytes, the first {whole} of them right",
+                    sunk.len()
+                ));
+            }
+            // The count `forward_to` reported is what the sink got.
+            if let Some(n) = *FORWARDED.lock().unwrap()
+                && n != sunk.len()
+            {
+                what.push(format!(
+                    "forward_to reported {n}, the sink got {}",
+                    sunk.len()
+                ));
             }
             what.extend(
                 TASK_ERRORS
@@ -305,4 +400,31 @@ fn slow_socket_sink_flag_off() {
 #[test]
 fn slow_socket_sink_flag_on() {
     case(false, true);
+}
+
+/// TLS: the body, then the peer's close_notify and FIN, arrive while the
+/// forward's writes are in flight. With the flag off, the close_notify
+/// requested the close and stopped the forward: the write in flight was not
+/// counted, the next one went to the offset already written, and the file
+/// held a corrupt prefix while `forward_to` reported a short count.
+const TLS_LENS: &[usize] = &[60_000, 2_000_000];
+
+#[test]
+fn tls_file_sink_flag_off() {
+    run_case(true, false, true, TLS_LENS);
+}
+
+#[test]
+fn tls_file_sink_flag_on() {
+    run_case(true, true, true, TLS_LENS);
+}
+
+#[test]
+fn tls_slow_socket_sink_flag_off() {
+    run_case(false, false, true, TLS_LENS);
+}
+
+#[test]
+fn tls_slow_socket_sink_flag_on() {
+    run_case(false, true, true, TLS_LENS);
 }
