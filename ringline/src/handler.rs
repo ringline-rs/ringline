@@ -2161,6 +2161,11 @@ impl<'a> DriverCtx<'a> {
                 "connection closing",
             ));
         }
+        // No bytes: nothing to write, so queue nothing (an empty entry would
+        // take the completion of an awaited send).
+        if data.is_empty() {
+            return Ok(());
+        }
 
         // TLS path: encrypt and push ciphertext into the pending send queue.
         if !self.tls_table.is_null() {

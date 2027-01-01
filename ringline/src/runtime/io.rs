@@ -1550,6 +1550,7 @@ impl ConnCtx {
                 return Ok(SendFuture {
                     conn_index,
                     generation: self.generation,
+                    ready: false,
                 });
             }
 
@@ -1617,6 +1618,7 @@ impl ConnCtx {
                     Ok(SendFuture {
                         conn_index,
                         generation: self.generation,
+                        ready: false,
                     })
                 }
                 Err(e) => {
@@ -1663,6 +1665,7 @@ impl ConnCtx {
                 return Ok(SendFuture {
                     conn_index,
                     generation: self.generation,
+                    ready: false,
                 });
             }
             let mut ctx = driver.make_ctx();
@@ -1677,6 +1680,7 @@ impl ConnCtx {
             Ok(SendFuture {
                 conn_index,
                 generation: self.generation,
+                ready: false,
             })
         })
     }
@@ -1697,7 +1701,8 @@ impl ConnCtx {
 
     /// Send data and await completion. Copies data into the send pool, submits
     /// the SQE eagerly, then returns a future that resolves with the total bytes
-    /// sent (or error).
+    /// sent (or error). A send of no bytes submits nothing and resolves
+    /// `Ok(0)`.
     ///
     /// Use this when you need backpressure or send completion notification.
     /// For fire-and-forget sending, use [`send_nowait()`](Self::send_nowait).
@@ -1720,6 +1725,13 @@ impl ConnCtx {
         with_state(|driver, executor| {
             let mut ctx = driver.make_ctx();
             ctx.send(self.token(), data)?;
+            // No bytes: nothing was queued, so no completion will come. The
+            // send's checks (stale, closing) have run; resolve `Ok(0)` without
+            // claiming the connection's send waiter, which may belong to a
+            // send in flight.
+            if data.is_empty() {
+                return Ok(SendFuture::ready(self.conn_index, self.generation));
+            }
             // On mio, the send is buffered — mark it awaitable so the event
             // loop delivers wake_send when the bytes actually reach the
             // socket (not at queue time, which reported success for data
@@ -1731,6 +1743,7 @@ impl ConnCtx {
             Ok(SendFuture {
                 conn_index: self.conn_index,
                 generation: self.generation,
+                ready: false,
             })
         })
     }
@@ -1829,7 +1842,8 @@ impl ConnCtx {
     /// The closure receives a [`SendChainBuilder`](crate::handler::SendChainBuilder) for
     /// constructing linked SQEs. Call `.copy()`, `.parts()...add()` to build the
     /// chain, then `.finish()` to submit it. Returns a [`SendFuture`] that
-    /// resolves with total bytes sent.
+    /// resolves with total bytes sent, or `Ok(0)` when the closure submitted
+    /// nothing.
     ///
     /// For fire-and-forget chained sending, use [`send_chain_nowait()`](Self::send_chain_nowait).
     #[cfg(has_io_uring)]
@@ -1838,15 +1852,26 @@ impl ConnCtx {
         F: FnOnce(crate::handler::SendChainBuilder<'_, '_>) -> io::Result<()>,
     {
         with_state(|driver, executor| {
+            // `finish` refuses while a chain is active, so a chain active
+            // before the closure runs means the closure submitted nothing.
+            let was_active = driver.chain_table.is_active(self.conn_index);
             let mut ctx = driver.make_ctx();
             let token = ConnToken::new(self.conn_index, self.generation);
             let builder = ctx.send_chain(token);
             f(builder)?;
+            // A closure that submitted nothing (an empty chain, or no
+            // `finish`) gets no completion: resolve `Ok(0)` without claiming
+            // the connection's send waiter, which may belong to a send in
+            // flight.
+            if was_active || !driver.chain_table.is_active(self.conn_index) {
+                return Ok(SendFuture::ready(self.conn_index, self.generation));
+            }
             executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.send_waiters[self.conn_index as usize] = true;
             Ok(SendFuture {
                 conn_index: self.conn_index,
                 generation: self.generation,
+                ready: false,
             })
         })
     }
@@ -2188,6 +2213,7 @@ impl AsyncSendBuilder {
                 SendFuture {
                     conn_index,
                     generation: self.token.generation,
+                    ready: false,
                 },
             ))
         })
@@ -2322,6 +2348,7 @@ impl AsyncSendBuilder {
                 SendFuture {
                     conn_index,
                     generation: self.token.generation,
+                    ready: false,
                 },
             ))
         })
@@ -3779,12 +3806,31 @@ pub struct SendFuture {
     conn_index: u32,
     /// See `WithDataFuture` for the role of `generation`.
     generation: u32,
+    /// Set for a send that submitted nothing (no bytes): the future resolves
+    /// `Ok(0)` on its first poll without touching the connection's send
+    /// waiter or result, which belong to any other send in flight.
+    ready: bool,
+}
+
+impl SendFuture {
+    /// A future for a send that submitted nothing: no completion will come
+    /// for it, so it resolves `Ok(0)` when first polled.
+    fn ready(conn_index: u32, generation: u32) -> Self {
+        SendFuture {
+            conn_index,
+            generation,
+            ready: true,
+        }
+    }
 }
 
 impl Future for SendFuture {
     type Output = io::Result<u32>;
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<u32>> {
+        if self.ready {
+            return Poll::Ready(Ok(0));
+        }
         with_state(|driver, executor| {
             // Slot-reuse safety: don't observe another connection's send
             // completions. Treat as ConnectionAborted.
@@ -3809,6 +3855,11 @@ impl Future for SendFuture {
 
 impl Drop for SendFuture {
     fn drop(&mut self) {
+        // It never registered the waiter; clearing it would orphan another
+        // send's future.
+        if self.ready {
+            return;
+        }
         let opt_non_null = CURRENT_DRIVER.with(|c| c.get());
         if opt_non_null.is_none() {
             return;

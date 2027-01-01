@@ -59,8 +59,8 @@ pub trait AsyncEventHandler: Send + 'static {
 
     /// Called after the worker's wake descriptor is written on io_uring (for
     /// example by a [`WakeHandle::wake`](crate::WakeHandle::wake), an accepted
-    /// connection, a service-pool response, a runtime `Waker` woken on another
-    /// thread, or a shutdown); on mio, every loop iteration. Synchronous.
+    /// connection, a service-pool response, or a runtime `Waker` woken on
+    /// another thread); on mio, every loop iteration. Synchronous.
     fn on_notify(&mut self, _ctx: &mut DriverCtx<'_>) {}
 
     /// Async entry point called once during worker startup.

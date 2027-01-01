@@ -3367,15 +3367,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
         }
 
-        if result >= 0 {
+        // 0 is the whole length only of a send with no bytes; for one with
+        // bytes left it is an error, as in `handle_send`: bytes of this send
+        // never reached the peer, so the sends behind it must not either.
+        let done = result > 0 || (result == 0 && total_len == 0);
+        if done {
             metrics::BYTES.add(metrics::bytes::SENT, total_len as u64);
             self.driver.submit_next_queued(conn_index);
         } else {
             self.end_after_send_error(conn_index);
         }
 
-        let io_result = if result >= 0 {
+        let io_result = if done {
             Ok(total_len)
+        } else if result == 0 {
+            Err(io::Error::from(io::ErrorKind::WriteZero))
         } else {
             Err(io::Error::from_raw_os_error(-result))
         };

@@ -83,6 +83,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- An awaited `send` of no bytes, and on io_uring an awaited `send_chain`
+  whose closure submits nothing (an empty chain, or no `finish`), resolve
+  `Ok(0)`, as on main (#617). Nothing is submitted for either, so no
+  completion could wake the future: with no other send in flight it hung,
+  on io_uring and, for a plaintext `send`, on mio; with another awaited
+  send in flight it resolved with that send's result, and that send's own
+  future then hung. The future now resolves without taking the
+  connection's send waiter. On mio an empty send also no longer queues an
+  empty write. An empty send is still refused, as before, on a stale or
+  closing connection.
+
+- io_uring: a zero-copy send (`send_parts` with guard parts) whose
+  completion reports 0 bytes while bytes are left is an error
+  (`WriteZero`) that ends the connection, as the copy and coalesced sends
+  have been since the fix for empty `send_parts` batches below. It was
+  read as the whole send: the future resolved with the send's full length
+  and the sends queued behind it went out after the gap.
+
 - A `Waker` the runtime hands to a future only worked when woken on the
   worker thread that polled it. Woken from another thread, it pushed the
   task id onto that thread's own ready queue: from a thread outside the
