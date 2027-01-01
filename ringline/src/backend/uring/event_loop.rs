@@ -11876,7 +11876,13 @@ mod tests {
     #[test]
     fn a_resubmitted_forward_write_is_submitted_before_its_task_is_dropped() {
         use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-        /// Opens another file under the sink's number once the sink is closed.
+        /// Puts another file under the sink's number when the task is dropped.
+        /// The sink is not closed first: `dup3` closes it and installs the
+        /// other file in one step. Closing it first would free the number
+        /// for a moment, and in a test binary that runs tests on several
+        /// threads another test can take it (a ring's descriptor, whose
+        /// `mmap` then fails with ENODEV) before `dup3` replaces it
+        /// (RINGLINE-219).
         struct Reuse(OwnedFd, i32, std::rc::Rc<std::cell::RefCell<Vec<OwnedFd>>>);
         impl Drop for Reuse {
             fn drop(&mut self) {
@@ -11901,7 +11907,8 @@ mod tests {
             owner,
             Box::pin(async move {
                 let _reuse = reuse;
-                let sink = sink;
+                // Not closed here: `Reuse`, dropped after it, replaces its number.
+                let sink = std::mem::ManuallyDrop::new(sink);
                 let k = crate::runtime::io::SinkFd::socket(sink.as_fd());
                 let _ = conn.forward_to(&k, 1 << 20).await;
             }),
