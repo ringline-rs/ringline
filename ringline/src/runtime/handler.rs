@@ -91,12 +91,20 @@ pub trait AsyncEventHandler: 'static {
     /// `submit_batch_admitted` until the connection is released, after which
     /// they fail with `ConnectionAborted`. A
     /// [`forward_to_conn`](crate::RecvHalf::forward_to_conn) into the
-    /// connection fails with `EPIPE`. A
-    /// bounded send already waiting for send-pool capacity at the return
-    /// keeps its place and is sent whole, all its pieces if it is split, on
-    /// a plaintext connection; on TLS it fails with `NotConnected`, since it
-    /// would follow the close_notify. A panic closes at once, without the
-    /// close_notify, and fails the waiting bounded sends.
+    /// connection fails with `EPIPE`.
+    ///
+    /// A bounded send already waiting for send-pool capacity at the return
+    /// keeps its place, and is sent only if capacity comes before the close
+    /// is finalized; otherwise it fails with `ConnectionAborted`. The close
+    /// does not wait for it. If a split send has queued some of its pieces
+    /// and not all, it and every bounded send waiting behind it fail with
+    /// `BrokenPipe`, and the peer sees the message truncated. On TLS a
+    /// waiting send fails with `NotConnected`, since it would follow the
+    /// close_notify. A panic closes without a close_notify and fails the
+    /// waiting bounded sends with `NotConnected`.
+    ///
+    /// To have a spawned task's sends go out, keep this future running
+    /// until that task is done.
     ///
     /// Dropping the [`Connection`] also closes it, and the task then ends when
     /// the close completes. An unused `_conn` parameter is not captured by an

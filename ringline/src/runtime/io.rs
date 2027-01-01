@@ -717,7 +717,8 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// keep sending, and the connection closes when the task returns, drops the
 /// last half or calls `close`, or on an error (`docs/half-close-design.md`).
 /// After the task returns or calls `close`, sends started from any task are
-/// refused with `NotConnected`.
+/// refused with `NotConnected` until the connection is released; after that
+/// a bounded send fails with `ConnectionAborted`.
 /// After the FIN the runtime arms no receive for the socket, so a reset that
 /// arrives then is reported by the next send. Sends made once the Close is
 /// submitted (after queued sends drain) fail with `NotConnected`, and sends
@@ -3237,11 +3238,12 @@ impl SendHalf {
     /// - Otherwise, if the task returned, it fails with `NotConnected` on a
     ///   TLS connection whose close_notify the return queued. On a plaintext
     ///   connection, or a TLS connection already closing without a
-    ///   close_notify (after a receive error, for example), it keeps its
-    ///   place, and the close waits for it: it is sent whole, all its pieces
-    ///   if it is split, ahead of the end, unless the connection fails, is
-    ///   aborted or closed with [`close`](Self::close), or the worker exits
-    ///   first.
+    ///   close_notify (after a receive error, for example), it keeps waiting,
+    ///   and is sent if it is admitted before the connection's queued sends
+    ///   drain and the connection closes; the close does not wait for it.
+    ///   Otherwise it fails with
+    ///   [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) when the
+    ///   connection is released.
     ///
     /// This covers a send already waiting. A send first polled after the
     /// task returned fails with `NotConnected`, or with `ConnectionAborted`
@@ -3272,7 +3274,7 @@ impl SendHalf {
     ///
     /// When the connection's `on_accept` task returns or panics while this
     /// send waits for capacity in another task, it fails or, when the task
-    /// returned and no close_notify is queued, keeps waiting and is sent, as
+    /// returned and no close_notify is queued, can keep waiting, as
     /// [`send_backpressured`](Self::send_backpressured) describes. One first
     /// polled after the task returned is refused.
     ///
@@ -3734,7 +3736,9 @@ pub(crate) fn release_half(
 ///   queued: every waiting send fails with `NotConnected`. One behind the
 ///   close_notify would be refused once admitted.
 /// - Otherwise (the task returned and no close_notify is queued) a waiting
-///   send keeps its place, and is sent whole when the FIFO admits it.
+///   send keeps its place. It is sent if the FIFO admits it before the
+///   close is finalized, which does not wait for it, and otherwise fails
+///   with `ConnectionAborted` when the slot is released.
 ///
 /// After a return, every send the application starts on the connection is
 /// refused (`ConnSendState::task_returned`), so a task the connection task

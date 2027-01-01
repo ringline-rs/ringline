@@ -2617,17 +2617,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `send_backpressured` and `forward_recv_buf` (once the connection has been
   released, the three that wait for pool capacity fail with
   `ConnectionAborted`). A `forward_to_conn` into the connection fails with
-  `EPIPE` (before, it was accepted on plaintext, and into a TLS sink failed
-  with `EPROTOTYPE`); on io_uring one already running stops at its next
-  chunk with `EPIPE`, as on the portable driver. Sends accepted before the
-  return are still written to the socket, in order, ahead of the end; as
-  before, the peer can lose the tail when this end closes with unread
-  input. A bounded send already waiting for send-pool capacity at the
-  return keeps its place, as documented, and the close now waits for it: it
-  is sent whole, all its pieces if it is split. Before, the close did not
-  wait, and on mio and the `ringline_uring_backend` build such a send
-  failed with `ConnectionAborted` in each run of the new test, the
-  connection released under it. A panic, `close()`, `abort`,
+  `EPIPE` (before, on plaintext it was accepted on io_uring only, mio and
+  the `ringline_uring_backend` build already refusing it, and into a TLS
+  sink it failed with `EPROTOTYPE`); on io_uring one already running stops
+  at its next chunk with `EPIPE`, as on the portable driver. Sends accepted
+  before the return are still written to the socket, in order, ahead of
+  the end; as before, the peer can lose the tail when this end closes with
+  unread input. A bounded send already waiting for send-pool capacity at
+  the return keeps its place and is sent only if capacity comes before the
+  close is finalized; otherwise it fails with `ConnectionAborted`. The
+  close does not wait for it, as before. If a split send has queued some
+  of its pieces and not all, it and every bounded send waiting behind it
+  fail with `BrokenPipe`, and the peer sees the message truncated. On TLS a
+  waiting send fails with `NotConnected`, since it would follow the
+  close_notify.
+
+  What users can notice: a handler that spawns a task owning the send half
+  and returns at once used to get that task's first sends out on
+  plaintext; they are now refused with `NotConnected`. `on_accept` already
+  documented that its return closes the connection. Keep the handler
+  running until the other task is done. A panic, `close()`, `abort`,
   `shutdown_write` and a peer's FIN are unchanged (RINGLINE-226).
 
 - io_uring, `AcceptMode::Merged` (`unstable-accept`): a connection whose

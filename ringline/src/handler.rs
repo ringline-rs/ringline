@@ -222,14 +222,19 @@ pub(crate) struct ConnSendState {
     /// still goes out ahead of the end. Unlike
     /// [`app_closed`](Self::app_closed), [`closing_refusal`](Self::closing_refusal)
     /// does not read it: a bounded send already waiting for send-pool
-    /// capacity at the return keeps its place, and when the FIFO admits it,
-    /// it and each later piece of it, if it is split, are submitted through
-    /// `send_bounded`, which checks `closing_refusal` alone. A send is
+    /// capacity at the return keeps its place in the FIFO, and if it is
+    /// admitted before the close is finalized, it and each later piece of
+    /// it are submitted through `send_bounded`, which checks
+    /// `closing_refusal` alone. Nothing holds the close for it: once the
+    /// queued sends drain the close is finalized, and a send still waiting
+    /// fails with `ConnectionAborted` when the slot is released. A send is
     /// "started" when it is submitted, or, for a bounded send, at its first
     /// poll (`Admission`, `BatchAdmission`). Without it, a task spawned by
     /// the connection task and looping on awaited sends kept the close
     /// waiting for as long as it went on (RINGLINE-226). Not set after a
-    /// panic, which closes without draining. Cleared with `app_closed`.
+    /// panic, whose close path is left as it was: it fails the waiting
+    /// bounded sends itself, and sends started after it are not refused.
+    /// Cleared with `app_closed`.
     pub task_returned: bool,
     /// The split bounded send between pieces on this slot (`Admission`,
     /// RINGLINE-72), or `None`. While it names the current occupant's

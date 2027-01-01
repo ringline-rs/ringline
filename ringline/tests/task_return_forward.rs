@@ -5,10 +5,13 @@
 //! The sink's connection task splits the connection and leaves its halves
 //! in a thread-local, where the source's connection task takes the sink's
 //! `SendHalf` and forwards into it what its own peer keeps writing. The
-//! sink's task then returns, which closes the sink. Without the refusal, the
-//! forward's next chunk was accepted before the sink's queue drained, as a
-//! looping writer's send is, and held the close open for as long as the
-//! source's peer wrote.
+//! sink's peer reads more slowly than the source's peer writes, so the
+//! sink always has bytes queued. The sink's task then returns, which closes
+//! the sink. Without the refusal on io_uring, each chunk of the forward was
+//! accepted before the sink's queue drained, as a looping writer's send is,
+//! and held the close open for as long as the source's peer wrote. (With a
+//! sink peer that reads as fast as it can, the queue drained within about
+//! 0.25 s and the forward then ended with `EPIPE` without the refusal too.)
 
 #![allow(clippy::manual_async_fn)]
 
@@ -44,6 +47,10 @@ const WRITE_FOR: Duration = Duration::from_secs(3);
 const PROMPT: Duration = Duration::from_secs(2);
 const RUNS: usize = 3;
 const BYTE: u8 = 3;
+/// The sink's peer reads at most `READ_LEN` bytes per `READ_PAUSE`, about
+/// 64 MiB/s, below what the source's peer writes.
+const READ_LEN: usize = 16384;
+const READ_PAUSE: Duration = Duration::from_micros(250);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -143,8 +150,16 @@ fn a_forward_into_a_sink_whose_task_returns_ends_with_epipe() {
         });
         let reader = std::thread::spawn(move || {
             let mut got = Vec::new();
-            let r = sink.read_to_end(&mut got);
-            (got, r.map(|_| ()).map_err(|e| e.kind()), Instant::now())
+            let mut buf = vec![0u8; READ_LEN];
+            let r = loop {
+                match sink.read(&mut buf) {
+                    Ok(0) => break Ok(()),
+                    Ok(k) => got.extend_from_slice(&buf[..k]),
+                    Err(e) => break Err(e.kind()),
+                }
+                std::thread::sleep(READ_PAUSE);
+            };
+            (got, r, Instant::now())
         });
         std::thread::sleep(Duration::from_millis(200));
         GO.store(true, Ordering::SeqCst);
