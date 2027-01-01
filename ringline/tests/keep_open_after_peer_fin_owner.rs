@@ -3,9 +3,10 @@
 //!
 //! - A task that takes the connection over with `enable_recv_forward`
 //!   owns it, even when the ended task's id has gone to another task and
-//!   the ended task gave up a wait on it: the peer's end of stream leaves it
-//!   open, and the bytes held at the end are forwarded, or a later send is
-//!   delivered.
+//!   the ended task gave up a wait on it: the bytes held at the peer's end
+//!   are forwarded (flag on or off), and with the flag on and nothing held,
+//!   the peer's end leaves it open and a later send is delivered (with the
+//!   flag off the end closes it, as before).
 //! - A standalone task that cancels itself and then sends on the connection
 //!   in the same poll does not make the next task with its id the owner: the
 //!   connection closes at the peer's end of stream.
@@ -32,7 +33,7 @@ static SERIAL: Mutex<()> = Mutex::new(());
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// Hand over, then forward the bytes held at the peer's end.
 const MODE_FORWARD: u8 = 0;
-/// Hand over, then send `LATE` after the peer's end.
+/// Hand over, then send `LATE` after the peer's end. The peer sends nothing.
 const MODE_SEND: u8 = 1;
 /// A standalone task connects, cancels itself and sends `X` in that poll.
 const MODE_SELF_CANCEL: u8 = 2;
@@ -145,7 +146,7 @@ fn run(mode: u8, keep_open: bool) -> (std::io::Result<usize>, Vec<u8>, Duration)
         .expect("launch");
     let (mut peer, _) = listener.accept().unwrap();
     std::thread::sleep(ms(200));
-    if mode != MODE_SELF_CANCEL {
+    if mode == MODE_FORWARD {
         peer.write_all(HELD).unwrap();
         std::thread::sleep(ms(60));
     }
@@ -162,8 +163,9 @@ fn run(mode: u8, keep_open: bool) -> (std::io::Result<usize>, Vec<u8>, Duration)
     (r, got, elapsed)
 }
 
-fn handed_over(mode: u8, expect: &[u8]) {
-    for keep_open in [true, false] {
+/// `expect` is what the peer reads with the flag on, then off.
+fn handed_over(mode: u8, expect: [&[u8]; 2]) {
+    for (keep_open, expect) in [true, false].into_iter().zip(expect) {
         let (r, got, elapsed) = run(mode, keep_open);
         assert!(
             r.is_ok() && got == expect,
@@ -176,12 +178,12 @@ fn handed_over(mode: u8, expect: &[u8]) {
 
 #[test]
 fn handed_over_after_id_reuse_forwards_the_bytes_held_at_the_peer_end() {
-    handed_over(MODE_FORWARD, HELD);
+    handed_over(MODE_FORWARD, [HELD, HELD]);
 }
 
 #[test]
 fn handed_over_after_id_reuse_delivers_a_send_after_the_peer_end() {
-    handed_over(MODE_SEND, LATE);
+    handed_over(MODE_SEND, [LATE, b""]);
 }
 
 #[test]
