@@ -1305,6 +1305,11 @@ pub(crate) struct Driver {
     /// Scratch bytes for receive-path TLS output held when the pool is full.
     #[cfg(uring_engine_only)]
     pub(crate) tls_held_scratch: Vec<u8>,
+    /// Scratch for the chunks an application-data TLS send seals
+    /// (`DriverCtx::send_inner`), empty between sends, kept so that a send
+    /// allocates no vector for them.
+    #[cfg(uring_engine_only)]
+    pub(crate) tls_send_chunks: Vec<crate::tls::backend_portable_uring::PoolChunk>,
     /// Connections whose `ConnSendState::sealed` was created or grew since the
     /// last [`sync_sealed`](Self::sync_sealed).
     #[cfg(uring_engine_only)]
@@ -2734,6 +2739,8 @@ impl Driver {
             #[cfg(uring_engine_only)]
             tls_held_scratch: Vec::new(),
             #[cfg(uring_engine_only)]
+            tls_send_chunks: Vec::new(),
+            #[cfg(uring_engine_only)]
             sealed_dirty: Vec::new(),
             #[cfg(uring_engine_only)]
             sealed_bytes: 0,
@@ -2911,6 +2918,8 @@ impl Driver {
             sealed_dirty: &mut self.sealed_dirty,
             #[cfg(uring_engine_only)]
             sealed_bytes: &mut self.sealed_bytes,
+            #[cfg(uring_engine_only)]
+            tls_send_chunks: &mut self.tls_send_chunks,
             connect_deadlines: &mut self.connect_deadlines,
             connect_deadline_min: &mut self.connect_deadline_min,
             disk_io_pool: &self.disk_io_pool,
