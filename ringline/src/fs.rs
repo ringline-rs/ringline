@@ -881,6 +881,7 @@ impl Drop for OpenState {
             orphans
                 .borrow_mut()
                 .push((self.kind, self.key, self.file_index, self.generation));
+            crate::runtime::note_orphan_queued();
         });
     }
 }
@@ -934,6 +935,11 @@ pub(crate) fn release_orphans(
     driver: &mut crate::backend::ActiveDriver,
     executor: &mut crate::runtime::Executor,
 ) {
+    // Nothing was queued since the last call. Cleared before the queues are
+    // read: what the releases below queue sets it again, for the next call.
+    if !crate::runtime::take_orphans_queued() {
+        return;
+    }
     // Timer slots, spawns, pidfd waits, connects, and blocking and resolve
     // entries of futures dropped outside the executor (#575, #582).
     crate::runtime::release_orphans(driver, executor);
@@ -1405,6 +1411,7 @@ fn park_or_drop(key: crate::runtime::DiskIoKey, target: u64, buf: Box<dyn std::a
         let _ = ORPHANED_BUFFERS.try_with(|orphans| {
             if let Some(buf) = pending.take() {
                 orphans.borrow_mut().0.push((key, target, buf));
+                crate::runtime::note_orphan_queued();
             }
         });
         if let Some(buf) = pending {
@@ -1629,7 +1636,10 @@ pub(crate) fn abandon_disk_io_key(key: crate::runtime::DiskIoKey) {
             executor.abandon_disk_io(key);
         }
         None => {
-            let _ = ORPHANED_KEYS.try_with(|orphans| orphans.borrow_mut().push(key));
+            let _ = ORPHANED_KEYS.try_with(|orphans| {
+                orphans.borrow_mut().push(key);
+                crate::runtime::note_orphan_queued();
+            });
         }
     }
 }

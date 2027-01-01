@@ -570,6 +570,24 @@ thread_local! {
     // I/O.
     static ORPHANS: std::cell::RefCell<Vec<Orphan>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    // Set when anything is queued for `crate::fs::release_orphans` (here or
+    // on the fs queues), cleared when it runs, so a pass with nothing queued
+    // reads no queue.
+    static ORPHANS_QUEUED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record that something was queued for `crate::fs::release_orphans`. Every
+/// site that pushes to one of its queues calls this.
+pub(crate) fn note_orphan_queued() {
+    let _ = ORPHANS_QUEUED.try_with(|queued| queued.set(true));
+}
+
+/// Whether anything was queued for `crate::fs::release_orphans` since the
+/// last call, and clear it.
+pub(crate) fn take_orphans_queued() -> bool {
+    ORPHANS_QUEUED
+        .try_with(|queued| queued.replace(false))
+        .unwrap_or(false)
 }
 
 /// Queue `orphan` for `release_orphans`, which the event loop calls at the
@@ -577,7 +595,10 @@ thread_local! {
 /// worker waits for I/O. Entries queued after the worker's last loop
 /// iteration are never released; the worker's pools go with it.
 pub(crate) fn defer_release(orphan: Orphan) {
-    let _ = ORPHANS.try_with(|orphans| orphans.borrow_mut().push(orphan));
+    let _ = ORPHANS.try_with(|orphans| {
+        orphans.borrow_mut().push(orphan);
+        note_orphan_queued();
+    });
 }
 
 /// Release what futures dropped outside the executor queued with

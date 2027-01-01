@@ -145,7 +145,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// Report the panics caught in the `Drop` of removed futures.
     fn report_drop_panics(&mut self) {
-        for payload in self.executor.take_drop_panics() {
+        let panics = self.executor.take_drop_panics();
+        if panics.is_empty() {
+            return;
+        }
+        for payload in panics {
             self.driver.panic_reporter.report("task drop", &*payload);
         }
     }
@@ -971,14 +975,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.spawn_accept_task(conn_index);
     }
 
-    /// Drain the cross-thread channels: accept, region control and disk I/O
-    /// on every call, and resolve, spawn and blocking when a wait since the
-    /// last call saw the worker's wake (`CompletionBackend::take_woken`), as
-    /// the io_uring driver drains them after its wake fd fires.
+    /// Drain the cross-thread channels: accept and, when the worker has a
+    /// disk-I/O pool, disk I/O on every call, and region control, resolve,
+    /// spawn and blocking when a wait since the last call saw the worker's
+    /// wake (`CompletionBackend::take_woken`), as the io_uring driver drains
+    /// the pools' channels after its wake fd fires. `RingkernBackend` reports
+    /// a wake on every call.
     ///
-    /// The resolve, spawn and blocking pools send a response and then wake
-    /// the worker, so a response is in its channel before the wait that
-    /// reports its wake returns. The record is taken here, before the
+    /// The region registrar and the resolve, spawn and blocking pools send a
+    /// message and then wake the worker, so a message is in its channel
+    /// before the wait that reports its wake returns. The record is taken here, before the
     /// channels are read; only a `wait` sets it, and none runs between the
     /// take and the reads. A response sent after its channel was read has its
     /// wake recorded by a later wait, which ends at once, and the next call
@@ -1019,17 +1025,56 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
         }
 
-        #[cfg(any(
-            uring_engine_only,
-            all(target_os = "hermit", feature = "ringkern-backend")
-        ))]
-        self.driver.drain_region_control();
-
         if woken {
+            #[cfg(any(
+                uring_engine_only,
+                all(target_os = "hermit", feature = "ringkern-backend")
+            ))]
+            self.driver.drain_region_control();
             self.drain_pool_responses();
         }
 
-        // Drain disk I/O responses.
+        // Drain disk I/O responses. Only `MioBackend` starts a disk-I/O pool
+        // (`disk_io_rx`); `UringBackend` and `RingkernBackend` complete file
+        // operations on their rings.
+        if self.driver.disk_io_rx.is_some() {
+            self.drain_disk_io_responses();
+        }
+
+        // on_notify (synchronous), when a wait since the last call saw the
+        // worker's wake (`CompletionBackend::take_woken`), as the io_uring
+        // driver calls it when its wake fd fires. Set the executor's
+        // driver_state thread-local so user code that calls
+        // `ringline::spawn()` / wakers / `with_state` works from inside the
+        // handler.
+        if woken {
+            let handler = &mut self.handler;
+            let driver_ptr = &mut self.driver as *mut Driver;
+            let executor_ptr = &mut self.executor as *mut crate::runtime::Executor;
+            let mut driver_state = DriverState {
+                driver: unsafe { NonNull::new_unchecked(driver_ptr) },
+                executor: unsafe { NonNull::new_unchecked(executor_ptr) },
+            };
+            let guard = unsafe { set_driver_state_guarded(&mut driver_state) };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handler.on_notify();
+            }));
+            if let Err(payload) = result {
+                // SAFETY: the handler call has ended, so this is the only reference.
+                unsafe {
+                    (*driver_ptr)
+                        .panic_reporter
+                        .report("handler on_notify", &*payload)
+                };
+            }
+            drop(guard);
+        }
+    }
+
+    /// Handle the disk-I/O pool's responses (`disk_io_rx`, on `MioBackend`
+    /// only): wake their operations, install opened files, and send the
+    /// fsyncs that completed writes release.
+    fn drain_disk_io_responses(&mut self) {
         let mut released = Vec::new();
         let mut opened_files = Vec::new();
         if let Some(ref rx) = self.driver.disk_io_rx {
@@ -1098,35 +1143,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             let _ = self.driver.offer_file_to_backend(kind, file_index, &fd);
         }
         self.send_released_fsyncs(released);
-
-        // on_notify (synchronous), when a wait since the last call saw the
-        // worker's wake (`CompletionBackend::take_woken`), as the io_uring
-        // driver calls it when its wake fd fires. Set the executor's
-        // driver_state thread-local so user code that calls
-        // `ringline::spawn()` / wakers / `with_state` works from inside the
-        // handler.
-        if woken {
-            let handler = &mut self.handler;
-            let driver_ptr = &mut self.driver as *mut Driver;
-            let executor_ptr = &mut self.executor as *mut crate::runtime::Executor;
-            let mut driver_state = DriverState {
-                driver: unsafe { NonNull::new_unchecked(driver_ptr) },
-                executor: unsafe { NonNull::new_unchecked(executor_ptr) },
-            };
-            let guard = unsafe { set_driver_state_guarded(&mut driver_state) };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handler.on_notify();
-            }));
-            if let Err(payload) = result {
-                // SAFETY: the handler call has ended, so this is the only reference.
-                unsafe {
-                    (*driver_ptr)
-                        .panic_reporter
-                        .report("handler on_notify", &*payload)
-                };
-            }
-            drop(guard);
-        }
     }
 
     /// Deliver the responses waiting in the resolve, spawn and blocking
@@ -2797,7 +2813,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// polls nothing, and those tasks are polled by `drain_send_completions`
     /// if it delivers a settled send, otherwise in the next iteration.
     fn finalize_closes(&mut self) {
-        if !self.driver.pending_closes.is_empty() && !self.executor.ready_queue.is_empty() {
+        if self.driver.pending_closes.is_empty() {
+            return;
+        }
+        if !self.executor.ready_queue.is_empty() {
             self.poll_ready_tasks();
         }
         self.drain_pending_closes();

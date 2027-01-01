@@ -258,6 +258,7 @@ impl CloseDrains {
         self.remove(conn_index, generation)
     }
 
+    #[inline]
     fn next_deadline(&self) -> Option<std::time::Instant> {
         self.queue.front()?.as_ref().map(|d| d.deadline)
     }
@@ -2215,6 +2216,7 @@ impl Driver {
     }
 
     /// The earliest `retry_udp_recv_at` time, which bounds the wait.
+    #[inline]
     pub(crate) fn next_udp_retry(&self) -> Option<std::time::Instant> {
         self.udp_sockets.iter().filter_map(|u| u.retry_at).min()
     }
@@ -3063,6 +3065,9 @@ impl Driver {
     /// Arm a `Hangup` on every connection on `recv_idle` whose receive side
     /// is still idle. Called before the wait.
     pub(crate) fn arm_hangups(&mut self) {
+        if self.recv_idle.is_empty() {
+            return;
+        }
         let idle = std::mem::take(&mut self.recv_idle);
         for &conn_index in &idle {
             let state = &mut self.backend_conns[conn_index as usize];
@@ -3518,6 +3523,7 @@ impl Driver {
     /// A bound on the earliest connect deadline (`arm_connect_timeout`), if
     /// a connect has one: `connect_deadline_min`, which is never later than
     /// it and may be earlier.
+    #[inline]
     pub(crate) fn next_connect_deadline(&self) -> Option<std::time::Instant> {
         if self.connect_pending == 0 {
             return None;
@@ -3527,6 +3533,7 @@ impl Driver {
 
     /// Earliest scheduled resubmit of an `AF_UNIX` connect that a full
     /// listener backlog refused with `EAGAIN` (`connect_retries`).
+    #[inline]
     pub(crate) fn next_connect_retry(&self) -> Option<std::time::Instant> {
         self.connect_retries.iter().filter_map(|r| r.next_at).min()
     }
@@ -3565,6 +3572,7 @@ impl Driver {
     /// The earliest close deadline (`close_notify_deadline`) among the
     /// connections whose close waits for its sends (`pending_closes`):
     /// `drain_pending_closes` stops waiting once it passes.
+    #[inline]
     pub(crate) fn next_close_deadline(&self) -> Option<std::time::Instant> {
         self.pending_closes
             .iter()
@@ -3756,6 +3764,7 @@ impl Driver {
     }
 
     /// The earliest `CloseDrain` deadline, which bounds the worker's wait.
+    #[inline]
     pub(crate) fn next_close_drain_deadline(&self) -> Option<std::time::Instant> {
         self.close_drains.next_deadline()
     }
@@ -4071,8 +4080,10 @@ impl Driver {
     /// `sealed_gone`.
     #[cfg(uring_engine_only)]
     pub(crate) fn sync_sealed(&mut self, executor: &mut crate::runtime::Executor) {
-        for ticket in self.sealed_gone.drain(..) {
-            executor.remove_sealed_ticket(ticket);
+        if !self.sealed_gone.is_empty() {
+            for ticket in self.sealed_gone.drain(..) {
+                executor.remove_sealed_ticket(ticket);
+            }
         }
         if self.sealed_dirty.is_empty() {
             return;
