@@ -1,15 +1,15 @@
 //! A `forward_to` started in the poll the peer's FIN woke the task for (the
-//! data and the FIN arrived in one batch, before the forward began) forwards
-//! every byte the peer sent before its FIN, and a reply the task sends after
-//! it arrives whole (RINGLINE-212, fault A). For a file sink and for a socket
-//! sink that is read slowly, with `keep_open_after_peer_fin` off (the
-//! default) and on.
+//! data and the FIN arrived in one batch, before the forward began)
+//! forwards every byte the peer sent before its FIN, reports that count,
+//! and a reply the task sends after it arrives whole. For a file sink and
+//! for a socket sink with 4 KiB buffers that is read slowly (its writes are
+//! short), with `keep_open_after_peer_fin` off (the default) and on.
 //!
-//! On io_uring, with the flag off, the FIN requested the close before the
-//! forward started, and the forward write's completion saw the pending close
-//! and returned without waking the task: the close was committed, the task
-//! dropped, and the reply lost. A short write to a socket sink was not
-//! resubmitted either, so the sink got a prefix.
+//! The `tls_*` cases do the same over TLS, with the peer's close_notify and
+//! FIN written after the body, so that with a 2 MB body they arrive while
+//! the forward's writes are in flight. Each run checks that the sink holds
+//! the whole body, that `forward_to` reported the bytes the sink got, and
+//! that the reply arrived.
 //!
 //! `RINGLINE_FIN_RUNS` sets the runs per size (default 20).
 #![cfg(has_io_uring)]
@@ -419,11 +419,9 @@ fn slow_socket_sink_flag_on() {
     case(false, true);
 }
 
-/// TLS: the body, then the peer's close_notify and FIN, arrive while the
-/// forward's writes are in flight. With the flag off, the close_notify
-/// requested the close and stopped the forward: the write in flight was not
-/// counted, the next one went to the offset already written, and the file
-/// held a corrupt prefix while `forward_to` reported a short count.
+/// TLS body lengths. At 2 MB the peer's close_notify and FIN arrive while
+/// the forward's writes are in flight; the close they request must not
+/// stop the forward.
 const TLS_LENS: &[usize] = &[60_000, 2_000_000];
 
 #[test]

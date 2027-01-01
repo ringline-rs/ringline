@@ -1,23 +1,16 @@
 //! A close the application asks for (`ConnCtx::close()`, or the connection
-//! task returning or panicking) is committed as soon as nothing is
-//! outstanding: a task that loops on awaited sends is refused, and the peer
-//! sees the end promptly, plaintext and TLS. A send made after `close()` in
-//! the same poll, with nothing queued before it, is refused (io_uring; mio
-//! accepts and delivers it).
+//! task returning or panicking) takes effect promptly while another task
+//! loops on awaited sends. Each case checks, plaintext and TLS, that the
+//! writer is refused, and the peer sees the end, within 2 s of the close
+//! (the writer gives up after 4 s), and that every byte of the sends
+//! accepted before the close reached the peer.
 //!
-//! With two sends outstanding at the close (a `send_nowait` queued behind
-//! the writer's send), the same holds, with `keep_open_after_peer_fin` off
-//! and on: every byte a send accepted before the close reaches the peer, and
-//! the writer is refused after it (RINGLINE-212, fault B). Each completion
-//! used to wake the writer, whose next send was accepted and queued before
-//! the queue drained, so the last outstanding send never ended.
-//!
-//! The deferral that lets a task reply after the peer's end of stream
-//! (#371) is for a close the peer or the runtime asked for, and must not
-//! apply to the application's close: each awaited send's completion would
-//! defer the Close again, the writer would be polled first and send once
-//! more, and the connection would stay open for as long as the writer went
-//! on.
+//! The cases: the close with the writer's send outstanding; the same with
+//! a `send_nowait` queued behind it just before the close, so two sends are
+//! outstanding, with `keep_open_after_peer_fin` off and on; the task
+//! returning; the task panicking. And (io_uring only) a send made after
+//! `close()` in the same poll, with nothing queued before it, is refused
+//! and does not reach the peer; mio accepts and delivers it.
 
 #![allow(clippy::manual_async_fn)]
 
