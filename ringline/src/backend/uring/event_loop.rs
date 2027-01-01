@@ -7907,6 +7907,42 @@ mod tests {
         assert_eq!(pending.len, 5);
     }
 
+    /// A timestamping recvmsg completion with result 0 (the peer's FIN)
+    /// ends only the read half with `keep_open_after_peer_fin` on, and closes
+    /// with it off. Sockets report the end to this recvmsg as an empty
+    /// payload, so no socket test reaches the result-0 branch.
+    #[cfg(feature = "timestamps")]
+    #[test]
+    fn timestamping_recvmsg_result_zero_honours_keep_open_after_peer_fin() {
+        for keep in [false, true] {
+            let mut el = make_test_loop_with_config(
+                test_config_builder()
+                    .keep_open_after_peer_fin(keep)
+                    .build()
+                    .expect("valid config"),
+            );
+            let conn_index = accept_connection(&mut el);
+            el.driver
+                .connections
+                .get_mut(conn_index)
+                .expect("accepted")
+                .recv_mode = RecvMode::MsgMulti;
+            let generation = el.driver.connections.generation(conn_index);
+            let ud = UserData::encode(OpTag::RecvMsgMultiTs, conn_index, generation);
+            el.test_dispatch_cqe(ud.raw(), 0, 0);
+
+            let cs = el.driver.connections.get(conn_index).expect("slot held");
+            assert!(matches!(cs.recv_mode, RecvMode::Closed), "keep={keep}");
+            let q = &el.driver.send_queues[conn_index as usize];
+            let closing = q.close_pending || q.close_submitted;
+            assert_eq!(closing, !keep, "keep={keep}: closing");
+            assert_eq!(
+                el.driver.read_half_ended[conn_index as usize], keep,
+                "keep={keep}: read half ended"
+            );
+        }
+    }
+
     // ── Close path tests ───────────────────────────────────────────
 
     #[test]
