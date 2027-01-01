@@ -586,7 +586,7 @@ impl RinglineBuilder {
                         return Err(e);
                     }
                 };
-                // A runtime `Waker` woken on another thread rings this.
+                // A runtime `Waker` woken on another thread writes this descriptor.
                 event_loop.set_task_wake_handle(eventfd.1.clone());
 
                 // Keep `event_loop` in this final local binding from
@@ -658,9 +658,9 @@ impl RinglineBuilder {
 
         // Create per-worker channels and wake fds. `worker_wake_handles`
         // (Arc-based) is what `ShutdownHandle` and the acceptor keep and what
-        // `worker_wake_handle()` hands out to users; `worker_wake_fds`
-        // (Copy) is what the workers and internal request structs use on
-        // hot paths.
+        // `worker_wake_handle()` hands out to users, and each worker gets a
+        // clone. `worker_wake_fds` (Copy) is what `rollback_workers` writes
+        // when a launch fails.
         let mut worker_txs = Vec::with_capacity(num_threads);
         let mut worker_rxs = Vec::with_capacity(num_threads);
         let mut worker_eventfds = Vec::with_capacity(num_threads);

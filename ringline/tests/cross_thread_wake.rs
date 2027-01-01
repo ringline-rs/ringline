@@ -2,9 +2,10 @@
 //! it schedules its task on that worker, as `Waker`'s `Send + Sync` contract
 //! allows (main's #559 / #569, backported for RINGLINE-217).
 //!
-//! Every test runs its workers with no tick, so an idle worker blocks until
-//! something arrives and a cross-thread wake must reach it through its wake
-//! descriptor.
+//! Every test runs its workers with `tick_timeout_us(0)`. On io_uring an idle
+//! worker then blocks until something arrives, so a cross-thread wake must
+//! reach it through its wake descriptor. On mio a wait lasts at most 10 ms, so
+//! these tests do not show that the descriptor was written.
 
 #![allow(clippy::manual_async_fn)]
 

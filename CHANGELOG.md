@@ -100,8 +100,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   tight wake-and-drain loop (36.3 to 39.3), with no wall-time change
   outside the noise. A cross-thread wake takes a registry read lock and the
   worker's inbox lock, and writes the wake descriptor only if no other wake
-  has since the worker last drained its inbox. ringline requires a 64-bit
-  target; a const assert now states this. Backport of #569 (4b7a8668).
+  has since the worker last drained its inbox. On io_uring such a write also
+  calls `on_notify`. ringline requires a 64-bit target; a const assert now
+  states this. Backport of #569 (4b7a8668).
 
 - `ringline-redis`, `ringline-memcache`: `ShardedClient` closes a
   connection whose read reported that the server closed it. It was marked
