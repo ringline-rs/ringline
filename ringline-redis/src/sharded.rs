@@ -130,7 +130,8 @@ impl ShardedClient {
     /// Eagerly connect all connections on all shards.
     ///
     /// A slot that is already connected is connected again, and the
-    /// connection it replaces is closed.
+    /// connection it replaces is closed. A client obtained earlier for that
+    /// connection fails from then on.
     pub async fn connect_all(&mut self) -> Result<(), Error> {
         let opts = self.connect_opts();
         for shard in &mut self.shards {

@@ -97,7 +97,8 @@ impl Pool {
     /// Eagerly connect all slots. Returns an error if any connection fails.
     ///
     /// A slot that is already connected is connected again, and the
-    /// connection it replaces is closed.
+    /// connection it replaces is closed. A client obtained earlier for that
+    /// connection fails from then on.
     pub async fn connect_all(&mut self) -> Result<(), Error> {
         for i in 0..self.slots.len() {
             let conn = self.do_connect().await?;

@@ -6,7 +6,7 @@
 //! through these connects, so a connect that dropped the failed connection
 //! without closing it leaked it (and its slot in the runtime) each time:
 //! with `keep_open_after_peer_fin` on, the server's end closes nothing on
-//! io_uring. The server here refuses more connections than
+//! either backend. The server here refuses more connections than
 //! `max_connections` that way and is then healthy: the pool must then
 //! connect. Runs with the flag on and off, with and without a connect
 //! timeout.

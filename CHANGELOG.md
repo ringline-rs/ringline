@@ -89,7 +89,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   on, on io_uring, so each server close held a slot of `max_connections`
   and, once they ran out, every command failed. `ShardedClient`, `Pool`
   and `ClusterClient` in `ringline-redis` also close a connection whose
-  AUTH failed; it leaked in the same way. `H2AsyncConn::connect` and
+  AUTH failed. It was left open in the same cases, and, when the server
+  answered AUTH with an error and did not close the connection, on both
+  backends with the flag on or off. `H2AsyncConn::connect` and
   `connect_with_timeout` in `ringline-http` (and so
   `HttpClient::connect_h2`, `connect_h2_with_timeout` and an HTTP/2
   `Pool`) also close a connection whose HTTP/2 setup failed; it was left
