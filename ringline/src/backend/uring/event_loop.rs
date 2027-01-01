@@ -2706,18 +2706,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// closed. Nothing else would free its slot.
     ///
     /// With the flag on, a later task that took the ended owner's id does not
-    /// keep the connection open (`has_current_owner`). With it off, the check
-    /// is `has_owner`, which relies on `disown_forwarders`.
+    /// keep the connection open (`Executor::owner_alive`). With it off, the
+    /// check is `has_owner`, which relies on `disown_forwarders`.
     fn close_ownerless_fins(&mut self) {
         let mut i = 0;
         while let Some(&conn_index) = self.driver.fin_deferred_outbound.get(i) {
             let deferred = self.driver.recv_fin_deferred[conn_index as usize]
                 || self.driver.read_half_ended[conn_index as usize];
-            let owned = if self.driver.keep_open_after_peer_fin {
-                self.executor.has_current_owner(conn_index)
-            } else {
-                self.executor.has_owner(conn_index)
-            };
+            let owned = self
+                .executor
+                .owner_alive(conn_index, self.driver.keep_open_after_peer_fin);
             if deferred && owned {
                 i += 1;
                 continue;

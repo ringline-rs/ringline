@@ -767,14 +767,17 @@ impl ConfigBuilder {
     ///
     /// On, the peer's end of stream only ends the read half: the task's reads
     /// return 0 (`with_data`, `with_bytes` and the other reads see the end,
-    /// as with the flag off), and nothing is closed. The task can go on sending, from
-    /// any poll and whatever woke it, and its sends reach the peer in order,
-    /// for as long as the peer reads. An accepted connection closes when its
-    /// `on_accept` task returns or a task calls
+    /// as with the flag off), and nothing is closed. The task can go on
+    /// sending, from any poll and whatever woke it, and its sends reach the
+    /// peer in order, for as long as the peer reads. An accepted connection
+    /// closes when its `on_accept` task returns or a task calls
     /// [`ConnCtx::close`](crate::ConnCtx::close). After the peer's end, a
     /// connection from `connect` closes on io_uring once the task that owns
-    /// it (the one that connected it, or the last to wait on it) has ended; on mio it stays open until a task
-    /// closes it or a send on it fails. Either kind also closes on a failed send (as when the peer has
+    /// it has ended: the one that connected it, or the last to wait on it (a
+    /// send that returns a future counts) or to call
+    /// [`ConnCtx::enable_recv_forward`](crate::ConnCtx::enable_recv_forward)
+    /// on it (which leaves it with a live owner that is waiting on it). On
+    /// mio it stays open until a task closes it or a send on it fails. Either kind also closes on a failed send (as when the peer has
     /// closed fully and answered a send with a reset, so the next send fails
     /// with `EPIPE` or `ECONNRESET`) and on a TLS error. A FIN during a TLS
     /// handshake still closes, as with the flag off.

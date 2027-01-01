@@ -211,7 +211,12 @@ impl ShardedClient {
                     return Ok(value);
                 }
                 Err(Error::ConnectionClosed) => {
+                    // The read saw the server's end. Close our side too: the
+                    // connection would otherwise keep its slot of
+                    // `max_connections` (on mio, and on io_uring with
+                    // `keep_open_after_peer_fin`).
                     shard.conns[idx] = ShardConn::Disconnected;
+                    conn.close();
                     continue;
                 }
                 Err(e) => return Err(e),

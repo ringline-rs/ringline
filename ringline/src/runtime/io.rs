@@ -1483,7 +1483,8 @@ impl ConnCtx {
             // While a live task waits on it, that task keeps it, or its wake
             // would go elsewhere. A wait given up leaves its flag set.
             let waiting = executor.recv_waiters[idx] || executor.send_waiters[idx];
-            if !(waiting && executor.has_owner(self.conn_index)) {
+            if !(waiting && executor.owner_alive(self.conn_index, driver.keep_open_after_peer_fin))
+            {
                 executor.set_owner(idx, CURRENT_TASK_ID.with(|c| c.get()));
             }
         });
@@ -1524,8 +1525,8 @@ impl ConnCtx {
     /// on, the FIN starts no close: taking the last held buffer closes
     /// nothing, and the connection stays open, able to send, until its
     /// `on_accept` task returns or calls [`close`](Self::close), a send fails,
-    /// or (for a connection from [`connect`](crate::connect)) no live task
-    /// owns it.
+    /// or (for a connection from [`connect`](crate::connect)) the task that
+    /// owns it has ended.
     #[cfg(has_io_uring)]
     pub fn forward_held(&self) -> io::Result<SendFuture> {
         with_state(|driver, executor| {

@@ -83,6 +83,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `ringline-redis`, `ringline-memcache`: `ShardedClient` closes a
+  connection whose read reported that the server closed it. It was marked
+  disconnected but left open, on mio and, with `keep_open_after_peer_fin`
+  on, on io_uring, so each server close held a slot of `max_connections`
+  and, once they ran out, every command failed.
+
 - `ringline-redis`: `Pool` closes a connection it evicts after a
   `get_stream` because `is_alive()` is false. With
   `keep_open_after_peer_fin` on, a connection the server had closed was

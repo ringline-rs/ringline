@@ -32,10 +32,11 @@ enum TaskSlot {
 /// dropped on close. O(1) lookup by `ConnToken::index()`.
 pub(crate) struct TaskSlab {
     tasks: Vec<TaskSlot>,
-    /// Per slot: how many tasks have ended in it (`remove` of a non-empty
-    /// slot). Tells a task from a later one that took the same id.
+    /// Per slot: how many tasks have been spawned in it. Tells a task from a
+    /// later one that took the same id, even while a task that was cancelled
+    /// during its own poll is still running.
     #[cfg(has_io_uring)]
-    ends: Vec<u32>,
+    spawns: Vec<u32>,
 }
 
 impl TaskSlab {
@@ -47,7 +48,7 @@ impl TaskSlab {
         }
         TaskSlab {
             #[cfg(has_io_uring)]
-            ends: vec![0; tasks.len()],
+            spawns: vec![0; tasks.len()],
             tasks,
         }
     }
@@ -62,6 +63,10 @@ impl TaskSlab {
             "task already exists for conn_index {conn_index}"
         );
         self.tasks[idx] = TaskSlot::Ready(future);
+        #[cfg(has_io_uring)]
+        {
+            self.spawns[idx] = self.spawns[idx].wrapping_add(1);
+        }
     }
 
     /// Take a Ready task out for polling. Returns None if the slot is
@@ -117,18 +122,14 @@ impl TaskSlab {
     pub(crate) fn remove(&mut self, conn_index: u32) {
         let idx = conn_index as usize;
         if idx < self.tasks.len() {
-            let _prev = std::mem::replace(&mut self.tasks[idx], TaskSlot::Empty);
-            #[cfg(has_io_uring)]
-            if !matches!(_prev, TaskSlot::Empty) {
-                self.ends[idx] = self.ends[idx].wrapping_add(1);
-            }
+            self.tasks[idx] = TaskSlot::Empty;
         }
     }
 
-    /// How many tasks have ended in slot `conn_index`.
+    /// How many tasks have been spawned in slot `conn_index`.
     #[cfg(has_io_uring)]
-    pub(crate) fn ends(&self, conn_index: u32) -> u32 {
-        self.ends.get(conn_index as usize).copied().unwrap_or(0)
+    pub(crate) fn spawns(&self, conn_index: u32) -> u32 {
+        self.spawns.get(conn_index as usize).copied().unwrap_or(0)
     }
 
     /// Check if a task exists for the given connection index.
@@ -146,9 +147,10 @@ impl TaskSlab {
 pub(crate) struct StandaloneTaskSlab {
     tasks: Vec<TaskSlot>,
     free_list: Vec<u32>,
-    /// Per slot: how many tasks have ended in it (see `TaskSlab::ends`).
+    /// Per slot: how many tasks have been spawned in it (see
+    /// `TaskSlab::spawns`).
     #[cfg(has_io_uring)]
-    ends: Vec<u32>,
+    spawns: Vec<u32>,
 }
 
 impl StandaloneTaskSlab {
@@ -162,7 +164,7 @@ impl StandaloneTaskSlab {
         }
         StandaloneTaskSlab {
             #[cfg(has_io_uring)]
-            ends: vec![0; tasks.len()],
+            spawns: vec![0; tasks.len()],
             tasks,
             free_list,
         }
@@ -172,6 +174,10 @@ impl StandaloneTaskSlab {
     pub(crate) fn spawn(&mut self, future: BoxFuture) -> Option<u32> {
         let idx = self.free_list.pop()?;
         self.tasks[idx as usize] = TaskSlot::Ready(future);
+        #[cfg(has_io_uring)]
+        {
+            self.spawns[idx as usize] = self.spawns[idx as usize].wrapping_add(1);
+        }
         Some(idx)
     }
 
@@ -249,17 +255,13 @@ impl StandaloneTaskSlab {
         let prev = std::mem::replace(&mut self.tasks[idx], TaskSlot::Empty);
         if !matches!(prev, TaskSlot::Empty) {
             self.free_list.push(task_idx);
-            #[cfg(has_io_uring)]
-            {
-                self.ends[idx] = self.ends[idx].wrapping_add(1);
-            }
         }
     }
 
-    /// How many tasks have ended in slot `task_idx`.
+    /// How many tasks have been spawned in slot `task_idx`.
     #[cfg(has_io_uring)]
-    pub(crate) fn ends(&self, task_idx: u32) -> u32 {
-        self.ends.get(task_idx as usize).copied().unwrap_or(0)
+    pub(crate) fn spawns(&self, task_idx: u32) -> u32 {
+        self.spawns.get(task_idx as usize).copied().unwrap_or(0)
     }
 
     /// Check if a task exists at the given index.
