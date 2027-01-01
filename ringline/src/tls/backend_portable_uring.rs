@@ -4,11 +4,11 @@
 //! Ciphertext lands in [`SendCopyPool`] slots whose lifetime the portable
 //! driver's send queue and completion handlers own, mirroring
 //! `tls::backend_uring` without constructing io_uring driver `Sqe`s. Each
-//! function appends [`PoolChunk`]s to a vector the caller passes in (for an
-//! application-data send, the driver's kept `tls_send_chunks`) or places them
-//! into [`TlsOutput`], so the portable driver can queue them as
-//! `PendingSend::pool_slot` entries and coalesce consecutive TLS ciphertext
-//! runs into `Op::SendZc` / `Op::SendV`.
+//! function that produces ciphertext appends [`PoolChunk`]s to a vector the
+//! caller passes in (for an application-data send, the driver's kept
+//! `tls_send_chunks`) or places it in a [`TlsOutput`]. The portable driver
+//! queues the chunks as `PendingSend::pool_slot` entries and coalesces
+//! consecutive TLS ciphertext runs into `Op::SendZc` / `Op::SendV`.
 //!
 //! **Never drive the state machine to "flush" leftovers after encrypting or
 //! queueing an alert.** rustls' `write_fragments` drains `sendable_tls` into

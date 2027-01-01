@@ -1461,9 +1461,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         let idx = conn.index as usize;
         #[cfg(uring_engine_only)]
         if tls {
-            // The chunks go into `tls_send_chunks`, empty between sends, and
-            // are drained into the queue below. A panic caught while sealing
-            // can leave chunks there; they belong to no queued send.
+            // The chunks go into `tls_send_chunks` and are drained into the
+            // queue below. A panic caught while sealing can leave chunks
+            // there; they belong to no queued send.
             if !self.tls_send_chunks.is_empty() {
                 self.release_tls_send_chunks();
             }

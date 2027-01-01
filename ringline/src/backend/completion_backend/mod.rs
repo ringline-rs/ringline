@@ -266,7 +266,7 @@ pub(crate) enum Op<F> {
         iovcnt: u32,
     },
     /// Zero-copy stream send gathering `iovcnt` slices (`iov`), with `region`
-    /// naming a registered memory region containing every slice or
+    /// naming a registered memory region containing every non-empty slice, or
     /// [`RegionId::UNREGISTERED`] for ordinary memory. Only with
     /// [`Caps::ZERO_COPY_SENDS`].
     ///

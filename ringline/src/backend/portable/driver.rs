@@ -1306,8 +1306,9 @@ pub(crate) struct Driver {
     #[cfg(uring_engine_only)]
     pub(crate) tls_held_scratch: Vec<u8>,
     /// Scratch for the chunks an application-data TLS send seals
-    /// (`DriverCtx::send_inner`), empty between sends, kept so that a send
-    /// allocates no vector for them.
+    /// (`DriverCtx::send_inner`), kept so that a send allocates no vector for
+    /// them. Empty between sends, unless a panic was caught while sealing;
+    /// the next TLS send then releases what is left.
     #[cfg(uring_engine_only)]
     pub(crate) tls_send_chunks: Vec<crate::tls::backend_portable_uring::PoolChunk>,
     /// Connections whose `ConnSendState::sealed` was created or grew since the

@@ -372,8 +372,7 @@ Backpressure is bounded and explicit at each layer:
   keeps at most as many pairs as `send_slots` has entries, and none with
   capacity beyond 64 elements. An operation for the only queued send uses no
   vectors. In the `ringline_uring_backend` build, neither does a zero-copy
-  send that one operation carries whole; a longer one uses them. In the
-  `ringline_uring_backend` build,
+  send that one operation carries whole; a longer one uses them. There,
   `UringBackend` gives a copying one-slice send boxed state only when the send
   does not write all its bytes at once, or completes with a `Close` waiting. It
   reuses the boxed send state of finished operations (`spare_sends`) once none
