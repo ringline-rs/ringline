@@ -69,8 +69,10 @@ static TICK_CLOSED: AtomicBool = AtomicBool::new(false);
 
 const HEADER: &[u8] = b"GO\n";
 /// `MODE_HELD_*`: what the task queues before the close; the peer must get
-/// exactly this.
-const QUEUED_LEN: usize = 3_000_000;
+/// exactly this. More than the socket buffers hold while the peer waits
+/// before reading, so the send is still outstanding when the task polls
+/// after the close (else the close completes and drops the task first).
+const QUEUED_LEN: usize = 6_000_000;
 
 fn event(e: String) {
     EVENTS.lock().unwrap_or_else(|p| p.into_inner()).push(e);
@@ -393,7 +395,9 @@ fn app_close_stops_stalled_forward_behind_fin_flag_on() {
 fn forward_held_after_close(mode: u8, keep_open: bool) -> Vec<String> {
     run(mode, keep_open, 0, |addr| {
         let mut c = TcpStream::connect(addr).unwrap();
+        set_buf(c.as_raw_fd(), libc::SO_RCVBUF, 64 * 1024);
         c.write_all(b"held-data").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
         c.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
         let mut got = Vec::new();
         let _ = c.read_to_end(&mut got);
