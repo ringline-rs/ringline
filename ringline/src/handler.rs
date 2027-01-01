@@ -604,16 +604,18 @@ impl<'a> DriverCtx<'a> {
     /// reset the connection, and the peer can lose part of what was sent.
     ///
     /// On TLS, what has not drained within `close_notify_timeout_ms` (default
-    /// 5 s) is dropped, and the peer then sees no close_notify. A `forward_to`
-    /// in progress is not cancelled.
+    /// 5 s) is dropped, and the peer then sees no close_notify.
+    ///
+    /// Once this callback returns, the connection is torn down as by
+    /// [`ConnCtx::close`](crate::ConnCtx::close): a `forward_to` in progress
+    /// is stopped (its write in flight is cancelled, and it writes no more),
+    /// and the received buffers held for
+    /// [`ConnCtx::forward_held`](crate::ConnCtx::forward_held) go back to the
+    /// ring unsent, so a `forward_held` after it resolves `Ok(0)`.
     ///
     /// Sends made after it, here or from any task's
     /// [`ConnCtx`](crate::ConnCtx) for the connection, are refused with
     /// `NotConnected`, as after [`ConnCtx::close`](crate::ConnCtx::close).
-    /// Unlike that close, this one leaves the buffers held for
-    /// [`ConnCtx::forward_held`](crate::ConnCtx::forward_held) in place, and
-    /// a `forward_held` after it is refused with `NotConnected` rather than
-    /// resolving `Ok(0)`.
     pub fn close(&mut self, conn: ConnToken) {
         if let Some(conn_state) = self.connections.get_mut(conn.index) {
             if conn_state.generation != conn.generation {
