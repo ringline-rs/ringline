@@ -1,0 +1,73 @@
+# Build the arms of portable-cpu-split.toml and upload them as one artifact,
+# bins.tgz, laid out as out/<arm>/{bench-server,bench-client}:
+#
+#   uring     ringline {ref}, the default Linux build (the io_uring driver)
+#   uring2    a byte-identical copy of uring (the A-vs-A arm)
+#   portable  ringline {ref} with RUSTFLAGS="--cfg ringline_uring_backend"
+#             (the portable driver on UringBackend)
+#
+# Both builds use CARGO_PROFILE_RELEASE_DEBUG=line-tables-only so a profile
+# can name inlined code by source line; neither has frame pointers. The job
+# fails if a bench-server reports a backend other than its arm's.
+name = "portable-cpu-split build ({ref})"
+
+[params]
+repo = "https://github.com/ringline-rs/ringline"
+ref  = "5471c569c7b7b7aedb1979c75065772ec56c4363"
+
+[[jobs]]
+name = "build"
+tags = ["validation"]
+
+[[jobs.steps]]
+type = "anvil-vm"
+shape = "z4.c"
+image = "debian-13-6.12"
+slots = 1
+memory_gib = 8
+ports = 0
+gpu = false
+payload_timeout = 5400
+artifacts = ["/home/anvil/bins.tgz", "/home/anvil/build.log"]
+upload = true
+payload = '''
+set -uo pipefail
+cat /etc/anvil-instance.json 2>/dev/null; echo
+rustc -V 2>/dev/null; uname -r; nproc
+cd /home/anvil
+{
+  git clone -q {repo} src || exit 1
+  git -C src checkout -q --detach {ref} || exit 1
+  build() {  # arm rustflags
+    local arm=$1 flags=$2
+    mkdir -p out/$arm
+    ( cd src
+      echo "== $arm: $(git log --oneline -1) RUSTFLAGS='$flags' debug=line-tables-only"
+      RUSTFLAGS="$flags" CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_TARGET_DIR=/home/anvil/target-$arm \
+        cargo build --locked --release -p ringline-bench --bin bench-server --bin bench-client
+    ) || return 1
+    for b in bench-server bench-client; do
+      cp target-$arm/release/$b out/$arm/$b || return 1
+    done
+  }
+  build uring "" || exit 1
+  build portable "--cfg ringline_uring_backend" || exit 1
+  cp -a out/uring out/uring2
+  chmod +x out/*/*
+  sha256sum out/*/*
+  for arm in uring uring2 portable; do
+    got=$(./out/$arm/bench-server --print-backend)
+    case "$arm:$got" in
+      uring:io_uring|uring2:io_uring|portable:portable-io_uring) echo "backend ok: $arm -> $got" ;;
+      *) echo "BACKEND MISMATCH: $arm built as $got"; exit 1 ;;
+    esac
+  done
+  m=$(git -C src rev-parse HEAD)
+  ( echo "uring $m"; echo "uring2 $m (copy of uring)"; echo "portable $m --cfg ringline_uring_backend" ) > out/COMMITS
+  cat out/COMMITS
+  tar czf bins.tgz out
+} 2>&1 | tee /home/anvil/build.log
+rc=${PIPESTATUS[0]}
+echo "build_status=$rc" | tee -a /home/anvil/build.log
+exit $rc
+'''

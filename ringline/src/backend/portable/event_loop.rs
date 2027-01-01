@@ -169,6 +169,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.driver.panic_reporter.report_worker_exit(worker, cause);
     }
 
+    /// Whether this worker stopped on its own `request_shutdown()` while the
+    /// runtime ran on, and was taken out of the accept rotation.
+    pub(crate) fn stopped_itself(&self) -> bool {
+        self.driver.panic_reporter.stopped_itself()
+    }
+
     /// Report that this worker's drain has ended.
     pub(crate) fn report_worker_drained(&self, worker: usize) {
         self.driver.panic_reporter.report_worker_drained(worker);
@@ -543,6 +549,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     for line in diag.lines() {
                         log::info!("{line}");
                     }
+                }
+                if self.driver.shutdown_local {
+                    let worker = self.driver.worker_index;
+                    self.driver.panic_reporter.report_worker_stopped(worker);
                 }
                 self.send_queued_at_exit();
                 self.driver.drain_disk_io_at_exit();
@@ -2075,8 +2085,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // `Driver::abort_drain_pending` and the lifecycle check would each
         // look up again. A connection reading its socket after a failed send
         // takes the bytes of the receives that read its socket
-        // (`abort_connection`); `draining` is read only for the occupant
-        // with `generation`.
+        // (`abort_connection`). The occupant's state, read only when its
+        // generation is the completion's.
         let (same_gen, draining, open) = match self.driver.connections.get(conn_index) {
             Some(c) if c.generation == generation => (
                 true,
@@ -6971,6 +6981,28 @@ mod tests {
         assert!(p, "a plaintext backend connection receives directly");
         assert!(!t, "a TLS connection does not");
         assert!(!stale, "a stale handle does not");
+    }
+
+    /// A receive that completes after its connection's close was requested,
+    /// while the slot is still occupied, delivers nothing.
+    #[test]
+    fn a_recv_completing_while_its_connection_is_closing_delivers_nothing() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        let RecvArm::Recv { slot } = el.driver.backend_conns[conn_index as usize].arm else {
+            panic!("no Recv armed");
+        };
+        el.driver.close_connection(conn_index);
+        std::io::Write::write_all(&mut client, b"x").expect("peer write");
+        pump_until(&mut el, |el| el.driver.recv_slots[slot as usize].is_none());
+        assert!(el.driver.pending_closes.contains(&conn_index));
+        assert_eq!(el.driver.recv_buffered(conn_index), 0);
+        assert_eq!(
+            el.driver.backend_conns[conn_index as usize].arm,
+            RecvArm::Idle
+        );
     }
 
     /// A TLS connection closed with its `Recv` in flight: the receive's

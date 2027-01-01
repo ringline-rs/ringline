@@ -628,8 +628,7 @@ pub(crate) struct UringBackend {
     /// Completions posted and not yet collected, in order.
     ready: Vec<Completion>,
     /// How many of `ready` are final completions (neither `F_PROGRESS` nor
-    /// `F_MORE`), counted as they are posted (`post`) so that `collect`
-    /// need not count them again.
+    /// `F_MORE`). `post` adds to it and `collect` takes it.
     ready_final: usize,
     cqes: Vec<(u64, i32, u32)>,
     efd: Arc<OwnedFd>,
@@ -4463,8 +4462,8 @@ mod tests {
         let (fd, _peer) = h.stream(&mut b);
         let slot = b.live_slot(fd).expect("the stream is registered");
         let mut buf = [0u8; 64];
-        // SAFETY: `buf` outlives the receive, which the backend's drop
-        // cancels before the test returns.
+        // SAFETY: `buf` lives until the test returns, and the peer sends
+        // nothing, so the kernel writes nothing to it.
         unsafe {
             b.submit(
                 Op::Recv {
