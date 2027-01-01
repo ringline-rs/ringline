@@ -4604,6 +4604,95 @@ mod tests {
         assert_eq!(wait_final(&mut b, 4, &mut out).result, 0);
     }
 
+    /// A `Recv` that reads the peer's end while the descriptor keeps an
+    /// error reports the error, and takes it: the end is reported only once
+    /// the error has been. Here the error is set by hand while the receive
+    /// waits, standing in for a `Hangup` peek or a `Writable`'s `SO_ERROR`
+    /// that took it from the socket then (a receive submitted with an error
+    /// kept is a probe, which `finish_direct` never finishes). The direct
+    /// path finishes only a `Recv` that read bytes; one that finished this
+    /// completion would report `0` and leave the error for a later
+    /// operation.
+    #[test]
+    fn a_recv_that_reads_the_end_reports_an_error_kept_while_it_waited() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let slot = b.live_slot(fd).expect("the stream is registered");
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64];
+        let op = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: buf.len() as u32,
+        };
+        submit_now(&mut b, op, 1);
+        b.wait(&mut out, Some(Duration::from_millis(20)))
+            .expect("wait");
+        assert!(out.is_empty(), "the receive waits: {out:?}");
+        let index = *b.slots[slot].ops.last().expect("the receive is listed");
+        assert!(matches!(
+            b.ops[index as usize].kind,
+            Kind::Recv { probe: false, .. }
+        ));
+        b.slots[slot].pending_error = Some(libc::ECONNRESET);
+        h.peer_close(&mut b, &mut peer);
+        let c = wait_final(&mut b, 1, &mut out);
+        assert_eq!(c.result, -libc::ECONNRESET, "{out:?}");
+        assert_eq!(b.slots[slot].pending_error, None, "the error was taken");
+        assert_eq!(b.in_flight, 0);
+
+        // The end follows the error.
+        out.clear();
+        submit_now(&mut b, op, 2);
+        assert_eq!(wait_final(&mut b, 2, &mut out).result, 0);
+        submit_now(&mut b, Op::Close { fd, reset: false }, 3);
+        assert_eq!(wait_final(&mut b, 3, &mut out).result, 0);
+    }
+
+    /// A `Recv` that fails reports its own error and drops the one the
+    /// descriptor kept, which the socket's newer error replaces: the next
+    /// `Recv` reports the end, not the kept error. Here the kept error is
+    /// set by hand while the receive waits, as in
+    /// `a_recv_that_reads_the_end_reports_an_error_kept_while_it_waited`.
+    /// The direct path finishes only a `Recv` that read bytes; one that
+    /// finished this completion would leave the kept error for the next
+    /// `Recv`.
+    #[test]
+    fn a_failed_recv_drops_an_error_kept_while_it_waited() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let slot = b.live_slot(fd).expect("the stream is registered");
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64];
+        let op = Op::Recv {
+            fd,
+            buf: buf.as_mut_ptr(),
+            len: buf.len() as u32,
+        };
+        submit_now(&mut b, op, 1);
+        b.wait(&mut out, Some(Duration::from_millis(20)))
+            .expect("wait");
+        assert!(out.is_empty(), "the receive waits: {out:?}");
+        b.slots[slot].pending_error = Some(libc::EPIPE);
+        h.peer_reset(&mut b, &mut peer);
+        let c = wait_final(&mut b, 1, &mut out);
+        assert_eq!(c.result, -libc::ECONNRESET, "{out:?}");
+        assert_eq!(
+            b.slots[slot].pending_error, None,
+            "the kept error was dropped"
+        );
+
+        out.clear();
+        submit_now(&mut b, op, 2);
+        assert_eq!(wait_final(&mut b, 2, &mut out).result, 0, "the end");
+        submit_now(&mut b, Op::Close { fd, reset: false }, 3);
+        assert_eq!(wait_final(&mut b, 3, &mut out).result, 0);
+    }
+
     /// A `Close` submitted while a one-slice `Send` or a `Recv` has its SQE
     /// queued completes after the operation does: the operation's completion
     /// closes the descriptor, and the peer reads the sent bytes and then the
@@ -5466,8 +5555,36 @@ mod tests {
         );
     }
 
+    /// A zero-copy send's operation completion carries `F_MORE`, and its
+    /// `F_NOTIF` lands once the peer has read the payload, with the send
+    /// counted in flight and its state held until then.
+    ///
+    /// On loopback the kernel now and then posts the notification before
+    /// the peer reads, reporting that it copied the payload (`F_ZC_COPIED`;
+    /// 2 of 30 runs on Linux 7.2, RINGLINE-221).
+    /// Such an attempt checks everything but the notification's order and
+    /// the test tries again on a new connection, until one whose
+    /// notification waited for the peer. An early notification that does
+    /// not report a copy fails the test.
     #[test]
     fn zero_copy_send_delivers_f_more_before_peer_reads_and_f_notif_after() {
+        const ATTEMPTS: usize = 50;
+        for _ in 0..ATTEMPTS {
+            if zero_copy_send_attempt() {
+                return;
+            }
+        }
+        panic!(
+            "in each of {ATTEMPTS} attempts the notification reported a copy and \
+             arrived before the peer read"
+        );
+    }
+
+    /// One attempt of
+    /// `zero_copy_send_delivers_f_more_before_peer_reads_and_f_notif_after`:
+    /// returns `false` when the notification arrived before the peer read,
+    /// reporting a copy, and `true` otherwise.
+    fn zero_copy_send_attempt() -> bool {
         use crate::backend::completion_backend::contract::Harness;
         let mut h = LoopbackHarness::with_setup(UringBackend::setup);
         let mut b = h.setup();
@@ -5505,6 +5622,7 @@ mod tests {
             b.last_pushed_op,
             Some(sqe::Op::Send { .. } | sqe::Op::SendMsg { .. })
         ) && (op.flags & F_MORE == 0);
+        let mut early = None;
         if !fell_back {
             assert_ne!(
                 op.flags & F_MORE,
@@ -5520,14 +5638,22 @@ mod tests {
                 "the send state is not reused while a notification is owed"
             );
 
-            // Before the peer reads, F_NOTIF must not have landed yet.
+            // Before the peer reads, F_NOTIF lands only with a copy reported.
             b.wait(&mut out, Some(Duration::from_millis(20)))
                 .expect("wait");
-            assert!(
-                !out.iter()
-                    .any(|c| c.user_data == 1 && c.flags & F_NOTIF != 0),
-                "F_NOTIF arrived before peer read the zero-copy payload: {out:?}"
-            );
+            early = out
+                .iter()
+                .copied()
+                .find(|c| c.user_data == 1 && c.flags & F_NOTIF != 0);
+            if let Some(notif) = early {
+                assert_ne!(
+                    notif.flags & F_ZC_COPIED,
+                    0,
+                    "F_NOTIF arrived before peer read the zero-copy payload: {out:?}"
+                );
+                assert_eq!(notif.result, 0);
+                assert_eq!(b.in_flight, 0, "the notification ended the send");
+            }
         } else {
             assert_eq!(b.in_flight, 0);
         }
@@ -5541,7 +5667,7 @@ mod tests {
             b.poll(&mut out).expect("poll");
         }
         assert_eq!(got, payload);
-        if !fell_back {
+        if !fell_back && early.is_none() {
             let notif = wait_notif(&mut b, 1, &mut out);
             assert_eq!(notif.result, 0);
         }
@@ -5558,6 +5684,7 @@ mod tests {
                 .expect("drain"),
             0
         );
+        early.is_none()
     }
 
     /// Asserts that a kept send state holds nothing of its last operation.
