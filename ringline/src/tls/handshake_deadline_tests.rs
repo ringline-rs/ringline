@@ -172,9 +172,16 @@ fn tls_echo(addr: SocketAddr, certs: &[CertificateDer<'static>]) -> Result<(), S
 }
 
 /// Whether the server has closed `stream`: a read returns EOF or an error
-/// rather than timing out.
+/// rather than timing out. On macOS, setting the timeout on a connection the
+/// server has closed can itself fail with `EINVAL`.
 fn closed_by_server(stream: &mut TcpStream, wait: Duration) -> bool {
-    stream.set_read_timeout(Some(wait)).unwrap();
+    match stream.set_read_timeout(Some(wait)) {
+        Ok(()) => {}
+        Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EINVAL) => {
+            return true;
+        }
+        Err(e) => panic!("set_read_timeout: {e}"),
+    }
     let mut buf = [0u8; 64];
     match stream.read(&mut buf) {
         Ok(0) => true,

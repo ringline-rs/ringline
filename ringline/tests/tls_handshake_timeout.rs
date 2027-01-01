@@ -76,7 +76,14 @@ impl AsyncEventHandler for Echo {
 }
 
 fn closed_by_server(stream: &mut TcpStream, wait: Duration) -> bool {
-    stream.set_read_timeout(Some(wait)).unwrap();
+    match stream.set_read_timeout(Some(wait)) {
+        Ok(()) => {}
+        // macOS: the connection is already closed.
+        Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(libc::EINVAL) => {
+            return true;
+        }
+        Err(e) => panic!("set_read_timeout: {e}"),
+    }
     let mut buf = [0u8; 64];
     match stream.read(&mut buf) {
         Ok(0) => true,
