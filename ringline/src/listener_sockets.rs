@@ -3,14 +3,16 @@
 //! `launch()` creates one [`ListenerSockets`] per `bind*()` call. Until
 //! shutdown, `RuntimeShutdown` and the listen gates each hold an `Arc` of it;
 //! the listener's acceptor thread (pool mode) or every worker (merged mode)
-//! holds one until it exits. The `Runtime` holds a `Weak`. An fd number stays
+//! holds one until it exits, and in merged mode the reaper thread
+//! (`RuntimeShutdown::reap`), which closes what reaches a stopped worker's
+//! socket, holds one while it polls. The `Runtime` holds a `Weak`. An fd number stays
 //! valid for as long as anything that passes it to a syscall holds the `Arc`.
 //!
 //! Shutdown does not close the sockets. [`ListenerSockets::shut_down`] stops
 //! them accepting (except a socket from `RinglineBuilder::bind_fd`, which
 //! stays listening) and removes a `bind_unix` listener's socket file.
 //! `RuntimeShutdown` and the gates then drop their `Arc`s, and the sockets
-//! close when the threads accepting on them exit.
+//! close when the threads accepting on them, the reaper included, exit.
 
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::sync::Arc;

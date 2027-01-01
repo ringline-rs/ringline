@@ -155,11 +155,13 @@ pub mod conn {
     /// io_uring the Close it held goes ahead.
     pub const SHUTDOWN_FAILED: usize = 5;
     /// An `accept` on the acceptor thread, or a worker's multishot accept in
-    /// merged accept mode, failed with an error that does not end the
-    /// listener and is not retried at once (`EMFILE`, `ENFILE`, `ENOBUFS`,
-    /// `ENOMEM`, or an errno ringline does not classify). The acceptor
-    /// waits 10 ms and accepts again; the worker re-arms the accept after
-    /// 10 ms.
+    /// merged accept mode, or the reaper's `accept` on a stopped merged
+    /// worker's socket (the thread `rl-reap`, which closes what reaches it),
+    /// failed with an error that does not end the listener and is not
+    /// retried at once (`EMFILE`, `ENFILE`, `ENOBUFS`, `ENOMEM`, or an errno
+    /// ringline does not classify). The acceptor waits 10 ms and accepts
+    /// again; the worker re-arms the accept after 10 ms; the reaper leaves
+    /// that socket out of its poll for 10 ms.
     pub const ACCEPT_ERROR_BACKOFF: usize = 6;
     /// An acceptor thread stopped because its listening socket can no longer
     /// accept (`EBADF`, `ENOTSOCK`, `EINVAL` outside shutdown). Its listener
