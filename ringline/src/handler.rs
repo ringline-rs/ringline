@@ -225,8 +225,10 @@ pub(crate) struct ConnSendState {
     /// write half ([`truncate_split_open`](Self::truncate_split_open)), or
     /// `None`. While it names the current occupant's generation, the `EPIPE`
     /// every later send gets names its byte counts
-    /// ([`write_shutdown_refusal`](Self::write_shutdown_refusal)). An
-    /// explicit `shutdown_write` or `abort` does not set it.
+    /// ([`write_shutdown_refusal`](Self::write_shutdown_refusal)), unless
+    /// [`closing_refusal`](Self::closing_refusal) refuses the send first, as
+    /// after an explicit `close`. An explicit `shutdown_write` or `abort`
+    /// does not set it.
     pub split_truncated: Option<SplitProgress>,
     /// The state of the disconnect `abort` submits on a TCP connection.
     /// io_uring only.

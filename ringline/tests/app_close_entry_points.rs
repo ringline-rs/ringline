@@ -245,9 +245,7 @@ fn case(tls: bool) {
         .iter()
         .filter(|(name, r)| {
             if name.starts_with("forward_to_conn") {
-                // A forward into a TLS connection is refused with
-                // `EPROTOTYPE` whatever its state.
-                !(r.starts_with("BrokenPipe") || tls)
+                !r.starts_with("BrokenPipe")
             } else {
                 !r.starts_with("NotConnected")
             }

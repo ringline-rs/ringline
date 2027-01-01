@@ -422,10 +422,11 @@ impl DirectForward {
                     Some(c) if c.generation == generation => {}
                     _ => return DirectStep::Done(executor.take_recv_error(source, generation)),
                 }
-                // A sink gone, or closed by the application since the forward
-                // started (`ConnSendState::app_closed`; only a leaked
-                // `ForwardFuture` frees the sink's half for that), takes
-                // nothing more.
+                // A sink gone, or closed by the application, takes nothing
+                // more. The `app_closed` term is defence only: the check in
+                // `forward_to` refuses a sink closed before the forward, and
+                // the forward holds the sink's `&mut SendHalf`, so nothing
+                // can close it through the public API while this is polled.
                 if driver.connections.generation(self.sink_index) != self.sink_generation
                     || driver.send_queues[self.sink_index as usize].app_closed
                 {

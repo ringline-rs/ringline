@@ -2589,10 +2589,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   connections already refused such sends behind the close_notify. Every send
   the application starts after `close()` is now refused with `NotConnected`:
   `send`, `send_parts` (`build`, `submit_batch`, `submit_batch_admitted`),
-  `send_admitted`, `send_backpressured` and `forward_recv_buf`; a
-  `forward_to_conn` into the closed connection fails with `EPIPE` (on io_uring
-  it was accepted). Everything accepted before the close still reaches the
-  peer, in order, ahead of the end. Sends the runtime makes itself (a TLS
+  `send_admitted`, `send_backpressured` and `forward_recv_buf` (once the
+  connection has been released, the three that wait for pool capacity fail
+  with `ConnectionAborted`, as before). That includes a send after a `close()`
+  made between the pieces of a split bounded send, which failed with
+  `BrokenPipe`. A `forward_to_conn` into the closed connection fails with
+  `EPIPE` (on io_uring it was accepted on plaintext). Sends accepted before
+  the close are still written to the socket, in order, ahead of the end. Sends the runtime makes itself (a TLS
   close_notify or KeyUpdate reply, a partial-send resubmit, a parked retry)
   are not refused. A connection task that returns, and a dropped last handle,
   are unchanged (RINGLINE-223).
