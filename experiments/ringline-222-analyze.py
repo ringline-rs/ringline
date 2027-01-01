@@ -88,6 +88,19 @@ ALLOC_STRICT = (r"^(__libc_)?(malloc|free|cfree|realloc|calloc)$|^_int_(malloc|f
                 r"|^(__rustc::)?__(rust|rdl|rg)_(alloc|dealloc|realloc|alloc_zeroed|no_alloc_shim_is_unstable\w*)$")
 
 
+# RINGLINE-222: the TLS-send functions RINGLINE-202 changes that have symbols
+# in the rig's binaries (nm). The role patterns put encrypt_tls_send and
+# release_tls_send_chunks in "other ringline" and encrypt_to_chunks in
+# "payload: tls record", not in send.
+TLS_SEND_FNS = (r"DriverCtx>::(encrypt_tls_send|release_tls_send_chunks)(::|$)"
+                r"|backend_portable_uring::(encrypt_to_chunks|release_all)(::|$)"
+                r"|<ringline::tls::backend_portable_uring::PoolChunk>")
+
+
+def tls_send_fn(sym):
+    return bool(re.search(TLS_SEND_FNS, norm(sym)))
+
+
 def alloc_strict(sym):
     return bool(re.search(ALLOC_STRICT, norm(sym)))
 
@@ -298,6 +311,10 @@ def main(argv):
                 combos.append(("allocator (strict)", strict))
                 combos.append(("driver: send + allocator", grp.get("driver: send", set()) | grp.get("allocator", set())))
                 combos.append(("driver: send + allocator (strict)", grp.get("driver: send", set()) | strict))
+                tsf = {k for ks in grp.values() for k in ks if tls_send_fn(k[2])}
+                combos.append(("changed TLS-send functions", tsf))
+                combos.append(("send + changed TLS-send functions + allocator (strict)",
+                               grp.get("driver: send", set()) | tsf | strict))
                 combos.append(("total sampled user", set().union(*grp.values()) if grp else set()))
                 out("\n## User %s per op by role, rs rounds %s: %d (slots %s)\n\n" % (ev, which, n, ",".join(map(str, slots))))
                 counted = {a: [per[("rs", a, i)].get("all:" + ev) for i in slots] for a in arms}
