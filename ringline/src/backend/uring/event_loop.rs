@@ -23785,6 +23785,33 @@ mod tests {
         assert!(!el.executor.send_waiting_on(conn_index), "the ticket left");
     }
 
+    /// A TLS connection whose task returns while the pool has no slot for
+    /// the close_notify the return seals closes behind a bare FIN, as any
+    /// close does: the alert's ticket in the admission FIFO does not hold
+    /// the close (RINGLINE-226, from the review of #1230).
+    #[test]
+    fn tls_task_return_without_a_slot_for_the_close_notify_closes() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let idx = conn_index as usize;
+        let _peer = install_handshaked_tls_with_peer(&mut el, conn_index);
+        let _held = exhaust_send_pool(&mut el);
+        return_connection_task(&mut el, conn_index);
+        assert!(
+            el.driver.sealed_waiting(conn_index),
+            "the alert had no slot"
+        );
+        for _ in 0..100 {
+            el.finalize_pending_closes();
+            el.wake_capacity_if_released();
+        }
+        assert!(
+            el.driver.send_queues[idx].close_submitted,
+            "the close waits for a slot for the close_notify"
+        );
+        assert_eq!(el.driver.bare_fin_closes, 1);
+    }
+
     /// Under `Budget`, held output served behind a waiting head is a passing
     /// send: the pool marks its slot in B and the pass is counted.
     #[test]

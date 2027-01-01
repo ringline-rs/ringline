@@ -9085,6 +9085,36 @@ mod tests {
         el.driver.send_copy_pool.release_reservation(held);
     }
 
+    /// A TLS connection whose task returns while the pool has no slot for
+    /// the close_notify the return seals is finalized behind a bare FIN, as
+    /// any close is: the alert's ticket in the admission FIFO does not hold
+    /// the close (RINGLINE-226, from the review of #1230).
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn tls_task_return_without_a_slot_for_the_close_notify_closes() {
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        el.executor
+            .task_slab
+            .spawn(ctx.conn_index, Box::pin(std::future::ready(())));
+        el.executor.ready_queue.push_back(ctx.conn_index);
+        el.poll_ready_tasks();
+        assert!(
+            el.driver.sealed_waiting(ctx.conn_index),
+            "the alert had no slot"
+        );
+        for _ in 0..100 {
+            el.drain_pending_closes();
+        }
+        let pending = el.driver.pending_closes.len();
+        let bare_fins = el.driver.bare_fin_closes;
+        el.driver.send_copy_pool.release_reservation(held);
+        assert_eq!(
+            (pending, bare_fins),
+            (0, 1),
+            "the close waits for a slot for the close_notify"
+        );
+    }
+
     /// When a closing TLS connection has no free send-pool slot at the close
     /// drain, a single `drain_pending_closes` drops the held output behind a
     /// bare FIN, counts `bare_fin_closes` and `CLOSE_NOTIFY_DROPPED`, clears

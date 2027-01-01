@@ -324,9 +324,10 @@ interleave records.
 On a close the application requests (`Connection::close()`, a normal last-half
 drop, or a handler return), the runtime queues `close_notify` behind the
 connection's queued sends and closes the socket once they drain, with no
-deadline. On both backends a send made after the application's `close()`, and
-a TLS send made after the alert is queued, is refused with `NotConnected`, and
-no alert follows a write shutdown.
+deadline. On both backends a send made after the application's `close()` or
+after a handler return (from a task the handler spawned), and a TLS send made
+after the alert is queued, is refused with `NotConnected`, and no alert follows
+a write shutdown.
 
 A close the runtime makes after a receive error, a reset, a failed send, an
 abort, or a panicking handler sends no alert, and neither does the close of an
@@ -387,8 +388,17 @@ Backpressure is bounded and explicit at each layer:
 An application's connection future returning is a close request, not permission
 to discard queued bytes. The io_uring driver marks `close_pending`, drains
 queued and in-flight sends in order, cancels an armed receive, and only then
-finalizes close. Stale CQEs are normal during teardown and must release only
-their own backing without touching a reused connection.
+finalizes close. From the return, sends a task the handler spawned starts on
+the connection are refused (`ConnSendState::task_returned`), so such a task
+cannot hold the close open by looping on sends. A bounded send already waiting
+for send-pool capacity at the return keeps its place, and is sent only if
+capacity comes before the close is finalized; the close does not wait for it,
+and otherwise it fails with `ConnectionAborted` when the slot is released. A
+split send that has queued some of its pieces and not all fails, with every
+bounded send waiting behind it, with `BrokenPipe`, and the peer sees the
+message truncated. On TLS a waiting send fails with `NotConnected`, since it
+would follow the close_notify. Stale CQEs are normal during teardown and must
+release only their own backing without touching a reused connection.
 
 `Runtime::shutdown` sets a shared atomic flag, releases the listen gates, raises
 the stop signal the acceptors poll, sets `SO_REUSEADDR` and calls

@@ -958,7 +958,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   connection's last half) does the same, and on TLS sends no close_notify,
   so the peer sees the message truncated. Every later send on the
   connection then fails with `BrokenPipe` and the message `write half
-  shut: a split send stopped after N of M bytes`, on both backends.
+  shut: a split send stopped after N of M bytes`, on both backends, except
+  after an explicit `close()` or the connection task's return, where it
+  fails with `NotConnected` (RINGLINE-223, RINGLINE-226).
   `shutdown_write` or `abort` between pieces makes later sends fail with
   `EPIPE` or `ConnectionAborted`, as at any other time. `send_admitted`
   resolves once the last piece is queued. A timeout or `select!` that
@@ -2597,8 +2599,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `EPIPE` (on io_uring it was accepted on plaintext). Sends accepted before
   the close are still written to the socket, in order, ahead of the end. Sends the runtime makes itself (a TLS
   close_notify or KeyUpdate reply, a partial-send resubmit, a parked retry)
-  are not refused. A connection task that returns, and a dropped last handle,
-  are unchanged (RINGLINE-223).
+  are not refused. A dropped last handle leaves no handle to send with, and
+  is unchanged; a connection task's return is the next entry (RINGLINE-223).
+
+- A connection task's return took effect only once a task it spawned
+  stopped sending on the connection, on io_uring, mio and the
+  `ringline_uring_backend` build. A writer holding the connection's
+  `SendHalf` and looping on awaited `send`s or `send_backpressured`s was
+  never refused: each completion woke it, and its next send was queued
+  before the queue drained, so the peer saw the end only when the writer
+  stopped (3.80 s after the return, at the writer's own 4 s limit, in the new
+  test `task_return_refuses_sends`, on each build). TLS connections already
+  refused such sends behind the close_notify the return queues. Every send
+  the application starts after the return is now refused with
+  `NotConnected`, as after `close()`: `send`, `send_parts` (`build`,
+  `submit_batch`, `submit_batch_admitted`), `send_admitted`,
+  `send_backpressured` and `forward_recv_buf` (once the connection has been
+  released, the three that wait for pool capacity fail with
+  `ConnectionAborted`). A `forward_to_conn` into the connection fails with
+  `EPIPE` (before, on plaintext it was accepted on io_uring only, mio and
+  the `ringline_uring_backend` build already refusing it, and into a TLS
+  sink it failed with `EPROTOTYPE`); on io_uring one already running stops
+  at its next chunk with `EPIPE`, as on the portable driver. Sends accepted
+  before the return are still written to the socket, in order, ahead of
+  the end; as before, the peer can lose the tail when this end closes with
+  unread input. A bounded send already waiting for send-pool capacity at
+  the return keeps its place and is sent only if capacity comes before the
+  close is finalized; otherwise it fails with `ConnectionAborted`. The
+  close does not wait for it, as before. If a split send has queued some
+  of its pieces and not all, it and every bounded send waiting behind it
+  fail with `BrokenPipe`, and the peer sees the message truncated. On TLS a
+  waiting send fails with `NotConnected`, since it would follow the
+  close_notify.
+
+  What users can notice: a handler that spawns a task owning the send half
+  and returns at once used to get that task's first sends out on
+  plaintext; they are now refused with `NotConnected`. `on_accept` already
+  documented that its return closes the connection. Keep the handler
+  running until the other task is done. A panic, `close()`, `abort`,
+  `shutdown_write` and a peer's FIN are unchanged (RINGLINE-226).
 
 - io_uring, `AcceptMode::Merged` (`unstable-accept`): a connection whose
   handshake was still in progress when a worker stopped, failed or on its own

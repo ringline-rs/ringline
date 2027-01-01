@@ -716,6 +716,9 @@ impl<T: 'static> Future for BlockingJoinHandle<T> {
 /// The peer's FIN finishes the read half and closes nothing: the task may
 /// keep sending, and the connection closes when the task returns, drops the
 /// last half or calls `close`, or on an error (`docs/half-close-design.md`).
+/// After the task returns or calls `close`, sends started from any task are
+/// refused with `NotConnected` until the connection is released; after that
+/// a bounded send fails with `ConnectionAborted`.
 /// After the FIN the runtime arms no receive for the socket, so a reset that
 /// arrives then is reported by the next send. Sends made once the Close is
 /// submitted (after queued sends drain) fail with `NotConnected`, and sends
@@ -1320,6 +1323,10 @@ impl ConnCtx {
                     "stale connection",
                 ));
             }
+            // After the connection's task returned, as `send`.
+            if let Some(e) = task_returned_refusal(driver, self.id()) {
+                return Err(e);
+            }
             // Between two pieces of a split bounded send: the zero-copy path
             // below takes no pool slot and would land between them.
             if let Some(e) = driver.send_queues[conn_index as usize].split_refusal(self.generation)
@@ -1361,6 +1368,9 @@ impl ConnCtx {
     /// See [`SendHalf::send`].
     pub(crate) fn send(&self, data: &[u8]) -> io::Result<SendCompletion> {
         try_with_state(|driver, executor| {
+            if let Some(e) = task_returned_refusal(driver, self.id()) {
+                return Err(e);
+            }
             let id = executor.register_send(self.conn_index);
             let mut ctx = send_ctx(driver, executor, self.conn_index);
             if let Err(e) = ctx.send_awaited(self.id(), data, id) {
@@ -2256,15 +2266,18 @@ impl RecvHalf {
     /// The source may be a TLS connection: rustls' plaintext is collected and
     /// forwarded, which is what makes a TLS-terminating proxy work. The sink may
     /// not, because the forward sends bytes as they are, with nothing on the path
-    /// to encrypt them. A TLS sink is refused with `EPROTOTYPE`.
+    /// to encrypt them. A TLS sink is refused with `EPROTOTYPE`, or with
+    /// `EPIPE` when it is closed or stale (see "Errors").
     ///
     /// # Errors
     ///
     /// Refused at the call, resolving on the first poll without having installed
-    /// anything: `EBUSY` if a forward is already running on this connection,
-    /// `EPIPE` if the source or sink slot is already stale or the sink's write
-    /// half is shut down ([`SendHalf::shutdown_write`]), and `EPROTOTYPE` if
-    /// the sink is a TLS connection. A sink whose write half a split send that
+    /// anything: `EBUSY` if a forward is already running on this connection;
+    /// `EPIPE` if the source or sink slot is already stale, the application
+    /// has closed the sink ([`SendHalf::close`]), the sink's `on_accept` task
+    /// has returned, or the sink's write half is shut down
+    /// ([`SendHalf::shutdown_write`]); and otherwise `EPROTOTYPE` if the sink
+    /// is a TLS connection. A sink whose write half a split send that
     /// stopped between pieces shut gives `BrokenPipe` with the message `shutdown_write`
     /// describes.
     ///
@@ -3067,6 +3080,8 @@ impl SendHalf {
     /// `NotConnected` if this handle is stale (its connection closed and
     /// the slot may hold another). `ConnectionAborted` after
     /// [`abort`](Self::abort). `NotConnected` after [`close`](Self::close),
+    /// after the connection's `on_accept` task has returned (a send from a
+    /// task it spawned; see [`AsyncEventHandler::on_accept`](crate::AsyncEventHandler::on_accept)),
     /// and on a TLS connection once its close_notify has been queued (by
     /// `close()`, a handler return, or a fatal encrypt error). On io_uring
     /// also `NotConnected` once the connection's Close has been submitted.
@@ -3225,9 +3240,14 @@ impl SendHalf {
     ///   connection, or a TLS connection already closing without a
     ///   close_notify (after a receive error, for example), it keeps waiting,
     ///   and is sent if it is admitted before the connection's queued sends
-    ///   drain and the connection closes.
+    ///   drain and the connection closes; the close does not wait for it.
+    ///   Otherwise it fails with
+    ///   [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) when the
+    ///   connection is released.
     ///
-    /// This covers a send already waiting. After a panic with no send between
+    /// This covers a send already waiting. A send first polled after the
+    /// task returned fails with `NotConnected`, or with `ConnectionAborted`
+    /// once the connection is released. After a panic with no send between
     /// pieces, a send started before the close completes can still wait for
     /// capacity.
     ///
@@ -3255,7 +3275,8 @@ impl SendHalf {
     /// When the connection's `on_accept` task returns or panics while this
     /// send waits for capacity in another task, it fails or, when the task
     /// returned and no close_notify is queued, can keep waiting, as
-    /// [`send_backpressured`](Self::send_backpressured) describes.
+    /// [`send_backpressured`](Self::send_backpressured) describes. One first
+    /// polled after the task returned is refused.
     ///
     /// ```no_run
     /// # async fn f(tx: &mut ringline::SendHalf, body: &[u8]) -> std::io::Result<()> {
@@ -3715,7 +3736,13 @@ pub(crate) fn release_half(
 ///   queued: every waiting send fails with `NotConnected`. One behind the
 ///   close_notify would be refused once admitted.
 /// - Otherwise (the task returned and no close_notify is queued) a waiting
-///   send keeps its place.
+///   send keeps its place. It is sent if the FIFO admits it before the
+///   close is finalized, which does not wait for it, and otherwise fails
+///   with `ConnectionAborted` when the slot is released.
+///
+/// After a return, every send the application starts on the connection is
+/// refused (`ConnSendState::task_returned`), so a task the connection task
+/// spawned cannot hold the close open by looping on sends (RINGLINE-226).
 pub(crate) fn close_for_ended_task(
     driver: &mut ActiveDriver,
     executor: &mut Executor,
@@ -3723,6 +3750,9 @@ pub(crate) fn close_for_ended_task(
     panicked: bool,
 ) {
     let generation = driver.connections.generation(conn_index);
+    if !panicked && driver.connections.get(conn_index).is_some() {
+        driver.send_queues[conn_index as usize].task_returned = true;
+    }
     if panicked {
         driver.close_connection(conn_index);
     } else {
@@ -4137,8 +4167,9 @@ enum AdmissionState {
 /// `InvalidInput` for a message that can never be admitted, `BrokenPipe`
 /// for a write half that is shut down, `ConnectionAborted` for a connection
 /// that was aborted ([`SendHalf::abort`]) or released while waiting,
-/// `NotConnected` for a send first polled after [`SendHalf::close`] and
-/// before the connection is released, for one waiting when `close` is called
+/// `NotConnected` for a send first polled after [`SendHalf::close`], or after
+/// the connection's `on_accept` task returned, and before the connection is
+/// released, for one waiting when `close` is called
 /// or when the connection's `on_accept` task panics, for a TLS connection whose
 /// close_notify is queued and, on io_uring, for any connection whose close
 /// was committed before or while it waited, and anything the submission
@@ -4227,6 +4258,23 @@ pub(crate) fn send_ctx<'d>(
     ctx
 }
 
+/// The refusal of a non-bounded send the application starts on `conn`
+/// after the connection's task returned (`ConnSendState::task_returned`):
+/// [`ConnSendState::start_refusal`](crate::handler::ConnSendState::start_refusal)'s
+/// error then, and `None` otherwise or for a handle whose slot holds
+/// another connection, which the driver refuses as stale. The public send
+/// entry points that do not wait for capacity call it before they reach
+/// the driver; `Admission` and `BatchAdmission` call `start_refusal` on
+/// their first poll.
+pub(crate) fn task_returned_refusal(driver: &ActiveDriver, conn: ConnId) -> Option<io::Error> {
+    let state = &driver.send_queues[conn.index as usize];
+    if state.task_returned && driver.connections.generation(conn.index) == conn.generation {
+        state.start_refusal()
+    } else {
+        None
+    }
+}
+
 impl Future for Admission<'_> {
     type Output = io::Result<SendCompletion>;
 
@@ -4253,11 +4301,14 @@ impl Future for Admission<'_> {
                             "connection closed",
                         )));
                     }
-                    // After `abort`, or once the Close is committed, the
-                    // refusal every send gets; ahead of the write-half and
-                    // close_notify checks, which an abort can leave set.
-                    if let Some(e) = driver.send_queues[this.conn_index as usize].closing_refusal()
-                    {
+                    // After `abort`, once the Close is committed, or once
+                    // the application closed the connection or its task
+                    // returned, the refusal every send started now gets;
+                    // ahead of the write-half and close_notify checks, which
+                    // an abort can leave set. Checked on the first poll
+                    // only: a send already waiting keeps its place after
+                    // the task's return (`ConnSendState::task_returned`).
+                    if let Some(e) = driver.send_queues[this.conn_index as usize].start_refusal() {
                         return this.finish(Err(e));
                     }
                     // Waiting for capacity in order to write to a half-closed
@@ -4891,8 +4942,7 @@ impl<'a> Future for BatchAdmission<'a> {
                             "connection closed",
                         ));
                     }
-                    if let Some(e) = driver.send_queues[this.conn_index as usize].closing_refusal()
-                    {
+                    if let Some(e) = driver.send_queues[this.conn_index as usize].start_refusal() {
                         return this.refuse(e);
                     }
                     if let Some(e) = driver.connections.get(this.conn_index).and_then(|c| {
@@ -5099,7 +5149,8 @@ enum BackpressuredState<'a> {
 /// drop shuts the write half as [`SendHalf::shutdown_write`] does: a FIN
 /// follows the queued pieces, and a bounded send waiting on the connection
 /// and every later send fail with [`BrokenPipe`](io::ErrorKind::BrokenPipe)
-/// (with `NotConnected` after an explicit [`SendHalf::close`]).
+/// (a later send fails with `NotConnected` after an explicit
+/// [`SendHalf::close`] or the connection task's return).
 /// A piece that is refused or fails ends the message the same way, and so
 /// does a close made between pieces, by [`SendHalf::close`], by dropping the
 /// connection's last half, or by the connection's task returning or
@@ -5122,9 +5173,9 @@ enum BackpressuredState<'a> {
 /// [`SendHalf::shutdown_write`]. An explicit `shutdown_write` or
 /// [`SendHalf::abort`] between pieces is not a cancellation: later sends
 /// fail with the plain `EPIPE` or `ConnectionAborted`. After an explicit
-/// [`SendHalf::close`], and on io_uring once any close's `Close` is
-/// committed, a send is refused with `NotConnected` as on any closing
-/// connection.
+/// [`SendHalf::close`] or the connection task's return, and on io_uring once
+/// any close's `Close` is committed, a send is refused with `NotConnected`
+/// as on any closing connection.
 ///
 /// # Errors
 ///
@@ -5139,8 +5190,9 @@ enum BackpressuredState<'a> {
 ///   stopped after N of M bytes`.
 /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) — the connection
 ///   was aborted ([`SendHalf::abort`]), or released while waiting or in flight.
-/// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called
-///   before this send's first poll and the connection is not yet released;
+/// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called,
+///   or the connection's `on_accept` task returned, before this send's first
+///   poll and the connection is not yet released;
 ///   or `close()` was called, or the connection's `on_accept` task panicked,
 ///   while this send waited for capacity; or the connection is TLS and its close_notify is already
 ///   queued (by `close()`, a handler return, or a fatal encrypt error). On

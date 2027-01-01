@@ -66,10 +66,10 @@ impl ConnCtx {
             {
                 Some(errno(libc::EBUSY))
             } else if driver.connections.generation(sink_index) != sink_generation
-                || driver.send_queues[sink_index as usize].app_closed
+                || driver.send_queues[sink_index as usize].sends_ended()
             {
-                // A stale sink, or one the application closed
-                // (`ConnSendState::app_closed`).
+                // A stale sink, or one the application closed or whose task
+                // returned (`ConnSendState::app_closed`, `task_returned`).
                 Some(errno(libc::EPIPE))
             } else if let Some(e) = driver.connections.get(sink_index).and_then(|c| {
                 driver.send_queues[sink_index as usize]
@@ -170,6 +170,9 @@ impl AsyncSendBuilder {
         F: FnOnce(crate::handler::SendBuilder<'_, '_>) -> io::Result<()>,
     {
         try_with_state(|driver, executor| {
+            if let Some(e) = crate::runtime::io::task_returned_refusal(driver, self.token) {
+                return Err(e);
+            }
             let conn_index = self.token.index;
             let id = executor.register_send(conn_index);
             let unwinding = WithdrawUnlessDisarmed(Some(id));
@@ -241,6 +244,9 @@ impl AsyncSendBuilder {
                     io::ErrorKind::InvalidInput,
                     "empty send batch",
                 ));
+            }
+            if let Some(e) = crate::runtime::io::task_returned_refusal(driver, self.token) {
+                return Err(e);
             }
             let conn_index = self.token.index;
             let id = executor.register_send(conn_index);
@@ -422,13 +428,15 @@ impl DirectForward {
                     Some(c) if c.generation == generation => {}
                     _ => return DirectStep::Done(executor.take_recv_error(source, generation)),
                 }
-                // A sink gone, or closed by the application, takes nothing
-                // more. The `app_closed` term is defence only: the check in
-                // `forward_to` refuses a sink closed before the forward, and
-                // the forward holds the sink's `&mut SendHalf`, so nothing
-                // can close it through the public API while this is polled.
+                // A sink gone, closed by the application, or whose task
+                // returned, takes nothing more (`ConnSendState::sends_ended`).
+                // The forward holds the sink's `&mut SendHalf`, so nothing
+                // can `close()` it while this is polled, but the sink's
+                // connection task can return, and the forward would then
+                // hold the close open as a looping writer does. As the
+                // portable driver's `forward_refusal`.
                 if driver.connections.generation(self.sink_index) != self.sink_generation
-                    || driver.send_queues[self.sink_index as usize].app_closed
+                    || driver.send_queues[self.sink_index as usize].sends_ended()
                 {
                     return DirectStep::Fail(io::Error::from_raw_os_error(libc::EPIPE));
                 }

@@ -1791,6 +1791,7 @@ impl Driver {
         }
         state.aborted = false;
         state.app_closed = false;
+        state.task_returned = false;
         state.disconnect = Disconnect::None;
         state.waiting_send = None;
         state.send_poll = SendPoll::None;
