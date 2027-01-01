@@ -1556,6 +1556,10 @@ impl ConnCtx {
             io::ErrorKind::NotConnected,
             "connection is closing",
         );
+        // From here every send the application starts on the connection is
+        // refused (`ConnSendState::app_closed`), so the queue drains and the
+        // close takes effect however another task keeps sending.
+        driver.send_queues[self.conn_index as usize].app_closed = true;
         driver.close_graceful(self.conn_index);
         driver.sync_sealed_output(executor);
         // A `writable` future fails once the close is requested; wake it,
@@ -2788,7 +2792,12 @@ impl Connection {
 
     // ── lifecycle and identity ──────────────────────────────────────────
 
-    /// See [`SendHalf::close`].
+    /// Close this connection: see [`SendHalf::close`].
+    ///
+    /// Sends accepted before the close are written to the socket ahead of
+    /// the end, and sends started after it are refused, so a task that keeps
+    /// sending cannot hold the close open. [`SendHalf::close`] gives the
+    /// errors, and the cases in which the peer can still lose bytes.
     pub fn close(&mut self) {
         self.tx.close();
     }
@@ -3057,9 +3066,9 @@ impl SendHalf {
     ///
     /// `NotConnected` if this handle is stale (its connection closed and
     /// the slot may hold another). `ConnectionAborted` after
-    /// [`abort`](Self::abort). `NotConnected` on a TLS connection once its
-    /// close_notify has been queued (by `close()`, a handler return, or a
-    /// fatal encrypt error). On io_uring
+    /// [`abort`](Self::abort). `NotConnected` after [`close`](Self::close),
+    /// and on a TLS connection once its close_notify has been queued (by
+    /// `close()`, a handler return, or a fatal encrypt error). On io_uring
     /// also `NotConnected` once the connection's Close has been submitted.
     /// On io_uring and in a `--cfg ringline_uring_backend` build,
     /// `Other` if the send copy
@@ -3485,9 +3494,22 @@ impl SendHalf {
     /// pending, for example after a read error, this sends no alert. No alert
     /// follows a write shutdown (`shutdown_write`).
     ///
-    /// A TLS send made after the alert is queued returns `NotConnected`,
-    /// because it would follow the alert. `close()` queues the alert, so every
-    /// TLS send after `close()` is refused.
+    /// Sends accepted before the close, awaited or not, from this task or
+    /// another, are written to the socket in order, ahead of the end, unless
+    /// the connection fails or is aborted first. The peer can still lose the
+    /// tail of them when this end closes with unread input (below). An
+    /// awaited send accepted before the close resolves with its own result.
+    ///
+    /// Sends started after the close, on this handle or from another task
+    /// that shares it, are refused, so a task that keeps sending cannot hold
+    /// the close open. [`send`](Self::send),
+    /// [`send_parts`](Self::send_parts) (`build`, `submit_batch`) and
+    /// [`forward_recv_buf`](Self::forward_recv_buf) fail with
+    /// `NotConnected`. So do [`send_admitted`](Self::send_admitted),
+    /// [`send_backpressured`](Self::send_backpressured) and
+    /// `submit_batch_admitted` until the connection is released; after that
+    /// they fail with `ConnectionAborted`. A [`RecvHalf::forward_to_conn`]
+    /// into the connection fails with `EPIPE`.
     ///
     /// The connection's task is dropped when the close completes, once the
     /// queued sends (and, on TLS, the close_notify) have drained: on mio in
@@ -4115,8 +4137,9 @@ enum AdmissionState {
 /// `InvalidInput` for a message that can never be admitted, `BrokenPipe`
 /// for a write half that is shut down, `ConnectionAborted` for a connection
 /// that was aborted ([`SendHalf::abort`]) or released while waiting,
-/// `NotConnected` for a send waiting when [`SendHalf::close`] is called or
-/// when the connection's `on_accept` task panics, for a TLS connection whose
+/// `NotConnected` for a send first polled after [`SendHalf::close`] and
+/// before the connection is released, for one waiting when `close` is called
+/// or when the connection's `on_accept` task panics, for a TLS connection whose
 /// close_notify is queued and, on io_uring, for any connection whose close
 /// was committed before or while it waited, and anything the submission
 /// itself reports. Errors after submission come from the [`SendCompletion`].
@@ -5075,7 +5098,8 @@ enum BackpressuredState<'a> {
 /// a prefix of the message. A later send would follow that prefix, so the
 /// drop shuts the write half as [`SendHalf::shutdown_write`] does: a FIN
 /// follows the queued pieces, and a bounded send waiting on the connection
-/// and every later send fail with [`BrokenPipe`](io::ErrorKind::BrokenPipe).
+/// and every later send fail with [`BrokenPipe`](io::ErrorKind::BrokenPipe)
+/// (with `NotConnected` after an explicit [`SendHalf::close`]).
 /// A piece that is refused or fails ends the message the same way, and so
 /// does a close made between pieces, by [`SendHalf::close`], by dropping the
 /// connection's last half, or by the connection's task returning or
@@ -5097,9 +5121,10 @@ enum BackpressuredState<'a> {
 /// `None`. Every send entry point returns it where it returns `EPIPE` after
 /// [`SendHalf::shutdown_write`]. An explicit `shutdown_write` or
 /// [`SendHalf::abort`] between pieces is not a cancellation: later sends
-/// fail with the plain `EPIPE` or `ConnectionAborted`. Once a close's
-/// `Close` is committed on io_uring, a send is refused with `NotConnected`
-/// as on any closing connection.
+/// fail with the plain `EPIPE` or `ConnectionAborted`. After an explicit
+/// [`SendHalf::close`], and on io_uring once any close's `Close` is
+/// committed, a send is refused with `NotConnected` as on any closing
+/// connection.
 ///
 /// # Errors
 ///
@@ -5114,9 +5139,10 @@ enum BackpressuredState<'a> {
 ///   stopped after N of M bytes`.
 /// - [`ConnectionAborted`](io::ErrorKind::ConnectionAborted) — the connection
 ///   was aborted ([`SendHalf::abort`]), or released while waiting or in flight.
-/// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called, or
-///   the connection's `on_accept` task panicked, while this send waited for
-///   capacity; or the connection is TLS and its close_notify is already
+/// - [`NotConnected`](io::ErrorKind::NotConnected) — `close()` was called
+///   before this send's first poll and the connection is not yet released;
+///   or `close()` was called, or the connection's `on_accept` task panicked,
+///   while this send waited for capacity; or the connection is TLS and its close_notify is already
 ///   queued (by `close()`, a handler return, or a fatal encrypt error). On
 ///   io_uring also: the connection's close was committed before or while this
 ///   send waited for capacity. A waiter in the admission FIFO is neither in flight nor in the per-connection send queue,
