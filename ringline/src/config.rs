@@ -763,7 +763,10 @@ impl ConfigBuilder {
     /// connection's I/O (a proxy's backend), is refused, and the task is
     /// dropped when the Close completes. On mio the same holds for a TLS
     /// close_notify that an established connection read; a plaintext FIN
-    /// already closes nothing there.
+    /// already closes nothing there. On io_uring the close also waits for a
+    /// `ConnCtx::forward_to` in progress, or one started in the poll the end
+    /// woke the task for, and a reply sent in the poll in which it resolves
+    /// still goes out.
     ///
     /// On, the peer's end of stream only ends the read half: the task's reads
     /// return 0 (`with_data`, `with_bytes` and the other reads see the end,

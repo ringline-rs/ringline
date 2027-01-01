@@ -51,8 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   usually succeeds; the next one fails and closes it. With the flag off
   nothing changes. It fixes, when on, the reply still lost on io_uring
   after #1207 (a send made in a poll something other than the connection
-  woke), a reply after a `forward_to` started once the peer's FIN had
-  been read, and on mio a reply sent after a TLS close_notify that an
+  woke), and on mio a reply sent after a TLS close_notify that an
   established connection read, from a later poll (20 of 20 lost with a
   50 ms timer before the reply; mio's plaintext FIN already closes
   nothing). Backport of the semantics of #809, opt-in on this line.
@@ -106,8 +105,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   forward now runs to its end and the close waits for it, as for a forward
   started behind a FIN, so a connection whose sink does not move keeps its
   slot until the forward is dropped or `ConnCtx::close()` is called, where
-  the `close_notify` used to free it. With the flag on, the `close_notify` ends only the read half, as before.
-  (RINGLINE-212)
+  the `close_notify` used to free it. With the flag on, the
+  `close_notify` ends only the read half, as before. (RINGLINE-212)
 
   Which closes stop a `forward_to` in progress (its write in flight is
   cancelled and no more is written): `ConnCtx::close()`, the connection
@@ -252,20 +251,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   I/O) once the pass in which the connection's last send completed has
   ended, since the Close is committed then. Send the reply in the poll
   that sees the end, or in the polls its own sends' completions wake.
-  Also still lost, as before this change: a reply sent after a
-  `forward_to` that was started once the peer's FIN had been processed.
   `ConfigBuilder::keep_open_after_peer_fin(true)` (see Added) delivers
-  both.
+  it. A reply sent after a `forward_to` that was started once the peer's
+  FIN had been processed is delivered with the flag off too; see the
+  first entry of this section (RINGLINE-212).
   A close the application asks for (`ConnCtx::close()`, the connection
   task returning or panicking) is committed as before: at once when
   nothing is outstanding, otherwise by the completion of the last
-  outstanding send, chain or shutdown. So a send made after `close()`
-  with nothing queued before it is refused, and a task that loops on
-  awaited sends is refused and the peer sees the end promptly, as long as
-  no other send of that connection is outstanding when the task's send
-  completes; while one is, that completion is not the last, and the
-  task's next send is accepted. What was queued before the close still
-  goes out. After the peer's FIN or
+  outstanding send, chain or shutdown. So a send made after `close()` is
+  refused, and a task that loops on awaited sends is refused and the peer
+  sees the end promptly, also with another send of that connection
+  outstanding (RINGLINE-212, above, which says what can keep a send
+  queued before the close from arriving). After the peer's FIN or
   close_notify, a task that keeps sending, each send in the poll the
   previous one's completion woke, keeps the connection open for as long as
   it does, as mio does for plaintext; until now io_uring refused its first
