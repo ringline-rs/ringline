@@ -18,7 +18,7 @@
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -68,6 +68,19 @@ fn runs() -> usize {
         .unwrap_or(20)
 }
 
+fn set_buf(fd: i32, opt: libc::c_int, n: i32) {
+    let r = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            &n as *const i32 as *const libc::c_void,
+            std::mem::size_of::<i32>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(r, 0, "setsockopt");
+}
+
 struct CountDone;
 
 impl Drop for CountDone {
@@ -104,7 +117,9 @@ impl AsyncEventHandler for ForwardThenReply {
             } else {
                 let addr = SINK_ADDR.lock().unwrap().expect("sink address");
                 let s = TcpStream::connect(addr).expect("connect to sink");
-                // Writes that do not fit are retried on POLLOUT.
+                // A small send buffer: writes are short, or do not fit and
+                // are retried on POLLOUT.
+                set_buf(s.as_raw_fd(), libc::SO_SNDBUF, 4096);
                 s.set_nonblocking(true).unwrap();
                 Sink::Socket(s)
             };
@@ -180,7 +195,8 @@ fn tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     (Arc::new(server), Arc::new(client))
 }
 
-/// A socket sink that reads slowly: 4 KiB, then a millisecond's pause. What
+/// A socket sink that reads slowly: 4 KiB, then a millisecond's pause, with
+/// a 4 KiB receive buffer. What
 /// each connection read comes back on the channel at its end.
 fn slow_sink() -> (
     SocketAddr,
@@ -188,6 +204,7 @@ fn slow_sink() -> (
     std::thread::JoinHandle<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    set_buf(listener.as_raw_fd(), libc::SO_RCVBUF, 4096);
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let t = std::thread::spawn(move || {

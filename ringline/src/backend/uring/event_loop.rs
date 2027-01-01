@@ -11823,6 +11823,50 @@ mod tests {
         }
     }
 
+    /// A forward waiting for room when the peer's end requests the close (a
+    /// TLS close_notify, flag off) is not stopped by that close: the POLLOUT's
+    /// CQE, or the retry timeout's, resubmits the rest, and no error is
+    /// recorded for the future. Only a close that stops the forward
+    /// (`stopped_by_close`, or the application's) ends it there
+    /// (RINGLINE-212).
+    #[test]
+    fn a_forward_waiting_for_room_survives_a_peer_requested_close() {
+        use std::os::fd::AsFd;
+        for tag in [OpTag::ForwardWritePollOut, OpTag::ForwardWriteRetry] {
+            let mut el = make_test_loop();
+            let conn_index = accept_connection(&mut el);
+            let ci = conn_index as usize;
+            let generation = el.driver.connections.generation(conn_index);
+            let (sink, _peer) = make_socketpair();
+            let sinkfd = crate::runtime::io::SinkFd::socket(sink.as_fd());
+            let _fut = start_forward_on(&mut el, conn_index, 0, b"hello", &sinkfd);
+            el.driver.close_connection_for_peer_end(conn_index);
+            assert!(el.driver.send_queues[ci].close_pending);
+            assert!(
+                !el.driver.forward_write[ci]
+                    .as_ref()
+                    .expect("still in flight")
+                    .stopped_by_close
+            );
+
+            let ud = UserData::encode(tag, conn_index, generation);
+            let room = if tag == OpTag::ForwardWritePollOut {
+                libc::POLLOUT as i32
+            } else {
+                -libc::ETIME
+            };
+            el.test_dispatch_cqe(ud.raw(), room, 0);
+            assert!(
+                el.driver.forward_write[ci].is_some(),
+                "{tag:?}: the rest is resubmitted"
+            );
+            assert!(
+                el.driver.forward_done[ci].is_none(),
+                "{tag:?}: no error for the future"
+            );
+        }
+    }
+
     /// A next `forward_to` on the same connection (same generation) waits for
     /// the dropped one's CQE and does not count its bytes as its own.
     #[test]
