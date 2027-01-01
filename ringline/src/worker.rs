@@ -560,7 +560,7 @@ impl RinglineBuilder {
                         handler,
                         accept_rx,
                         eventfd.0.as_raw_fd(),
-                        eventfd.1,
+                        eventfd.1.as_wake_fd(),
                         shutdown_flag,
                         resolve_rx,
                         resolve_tx,
@@ -586,6 +586,8 @@ impl RinglineBuilder {
                         return Err(e);
                     }
                 };
+                // A runtime `Waker` woken on another thread rings this.
+                event_loop.set_task_wake_handle(eventfd.1.clone());
 
                 // Keep `event_loop` in this final local binding from
                 // preparation through `run()`: the io_uring eventfd-read SQE
@@ -617,7 +619,7 @@ impl RinglineBuilder {
                 usize,
                 Config,
                 Option<crossbeam_channel::Receiver<(OwnedFd, SocketAddr)>>,
-                (WorkerReadFd, crate::wakeup::WakeFd),
+                (WorkerReadFd, crate::wakeup::WakeHandle),
                 Arc<AtomicBool>,
                 Option<crossbeam_channel::Receiver<crate::resolver::ResolveResponse>>,
                 Option<crossbeam_channel::Sender<crate::resolver::ResolveResponse>>,
@@ -777,7 +779,14 @@ impl RinglineBuilder {
             // disk-I/O pool must write the WRITE end. It used to be handed
             // the read end, so every fs completion wake was an EBADF no-op
             // and completions were only noticed at the poll timeout.)
-            let eventfd = (worker_eventfds.remove(0), worker_wake_fds[worker_id]);
+            //
+            // The write end travels as an owning `WakeHandle`: the worker's
+            // executor keeps it for wakers woken on other threads, which can
+            // outlive the launch's own handles.
+            let eventfd = (
+                worker_eventfds.remove(0),
+                worker_wake_handles[worker_id].clone(),
+            );
             let worker_shutdown_flag = shutdown_flag.clone();
             let worker_fn = worker_fn.clone();
             let startup_tx = startup_tx.clone();

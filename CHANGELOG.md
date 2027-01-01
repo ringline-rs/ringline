@@ -83,6 +83,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A `Waker` the runtime hands to a future only worked when woken on the
+  worker thread that polled it. Woken from another thread, it pushed the
+  task id onto that thread's own ready queue: from a thread outside the
+  runtime (a `spawn_blocking` closure, a third-party channel, mutex or
+  notify completed elsewhere) the wake was lost for good, and from another
+  worker it polled that worker's task at the same index instead, while the
+  target task never ran. `Waker` is `Send + Sync`, so such a future hung
+  silently. A waker now carries its worker's id; woken off that worker's
+  thread, it delivers the task to the worker's inbox and writes the
+  worker's wake descriptor, which ends the worker's wait even with
+  `tick_timeout_us(0)`, on both backends. A wake after the worker has
+  exited is dropped; one after the task has ended is at most a spurious
+  poll of a later task at the same index. A same-thread wake takes one
+  extra thread-local read: 3 user-space instructions more per wake in a
+  tight wake-and-drain loop (36.3 to 39.3), with no wall-time change
+  outside the noise. A cross-thread wake takes a registry read lock and the
+  worker's inbox lock, and writes the wake descriptor only if no other wake
+  has since the worker last drained its inbox. ringline requires a 64-bit
+  target; a const assert now states this. Backport of #569 (4b7a8668).
+
 - `ringline-redis`, `ringline-memcache`: `ShardedClient` closes a
   connection whose read reported that the server closed it. It was marked
   disconnected but left open, on mio and, with `keep_open_after_peer_fin`

@@ -88,6 +88,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         })
     }
 
+    /// Give the executor the worker's wake handle, so a runtime `Waker` woken
+    /// on another thread wakes this event loop.
+    pub(crate) fn set_task_wake_handle(&self, wake: crate::wakeup::WakeHandle) {
+        self.executor.wakes.set_wake_handle(wake);
+    }
+
     /// Complete the fallible backend setup known before the runtime is ready.
     ///
     /// The eventfd-read SQE points into this event loop, so the caller must not
@@ -567,8 +573,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         // pushes straight onto executor.ready_queue (and, for the task being
         // polled right now, records woken_while_polling so the poll loop
         // re-queues it after parking). A std::task::Waker does NOT — what a
-        // future gets from its Context pushes onto the thread-local queue in
-        // runtime/waker.rs, which only reaches executor.ready_queue via
+        // future gets from its Context pushes onto the thread-local queue (or,
+        // from another thread, the worker's inbox) in runtime/waker.rs, which
+        // only reaches executor.ready_queue via
         // collect_wakeups() once this pass has ended. So a future that wakes
         // itself through its Context (the usual "yield to the executor"
         // pattern) resumes on the NEXT event-loop iteration — after
@@ -608,7 +615,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
                 let task_idx = task_idx as u32;
                 if let Some(mut fut) = executor.standalone_slab.take_ready(task_idx) {
-                    let waker = standalone_waker(task_idx);
+                    let waker = standalone_waker(executor.wakes.id(), task_idx);
                     let mut cx = Context::from_waker(&waker);
 
                     CURRENT_TASK_ID.with(|c| c.set(raw_id));
@@ -663,7 +670,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
                 let conn_index = conn_index as u32;
                 if let Some(mut fut) = executor.task_slab.take_ready(conn_index) {
-                    let waker = conn_waker(conn_index);
+                    let waker = conn_waker(executor.wakes.id(), conn_index);
                     let mut cx = Context::from_waker(&waker);
 
                     CURRENT_TASK_ID.with(|c| c.set(conn_index));

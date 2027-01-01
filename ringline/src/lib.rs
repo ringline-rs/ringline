@@ -76,9 +76,17 @@
 //!
 //! 1. `submit_and_wait(1)` — block until a CQE arrives
 //! 2. `drain_completions()` — decode CQEs via `OpTag` + `UserData`, dispatch to handlers
-//! 3. `collect_wakeups()` — drain thread-local `READY_QUEUE` into executor's ready list
+//! 3. `collect_wakeups()` — drain thread-local `READY_QUEUE` and the cross-thread wake inbox into executor's ready list
 //! 4. `poll_ready_tasks()` — poll all Ready futures (sets `CURRENT_DRIVER` thread-local)
 //! 5. `on_tick()` — call handler's sync tick callback
+//!
+//! A [`Waker`](std::task::Waker) the runtime hands to a future may be woken
+//! from any thread, as its `Send + Sync` contract allows: from the task's own
+//! worker, from another worker, or from a thread outside the runtime (a
+//! third-party channel, mutex or notify completed elsewhere). Woken off its
+//! worker's thread, it delivers the task to that worker and writes the
+//! worker's wake descriptor, so the task runs even on a worker with no tick.
+//! A wake after the task or its worker has ended is harmless.
 //!
 //! ## Key Abstractions
 //!
@@ -118,6 +126,8 @@
 //! of the fire/recv API.
 //!
 //! # Platform
+//!
+//! Requires a 64-bit target.
 //!
 //! The backend is selected at build time by `build.rs`: a Linux host whose
 //! kernel is 6.0+ gets the io_uring backend, everything else gets mio.
