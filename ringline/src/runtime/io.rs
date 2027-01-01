@@ -2042,12 +2042,12 @@ impl ConnCtx {
     /// returns `true` and the connection stays reusable.
     ///
     /// It also returns `false` once the peer's end of stream (its FIN, or on
-    /// TLS its close_notify) has been read. With
+    /// TLS its close_notify) has arrived. With
     /// [`ConfigBuilder::keep_open_after_peer_fin`](crate::ConfigBuilder::keep_open_after_peer_fin)
     /// on, such a half-open connection is not closed and can still send (on
     /// mio, with the flag off, so can one after a FIN that no TLS
-    /// close_notify preceded): a `false` here then means "nothing more to
-    /// read", not "closed".
+    /// close_notify preceded): a `false` here then means that nothing more
+    /// will arrive, not "closed". Bytes already received may still be unread.
     pub fn is_alive(&self) -> bool {
         with_state(|driver, _| {
             driver

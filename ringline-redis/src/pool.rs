@@ -182,15 +182,19 @@ impl Pool {
     }
 
     /// Re-check the health of a slot that was lent to a streaming
-    /// [`get_stream`](Pool::get_stream) and evict it if the stream poisoned it.
+    /// [`get_stream`](Pool::get_stream) and evict it if it can no longer be
+    /// read: the stream poisoned it, or the server has closed it.
     ///
     /// A [`ValueStream`] dropped mid-value calls `close()` on its connection
     /// (poison), which flips the slot's `recv_mode` to `Closed` synchronously —
     /// so [`ConnCtx::is_alive`](ringline::ConnCtx::is_alive) reports it dead on
     /// the very next turn, before the Close CQE has even bumped the generation.
-    /// A cleanly drained stream (`collect`/`discard`/`next_segment`-to-end, or a
-    /// nil reply) restores the default read path and leaves the connection
-    /// alive.
+    /// The server's end of stream also makes `is_alive()` false; with
+    /// [`keep_open_after_peer_fin`](ringline::ConfigBuilder::keep_open_after_peer_fin)
+    /// on, that leaves the connection open until a task closes it, so the
+    /// eviction closes it. A cleanly drained stream
+    /// (`collect`/`discard`/`next_segment`-to-end, or a nil reply) restores the
+    /// default read path and leaves the connection alive.
     ///
     /// Called at the top of every checkout path so a poisoned connection is
     /// marked [`Disconnected`](Slot::Disconnected) — forcing a reconnect on its
@@ -207,10 +211,17 @@ impl Pool {
         if let Slot::Connected(conn) = &self.slots[idx]
             && !conn.is_alive()
         {
-            // Poisoned by an undrained-stream drop — evict so the next checkout
-            // reconnects rather than reusing a closed/desynced connection. The
-            // stream's own `close()` already tore the connection down; do not
-            // close again here.
+            // Poisoned by an undrained-stream drop, or ended by the server —
+            // evict so the next checkout reconnects rather than reusing a
+            // closed/desynced connection. Close it first: with
+            // `keep_open_after_peer_fin` on, the server's end of stream leaves
+            // it open, and nothing else would close it. On a connection that
+            // is already closing (the poisoning stream's own `close()`, or a
+            // close at the FIN with the flag off) a second `close()` starts
+            // no second close, and once the runtime has reused the slot the
+            // stale handle's generation no longer matches, so it cannot
+            // close another connection.
+            conn.close();
             self.slots[idx] = Slot::Disconnected;
         }
     }

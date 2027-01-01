@@ -32,19 +32,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   connection's I/O such as a proxy's backend), and the sends reach the
   peer in order. An accepted connection closes when its task returns or
   a task calls `close()`. After the peer's end, a connection from
-  `connect` closes on io_uring once no live task owns it; on mio it stays
-  open until a task closes it or a send on it fails. Either kind also
+  `connect` closes on io_uring once the task that owns it has ended, even
+  if another task has taken that task's id since; on mio it stays open
+  until a task closes it or a send on it fails. Either kind also
   closes on a failed send (a peer that closed fully answers the first
   send with a reset, and the next send fails and closes) and on a TLS
   error. A FIN during a TLS handshake still closes, as with the flag off.
   On io_uring a reset or read error that arrives before the peer's end
-  closes at once and drops the task; on mio it only ends the read half.
+  closes at once and drops the task, including a reset between a TLS
+  close_notify and the FIN; on mio it only ends the read half.
   After the peer's FIN, on both backends, a reset is noticed only by the
   next send. A half-open connection whose task is idle does not spin the
   worker. **A task that never returns after the
   peer's end keeps its connection and slot open**, and so does an
   outbound connection a long-lived task keeps (a pool's) after the server
-  closes it, until it is used or closed. With the flag off
+  closes it, until a task closes it or a send on it fails. Reading the
+  end does not free it, and the first send after the server has closed
+  usually succeeds; the next one fails and closes it. With the flag off
   nothing changes. It fixes, when on, the reply still lost on io_uring
   after #1207 (a send made in a poll something other than the connection
   woke), a reply after a `forward_to` started once the peer's FIN had
@@ -78,6 +82,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   its `"0.2"` requirement, as on main.
 
 ### Fixed
+
+- `ringline-redis`: `Pool` closes a connection it evicts after a
+  `get_stream` because `is_alive()` is false. With
+  `keep_open_after_peer_fin` on, a connection the server had closed was
+  evicted but left open, holding its slot until the task that held the
+  pool ended.
 
 - io_uring: with `tick_timeout_us(0)`, `request_shutdown()` from a task on
   an otherwise idle worker ends that worker. The request only set a
