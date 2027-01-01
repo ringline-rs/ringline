@@ -1790,6 +1790,7 @@ impl Driver {
             self.sealed_bytes -= sealed.bytes.len();
         }
         state.aborted = false;
+        state.app_closed = false;
         state.disconnect = Disconnect::None;
         state.waiting_send = None;
         state.send_poll = SendPoll::None;

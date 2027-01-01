@@ -47,8 +47,8 @@ impl ConnCtx {
     /// A forward from this connection to the sink connection that sends from
     /// this connection's accumulator. Refuses, resolving on the first poll: a
     /// forward already running from this connection (`EBUSY`), a stale source
-    /// or sink, or a sink whose write half is shut down (`EPIPE`), and a TLS
-    /// sink (`EPROTOTYPE`).
+    /// or sink, a sink the application closed, or a sink whose write half is
+    /// shut down (`EPIPE`), and a TLS sink (`EPROTOTYPE`).
     pub(crate) fn forward_to<'a>(
         &self,
         sink_index: u32,
@@ -65,7 +65,11 @@ impl ConnCtx {
                 .is_some_and(|c| c.direct_forwarding)
             {
                 Some(errno(libc::EBUSY))
-            } else if driver.connections.generation(sink_index) != sink_generation {
+            } else if driver.connections.generation(sink_index) != sink_generation
+                || driver.send_queues[sink_index as usize].app_closed
+            {
+                // A stale sink, or one the application closed
+                // (`ConnSendState::app_closed`).
                 Some(errno(libc::EPIPE))
             } else if let Some(e) = driver.connections.get(sink_index).and_then(|c| {
                 driver.send_queues[sink_index as usize]
@@ -418,7 +422,11 @@ impl DirectForward {
                     Some(c) if c.generation == generation => {}
                     _ => return DirectStep::Done(executor.take_recv_error(source, generation)),
                 }
-                if driver.connections.generation(self.sink_index) != self.sink_generation {
+                // A sink gone, or closed by the application since the forward
+                // started (`ConnSendState::app_closed`), takes nothing more.
+                if driver.connections.generation(self.sink_index) != self.sink_generation
+                    || driver.send_queues[self.sink_index as usize].app_closed
+                {
                     return DirectStep::Fail(io::Error::from_raw_os_error(libc::EPIPE));
                 }
                 // A sink whose write half shut (a failed send or receive, or

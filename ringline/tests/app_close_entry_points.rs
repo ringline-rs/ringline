@@ -1,5 +1,6 @@
 //! Every send entry point refuses a send made after the application's
-//! `close()`, with `NotConnected`, and the peer receives none of them
+//! `close()`, with `NotConnected`, a `forward_to_conn` into the closed
+//! connection fails with `EPIPE`, and the peer receives none of them
 //! (RINGLINE-223).
 //!
 //! The client opens two connections. The server keeps the first one's
@@ -65,7 +66,7 @@ impl AsyncEventHandler for Closer {
             let Some(mut sink) = SINK.with(|s| s.borrow_mut().take()) else {
                 // The first connection: send what must arrive, and keep the
                 // send half for the second connection's task.
-                let _ = tx.send(BEFORE).expect("the send before the close");
+                drop(tx.send(BEFORE).expect("the send before the close"));
                 SINK.with(|s| *s.borrow_mut() = Some(tx));
                 // Keep the receive half alive: dropping both halves would
                 // close the connection.
@@ -243,13 +244,18 @@ fn case(tls: bool) {
     let accepted: Vec<_> = results
         .iter()
         .filter(|(name, r)| {
-            // A forward into a TLS connection is refused whatever its state.
-            !r.starts_with("NotConnected") && !(tls && name.starts_with("forward_to_conn"))
+            if name.starts_with("forward_to_conn") {
+                // A forward into a TLS connection is refused with
+                // `EPROTOTYPE` whatever its state.
+                !(r.starts_with("BrokenPipe") || tls)
+            } else {
+                !r.starts_with("NotConnected")
+            }
         })
         .collect();
     assert!(
         accepted.is_empty(),
-        "entry points not refused with NotConnected after close(): {accepted:?}"
+        "entry points not refused after close(): {accepted:?}"
     );
     assert_eq!(results.len(), 8, "every entry point ran: {results:?}");
     assert_eq!(

@@ -36,8 +36,12 @@ impl ConnCtx {
         let generation = self.generation;
         let armed = try_with_state(|driver, executor| {
             let src = source as usize;
+            // A stale source or sink, or a sink the application closed
+            // (`ConnSendState::app_closed`; `forward_refusal` stops a
+            // forward into a sink whose close comes later).
             if driver.connections.generation(source) != generation
                 || driver.connections.generation(sink_index) != sink_generation
+                || driver.send_queues[sink_index as usize].app_closed
             {
                 return Err(io::Error::from_raw_os_error(libc::EPIPE));
             }

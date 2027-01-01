@@ -1556,6 +1556,10 @@ impl ConnCtx {
             io::ErrorKind::NotConnected,
             "connection is closing",
         );
+        // From here every send the application starts on the connection is
+        // refused (`ConnSendState::app_closed`), so the queue drains and the
+        // close takes effect however another task keeps sending.
+        driver.send_queues[self.conn_index as usize].app_closed = true;
         driver.close_graceful(self.conn_index);
         driver.sync_sealed_output(executor);
         // A `writable` future fails once the close is requested; wake it,
@@ -2788,7 +2792,14 @@ impl Connection {
 
     // ── lifecycle and identity ──────────────────────────────────────────
 
-    /// See [`SendHalf::close`].
+    /// Close this connection: see [`SendHalf::close`].
+    ///
+    /// Every send accepted before the close reaches the peer, in order,
+    /// ahead of the end. Every send started after it, on this connection or
+    /// on a [`SendHalf`] split from it and shared with another task, is
+    /// refused with `NotConnected`, and a
+    /// [`forward_to_conn`](RecvHalf::forward_to_conn) into it fails with
+    /// `EPIPE`, so a task that keeps sending cannot hold the close open.
     pub fn close(&mut self) {
         self.tx.close();
     }
@@ -3485,9 +3496,22 @@ impl SendHalf {
     /// pending, for example after a read error, this sends no alert. No alert
     /// follows a write shutdown (`shutdown_write`).
     ///
-    /// A TLS send made after the alert is queued returns `NotConnected`,
-    /// because it would follow the alert. `close()` queues the alert, so every
-    /// TLS send after `close()` is refused.
+    /// Every send accepted before the close reaches the peer, in order,
+    /// ahead of the end (on TLS, ahead of the close_notify): sends queued or
+    /// in flight, awaited or not, from this task or another. Every send
+    /// started after it, on this handle or any other for the connection
+    /// (a `SendHalf` shared with another task included), is refused with
+    /// `NotConnected`: [`send`](Self::send), [`send_parts`](Self::send_parts)
+    /// (`build`, `submit_batch`, `submit_batch_admitted`),
+    /// [`send_admitted`](Self::send_admitted),
+    /// [`send_backpressured`](Self::send_backpressured) and
+    /// [`forward_recv_buf`](Self::forward_recv_buf). A
+    /// [`RecvHalf::forward_to_conn`] into the connection started after the
+    /// close fails with `EPIPE`, and one running at the close fails with
+    /// `EPIPE` before it sends its next chunk. An awaited
+    /// send accepted before the close resolves with its own result. So a
+    /// task that keeps sending cannot hold the close open: it takes effect
+    /// once what was accepted before it has drained.
     ///
     /// The connection's task is dropped when the close completes, once the
     /// queued sends (and, on TLS, the close_notify) have drained: on mio in
