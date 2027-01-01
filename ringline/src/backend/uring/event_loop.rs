@@ -1451,7 +1451,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                             .and_then(|t| t.get_mut(conn_index))
                             .is_some_and(|tc| tc.peer_sent_close_notify);
                         if peer_closed && !self.end_read_half_at_peer_end(conn_index) {
-                            self.driver.close_connection(conn_index);
+                            self.driver.close_connection_for_peer_end(conn_index);
                         }
                     }
                     crate::tls::TlsRecvResult::Ok => {
@@ -1491,9 +1491,12 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                         // With the flag on, an established connection's
                         // close_notify ends the read half; the FIN that
                         // follows it lands in the result-0 branch above.
+                        // A `forward_to` in progress is not stopped: it
+                        // carries what the peer sent before its close_notify,
+                        // and the Close waits for it (RINGLINE-212).
                         if !self.end_read_half_at_peer_end(conn_index) {
                             self.executor.wake_recv(conn_index);
-                            self.driver.close_connection(conn_index);
+                            self.driver.close_connection_for_peer_end(conn_index);
                         }
                     }
                 }

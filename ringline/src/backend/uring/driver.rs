@@ -1191,6 +1191,22 @@ impl Driver {
     }
 
     pub(crate) fn close_connection(&mut self, conn_index: u32) {
+        self.close_connection_inner(conn_index, true);
+    }
+
+    /// `close_connection` for the close a TLS peer's close_notify requests
+    /// (flag off): a `forward_to` in progress is not stopped, and the result
+    /// of its completed write (`forward_done`) is kept. The forward carries
+    /// the plaintext the peer sent before its close_notify; its writes run to
+    /// their end, are counted and wake the task, which may still reply, and
+    /// the Close waits for them, as for a forward started behind the peer's
+    /// FIN (RINGLINE-212). Stopping it lost the count of the write in flight,
+    /// so the next write went to the offset already written.
+    pub(crate) fn close_connection_for_peer_end(&mut self, conn_index: u32) {
+        self.close_connection_inner(conn_index, false);
+    }
+
+    fn close_connection_inner(&mut self, conn_index: u32, stop_forward: bool) {
         if let Some(conn) = self.connections.get_mut(conn_index) {
             // Already closing — avoid a double Close SQE. `RecvMode::Closed`
             // alone does not mean that: `cancel()` sets it without starting
@@ -1259,11 +1275,15 @@ impl Driver {
         // forward. `try_finalize_close` will not submit the `Close` SQE — and so the
         // slot is not reused and the captured generation stays valid — while
         // `forward_write[conn]` is still `Some`.
-        if self.forward_write[conn_index as usize].is_some() {
-            self.stop_forward_for_close(conn_index);
-        } else {
-            // No forward write in flight — safe to clear a stale completed result.
-            self.forward_done[conn_index as usize] = None;
+        // The peer's close_notify (`close_connection_for_peer_end`) does
+        // neither: the forward runs on and takes its own result.
+        if stop_forward {
+            if self.forward_write[conn_index as usize].is_some() {
+                self.stop_forward_for_close(conn_index);
+            } else {
+                // No forward write in flight — safe to clear a stale completed result.
+                self.forward_done[conn_index as usize] = None;
+            }
         }
         // Clear the Mode A forward flags for slot reuse. Any held bids were
         // already drained above (segment_hold / segment_pinned / forward_write);
