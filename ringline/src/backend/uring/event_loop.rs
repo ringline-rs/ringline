@@ -3367,15 +3367,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
         }
 
-        if result >= 0 {
+        // 0 is the whole length only of a send with no bytes; for one with
+        // bytes left it is an error, as in `handle_send`: bytes of this send
+        // never reached the peer, so the sends behind it must not either.
+        let done = result > 0 || (result == 0 && total_len == 0);
+        if done {
             metrics::BYTES.add(metrics::bytes::SENT, total_len as u64);
             self.driver.submit_next_queued(conn_index);
         } else {
             self.end_after_send_error(conn_index);
         }
 
-        let io_result = if result >= 0 {
+        let io_result = if done {
             Ok(total_len)
+        } else if result == 0 {
+            Err(io::Error::from(io::ErrorKind::WriteZero))
         } else {
             Err(io::Error::from_raw_os_error(-result))
         };
@@ -9512,21 +9518,33 @@ mod tests {
     }
 
     /// 0 for a send that still has bytes left is an error (`WriteZero`), not
-    /// a completion: the plain and the coalesced arm each end the
+    /// a completion: the plain, the coalesced and the zero-copy arm each end the
     /// connection, refuse later sends, release the send queued behind and
     /// wake the sender with the error.
     #[test]
     fn a_zero_result_for_a_send_with_bytes_left_ends_the_connection() {
-        for case in ["Send", "SendMsgCoalesced"] {
+        for case in ["Send", "SendMsgCoalesced", "SendMsgZc"] {
             let mut el = make_test_loop();
             let ci = accept_connection(&mut el);
             let g = el.driver.connections.generation(ci);
             let ud = if case == "Send" {
                 let (slot, _, _) = el.driver.send_copy_pool.copy_in(b"hello").unwrap();
                 UserData::encode(OpTag::Send, ci, UserData::send_payload(slot, g))
-            } else {
+            } else if case == "SendMsgCoalesced" {
                 let idx = alloc_coalesced_entry(&mut el, ci);
                 UserData::encode(OpTag::SendMsgCoalesced, ci, idx as u32)
+            } else {
+                let iovecs = [libc::iovec {
+                    iov_base: std::ptr::null_mut(),
+                    iov_len: 100,
+                }];
+                let guards = [const { None }; crate::buffer::send_slab::MAX_GUARDS];
+                let (idx, _) = el
+                    .driver
+                    .send_slab
+                    .allocate(ci, g, &iovecs, u16::MAX, guards, 0, 100)
+                    .unwrap();
+                UserData::encode(OpTag::SendMsgZc, ci, idx as u32)
             };
             let queued = built_copy_send(&mut el, ci, b"behind");
             let queued_slot = queued.pool_slot;
