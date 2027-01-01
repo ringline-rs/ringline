@@ -5,13 +5,16 @@
 //! an idle connection the future used to hang; with another awaited send in
 //! flight it resolved with that send's result, and the other send's own
 //! future then hung. Each case is run idle and with another send in flight,
-//! on a plaintext and a TLS connection.
+//! on a plaintext and a TLS connection. The other send is also a chain, and
+//! one that another task is parked on.
 #![allow(clippy::manual_async_fn)]
 
+use std::cell::Cell;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,8 +25,17 @@ static KIND: AtomicU8 = AtomicU8::new(SEND);
 const SEND: u8 = 0;
 #[cfg(has_io_uring)]
 const CHAIN: u8 = 1;
-/// Whether another awaited send is in flight when the empty one is awaited.
-static OTHER: AtomicBool = AtomicBool::new(false);
+/// The awaited send in flight when the empty one is made: `NONE`, `PLAIN`,
+/// `PARKED` or `CHAINED`.
+static OTHER: AtomicU8 = AtomicU8::new(NONE);
+const NONE: u8 = 0;
+/// A `send`, awaited by the same task after the empty one.
+const PLAIN: u8 = 1;
+/// A `send` its task is parked on while another task awaits the empty one.
+const PARKED: u8 = 2;
+/// A `send_chain` of two copies, awaited by the same task after the empty one.
+#[cfg(has_io_uring)]
+const CHAINED: u8 = 3;
 /// The length of the other send.
 const OTHER_LEN: usize = 4096;
 
@@ -41,22 +53,49 @@ async fn settle(f: ringline::SendFuture) -> Outcome {
     }
 }
 
+fn empty_send(conn: &ConnCtx) -> ringline::SendFuture {
+    match KIND.load(Ordering::SeqCst) {
+        SEND => conn.send(b"").expect("empty send"),
+        #[cfg(has_io_uring)]
+        CHAIN => conn.send_chain(|c| c.finish()).expect("empty chain"),
+        _ => unreachable!(),
+    }
+}
+
 struct Handler;
 
 impl AsyncEventHandler for Handler {
     fn on_accept(&self, conn: ConnCtx) -> impl Future<Output = ()> + 'static {
         async move {
             conn.with_data(|d| ParseResult::Consumed(d.len())).await;
-            let other = OTHER
-                .load(Ordering::SeqCst)
-                .then(|| conn.send(&[b'a'; OTHER_LEN]).expect("other send"));
-            let empty = match KIND.load(Ordering::SeqCst) {
-                SEND => conn.send(b"").expect("empty send"),
+            let other = match OTHER.load(Ordering::SeqCst) {
+                NONE => None,
+                PLAIN => Some(conn.send(&[b'a'; OTHER_LEN]).expect("other send")),
+                PARKED => {
+                    let other = conn.send(&[b'a'; OTHER_LEN]).expect("other send");
+                    // The spawned task is polled after this one parks, in the
+                    // same pass, so before the other send completes.
+                    let empty = Rc::new(Cell::new(None));
+                    let slot = empty.clone();
+                    ringline::spawn(async move {
+                        slot.set(settle(empty_send(&conn)).await);
+                    })
+                    .expect("spawn");
+                    let other = settle(other).await;
+                    *RESULTS.lock().unwrap() = Some((empty.get(), Some(other)));
+                    return;
+                }
                 #[cfg(has_io_uring)]
-                CHAIN => conn.send_chain(|c| c.finish()).expect("empty chain"),
+                CHAINED => Some(
+                    conn.send_chain(|c| {
+                        let half = [b'a'; OTHER_LEN / 2];
+                        c.copy(&half).copy(&half).finish()
+                    })
+                    .expect("other chain"),
+                ),
                 _ => unreachable!(),
             };
-            let empty = settle(empty).await;
+            let empty = settle(empty_send(&conn)).await;
             let other = match other {
                 Some(f) => Some(settle(f).await),
                 None => None,
@@ -86,7 +125,7 @@ fn server_tls() -> (ringline::TlsConfig, Arc<rustls::ClientConfig>) {
     (ringline::TlsConfig::new(Arc::new(server)), Arc::new(client))
 }
 
-fn run(kind: u8, other: bool, tls: bool) -> (Outcome, Option<Outcome>) {
+fn run(kind: u8, other: u8, tls: bool) -> (Outcome, Option<Outcome>) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     KIND.store(kind, Ordering::SeqCst);
     OTHER.store(other, Ordering::SeqCst);
@@ -148,10 +187,10 @@ fn run(kind: u8, other: bool, tls: bool) -> (Outcome, Option<Outcome>) {
     results
 }
 
-fn check(kind: u8, other: bool, tls: bool) {
+fn check(kind: u8, other: u8, tls: bool) {
     let (empty, other_result) = run(kind, other, tls);
     assert_eq!(empty, Some(Ok(0)), "the empty send's result");
-    if other {
+    if other != NONE {
         let other_result = other_result.expect("the other send was awaited");
         match other_result {
             // Under TLS the count is not the plaintext length on 0.6.x; it
@@ -165,44 +204,66 @@ fn check(kind: u8, other: bool, tls: bool) {
 
 #[test]
 fn empty_send_idle_plaintext() {
-    check(SEND, false, false);
+    check(SEND, NONE, false);
 }
 
 #[test]
 fn empty_send_behind_another_plaintext() {
-    check(SEND, true, false);
+    check(SEND, PLAIN, false);
 }
 
 #[test]
 fn empty_send_idle_tls() {
-    check(SEND, false, true);
+    check(SEND, NONE, true);
 }
 
 #[test]
 fn empty_send_behind_another_tls() {
-    check(SEND, true, true);
+    check(SEND, PLAIN, true);
 }
 
 #[cfg(has_io_uring)]
 #[test]
 fn empty_chain_idle_plaintext() {
-    check(CHAIN, false, false);
+    check(CHAIN, NONE, false);
 }
 
 #[cfg(has_io_uring)]
 #[test]
 fn empty_chain_behind_another_plaintext() {
-    check(CHAIN, true, false);
+    check(CHAIN, PLAIN, false);
 }
 
 #[cfg(has_io_uring)]
 #[test]
 fn empty_chain_idle_tls() {
-    check(CHAIN, false, true);
+    check(CHAIN, NONE, true);
 }
 
 #[cfg(has_io_uring)]
 #[test]
 fn empty_chain_behind_another_tls() {
-    check(CHAIN, true, true);
+    check(CHAIN, PLAIN, true);
+}
+
+#[test]
+fn empty_send_while_a_task_is_parked_on_another_plaintext() {
+    check(SEND, PARKED, false);
+}
+
+#[test]
+fn empty_send_while_a_task_is_parked_on_another_tls() {
+    check(SEND, PARKED, true);
+}
+
+#[cfg(has_io_uring)]
+#[test]
+fn empty_chain_while_a_task_is_parked_on_another() {
+    check(CHAIN, PARKED, false);
+}
+
+#[cfg(has_io_uring)]
+#[test]
+fn empty_chain_behind_a_chain() {
+    check(CHAIN, CHAINED, false);
 }

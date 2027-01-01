@@ -2161,8 +2161,8 @@ impl<'a> DriverCtx<'a> {
                 "connection closing",
             ));
         }
-        // No bytes: nothing to write, so queue nothing (an empty entry would
-        // take the completion of an awaited send).
+        // No bytes: nothing to write, and an empty entry would be discarded
+        // without a completion, so queue nothing.
         if data.is_empty() {
             return Ok(());
         }
