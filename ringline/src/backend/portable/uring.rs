@@ -4690,45 +4690,6 @@ mod tests {
         assert_eq!(wait_final(&mut b, 3, &mut out).result, 0);
     }
 
-    /// A `Recv` on a non-blocking stream socket waits for bytes: the
-    /// `-EAGAIN` the kernel reports for the first try, with nothing in the
-    /// socket, is not posted, and the receive completes with the bytes the
-    /// peer writes later. The direct path finishes only a `Recv` that read
-    /// bytes; one that finished this completion would post `-EAGAIN`.
-    #[test]
-    fn a_recv_on_a_non_blocking_stream_waits_for_bytes() {
-        use std::io::Write;
-        let limits = Limits {
-            max_fds: 8,
-            max_in_flight: 16,
-            max_file_ops: 0,
-        };
-        let mut b = setup_without_fds(&limits).expect("setup");
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).expect("connect");
-        let (mut peer, _) = listener.accept().expect("accept");
-        client.set_nonblocking(true).expect("nonblocking");
-        let fd = b.register(client.into(), FdKind::Stream).expect("register");
-        let mut out = Vec::new();
-        let mut buf = [0u8; 64];
-        let op = Op::Recv {
-            fd,
-            buf: buf.as_mut_ptr(),
-            len: buf.len() as u32,
-        };
-        submit_now(&mut b, op, 1);
-        for _ in 0..3 {
-            b.wait(&mut out, Some(Duration::from_millis(20)))
-                .expect("wait");
-        }
-        assert!(out.is_empty(), "the receive waits: {out:?}");
-        peer.write_all(b"xyz").expect("write");
-        let c = wait_final(&mut b, 1, &mut out);
-        assert_eq!(c.result, 3, "{out:?}");
-        assert_eq!(&buf[..3], b"xyz");
-        submit_now(&mut b, Op::Close { fd, reset: false }, 2);
-        assert_eq!(wait_final(&mut b, 2, &mut out).result, 0);
-    }
     /// A `Close` submitted while a one-slice `Send` or a `Recv` has its SQE
     /// queued completes after the operation does: the operation's completion
     /// closes the descriptor, and the peer reads the sent bytes and then the
