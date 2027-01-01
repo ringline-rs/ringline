@@ -1404,8 +1404,8 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
                 "stale connection",
             ));
         }
-        // As the io_uring `send`. Of the two flags `closing_refusal` reads,
-        // mio sets only `aborted`.
+        // As the io_uring `send`. Of the three flags `closing_refusal`
+        // reads, mio sets `aborted` and `app_closed`.
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {
             return Err(e);
         }
@@ -1571,9 +1571,9 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
                 "stale connection",
             ));
         }
-        // Same refusal, kind and message as the io_uring `send`. On mio only
-        // `abort` sets a flag it reads: `close_submitted` is set by the
-        // io_uring close path alone (a mio close defers teardown until the
+        // Same refusal, kind and message as the io_uring `send`. On mio
+        // `abort` and the application's `close` set the flags it reads:
+        // `close_submitted` is set by the io_uring close path alone (a mio close defers teardown until the
         // connection's sends complete, and `finish_close` fails whatever is
         // still queued).
         if let Some(e) = self.core.send_queues[conn.index as usize].closing_refusal() {

@@ -324,8 +324,9 @@ interleave records.
 On a close the application requests (`Connection::close()`, a normal last-half
 drop, or a handler return), the runtime queues `close_notify` behind the
 connection's queued sends and closes the socket once they drain, with no
-deadline. On both backends a TLS send made after the alert is queued is
-refused with `NotConnected`, and no alert follows a write shutdown.
+deadline. On both backends a send made after the application's `close()`, and
+a TLS send made after the alert is queued, is refused with `NotConnected`, and
+no alert follows a write shutdown.
 
 A close the runtime makes after a receive error, a reset, a failed send, an
 abort, or a panicking handler sends no alert, and neither does the close of an

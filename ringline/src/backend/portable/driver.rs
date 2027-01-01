@@ -3761,6 +3761,7 @@ impl Driver {
         let idx = conn_index as usize;
 
         let aborted = std::mem::take(&mut self.send_queues[idx].aborted);
+        self.send_queues[idx].app_closed = false;
         self.abort_drains[idx] = None;
         // When a close_notify was queued (graceful close or fatal encrypt
         // close), dropping unwritten bytes at the deadline closes with a FIN

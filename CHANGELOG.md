@@ -2579,6 +2579,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `close()` (`SendHalf::close`, `Connection::close`) took effect only once
+  every other task stopped sending on the connection, on io_uring, mio and
+  the `ringline_uring_backend` build. A task holding a `SendHalf` shared
+  through `Rc<RefCell<_>>` and looping on awaited sends was never refused:
+  each send's completion woke it, and its next send was queued before the
+  queue drained, so the peer saw the end only when the writer stopped (3.7 to
+  3.9 s after the close, at the writer's own 4 s limit, in the new test). TLS
+  connections already refused such sends behind the close_notify. Every send
+  the application starts after `close()` is now refused with `NotConnected`:
+  `send`, `send_parts` (`build`, `submit_batch`, `submit_batch_admitted`),
+  `send_admitted`, `send_backpressured` and `forward_recv_buf` (once the
+  connection has been released, the three that wait for pool capacity fail
+  with `ConnectionAborted`, as before). That includes a send after a `close()`
+  made between the pieces of a split bounded send, which failed with
+  `BrokenPipe`. A `forward_to_conn` into the closed connection fails with
+  `EPIPE` (on io_uring it was accepted on plaintext). Sends accepted before
+  the close are still written to the socket, in order, ahead of the end. Sends the runtime makes itself (a TLS
+  close_notify or KeyUpdate reply, a partial-send resubmit, a parked retry)
+  are not refused. A connection task that returns, and a dropped last handle,
+  are unchanged (RINGLINE-223).
+
 - io_uring, `AcceptMode::Merged` (`unstable-accept`): a connection whose
   handshake was still in progress when a worker stopped, failed or on its own
   `request_shutdown()` while the runtime ran on, and that finished after the

@@ -202,6 +202,18 @@ pub(crate) struct ConnSendState {
     /// sends are submitted and no close_notify is queued. Cleared by `reset_send_state`
     /// at slot reactivation (io_uring) and by `finish_close` (mio).
     pub aborted: bool,
+    /// The application closed the current occupant (`SendHalf::close` or
+    /// `Connection::close`). Every send started afterwards is refused with
+    /// `NotConnected` ([`closing_refusal`](Self::closing_refusal)), and a
+    /// forward into the connection fails with `EPIPE`; what was queued
+    /// before the close still goes out ahead of the end. Without it, a task
+    /// that loops on awaited sends kept the close waiting for as long as it
+    /// went on: each completion woke it, and its next send was queued
+    /// before the queue drained (RINGLINE-223). Sends the runtime makes
+    /// itself (a TLS close_notify or KeyUpdate reply, a resubmit, a parked
+    /// retry) do not pass this check. Cleared by `reset_send_state` at slot
+    /// reactivation (io_uring) and by `finish_close` (mio).
+    pub app_closed: bool,
     /// The split bounded send between pieces on this slot (`Admission`,
     /// RINGLINE-72), or `None`. While it names the current occupant's
     /// generation, a non-waiting send is refused
@@ -213,8 +225,10 @@ pub(crate) struct ConnSendState {
     /// write half ([`truncate_split_open`](Self::truncate_split_open)), or
     /// `None`. While it names the current occupant's generation, the `EPIPE`
     /// every later send gets names its byte counts
-    /// ([`write_shutdown_refusal`](Self::write_shutdown_refusal)). An
-    /// explicit `shutdown_write` or `abort` does not set it.
+    /// ([`write_shutdown_refusal`](Self::write_shutdown_refusal)), unless
+    /// [`closing_refusal`](Self::closing_refusal) refuses the send first, as
+    /// after an explicit `close`. An explicit `shutdown_write` or `abort`
+    /// does not set it.
     pub split_truncated: Option<SplitProgress>,
     /// The state of the disconnect `abort` submits on a TCP connection.
     /// io_uring only.
@@ -410,6 +424,7 @@ impl ConnSendState {
             #[cfg(any(has_io_uring, uring_engine_only))]
             sealed: None,
             aborted: false,
+            app_closed: false,
             split_open: None,
             split_truncated: None,
             #[cfg(has_io_uring)]
@@ -443,11 +458,12 @@ impl ConnSendState {
     /// The error a new send on this connection fails with, if it is refused:
     /// `ConnectionAborted` after `abort`, and `NotConnected` once the `Close`
     /// is committed (a new send SQE would race it, and a parked one would
-    /// never be re-driven).
+    /// never be re-driven) or the application has closed the connection
+    /// ([`app_closed`](Self::app_closed)).
     pub(crate) fn closing_refusal(&self) -> Option<io::Error> {
         if self.aborted {
             Some(aborted_error())
-        } else if self.close_submitted {
+        } else if self.close_submitted || self.app_closed {
             Some(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "connection closing",
