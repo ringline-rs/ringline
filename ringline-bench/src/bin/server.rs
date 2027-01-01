@@ -1221,6 +1221,7 @@ fn run_ringline(cfg: EchoCfg) {
         // workers within it; otherwise pin each worker to its own core (0..N).
         .pin_to_core(pin_to_core)
         .sq_entries(256)
+        .cq_entries(4096)
         .prefault_buffers(prefault_buffers)
         .defer_recv_arm(defer_recv_arm)
         // With --tls the slot must hold one whole TLS record (16413 bytes at

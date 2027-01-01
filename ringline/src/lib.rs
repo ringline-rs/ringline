@@ -776,3 +776,10 @@ pub use ringline_tls_config as tls_config;
 pub use ringline_tls_config::{CipherSuite, TlsVersion};
 /// TLS session info (protocol version, cipher suite, etc.).
 pub use tls::TlsInfo;
+
+/// Temporary mutation switch (not for commit).
+#[allow(dead_code)]
+pub(crate) fn r203_mut(n: u32) -> bool {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("R203_MUT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) == n
+}

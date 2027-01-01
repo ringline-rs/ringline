@@ -146,7 +146,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Report the panics caught in the `Drop` of removed futures.
     fn report_drop_panics(&mut self) {
         let panics = self.executor.take_drop_panics();
-        if panics.is_empty() {
+        if panics.is_empty() || crate::r203_mut(8) {
             return;
         }
         for payload in panics {
@@ -1030,14 +1030,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 uring_engine_only,
                 all(target_os = "hermit", feature = "ringkern-backend")
             ))]
-            self.driver.drain_region_control();
+            if !crate::r203_mut(5) { self.driver.drain_region_control(); }
             self.drain_pool_responses();
         }
 
         // Drain disk I/O responses. Only `MioBackend` starts a disk-I/O pool
         // (`disk_io_rx`); `UringBackend` and `RingkernBackend` complete file
         // operations on their rings.
-        if self.driver.disk_io_rx.is_some() {
+        if self.driver.disk_io_rx.is_some() && !crate::r203_mut(10) {
             self.drain_disk_io_responses();
         }
 
@@ -2813,7 +2813,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// polls nothing, and those tasks are polled by `drain_send_completions`
     /// if it delivers a settled send, otherwise in the next iteration.
     fn finalize_closes(&mut self) {
-        if self.driver.pending_closes.is_empty() {
+        if self.driver.pending_closes.is_empty() || crate::r203_mut(7) {
             return;
         }
         if !self.executor.ready_queue.is_empty() {

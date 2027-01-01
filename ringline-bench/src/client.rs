@@ -525,7 +525,8 @@ mod ringline_client {
             let mut builder = ConfigBuilder::new()
                 .workers(workers)
                 .pin_to_core(false)
-                .sq_entries(4096)
+                .sq_entries(1024)
+                .cq_entries(4096)
                 .max_connections(max_conns)
                 .send_pool(slots as u16, slot)
                 // One task per connection plus `on_start`'s; at the default

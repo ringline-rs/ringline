@@ -3065,7 +3065,7 @@ impl Driver {
     /// Arm a `Hangup` on every connection on `recv_idle` whose receive side
     /// is still idle. Called before the wait.
     pub(crate) fn arm_hangups(&mut self) {
-        if self.recv_idle.is_empty() {
+        if self.recv_idle.is_empty() || crate::r203_mut(6) {
             return;
         }
         let idle = std::mem::take(&mut self.recv_idle);
@@ -4080,7 +4080,7 @@ impl Driver {
     /// `sealed_gone`.
     #[cfg(uring_engine_only)]
     pub(crate) fn sync_sealed(&mut self, executor: &mut crate::runtime::Executor) {
-        if !self.sealed_gone.is_empty() {
+        if !self.sealed_gone.is_empty() && !crate::r203_mut(9) {
             for ticket in self.sealed_gone.drain(..) {
                 executor.remove_sealed_ticket(ticket);
             }

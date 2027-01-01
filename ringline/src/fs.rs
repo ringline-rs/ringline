@@ -881,7 +881,7 @@ impl Drop for OpenState {
             orphans
                 .borrow_mut()
                 .push((self.kind, self.key, self.file_index, self.generation));
-            crate::runtime::note_orphan_queued();
+            if !crate::r203_mut(4) { crate::runtime::note_orphan_queued(); }
         });
     }
 }
@@ -1411,7 +1411,7 @@ fn park_or_drop(key: crate::runtime::DiskIoKey, target: u64, buf: Box<dyn std::a
         let _ = ORPHANED_BUFFERS.try_with(|orphans| {
             if let Some(buf) = pending.take() {
                 orphans.borrow_mut().0.push((key, target, buf));
-                crate::runtime::note_orphan_queued();
+                if !crate::r203_mut(3) { crate::runtime::note_orphan_queued(); }
             }
         });
         if let Some(buf) = pending {
@@ -1638,7 +1638,7 @@ pub(crate) fn abandon_disk_io_key(key: crate::runtime::DiskIoKey) {
         None => {
             let _ = ORPHANED_KEYS.try_with(|orphans| {
                 orphans.borrow_mut().push(key);
-                crate::runtime::note_orphan_queued();
+                if !crate::r203_mut(2) { crate::runtime::note_orphan_queued(); }
             });
         }
     }

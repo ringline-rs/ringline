@@ -597,7 +597,7 @@ pub(crate) fn take_orphans_queued() -> bool {
 pub(crate) fn defer_release(orphan: Orphan) {
     let _ = ORPHANS.try_with(|orphans| {
         orphans.borrow_mut().push(orphan);
-        note_orphan_queued();
+        if !crate::r203_mut(1) { note_orphan_queued(); }
     });
 }
 
