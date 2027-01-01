@@ -100,24 +100,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `close_notify` that arrives while a `forward_to` is writing no longer
   stops it. The close it requested cancelled the write in flight, or
   dropped the result of one just completed; that write was not counted,
-  and the next one went to the offset already written. A file sink held a
-  corrupt or short prefix, or the reply after the forward was lost, and a
-  socket sink got more bytes than `forward_to` reported (14 of 30 runs
-  with a 2 MB body, a file sink). The forward now runs to its end and the
-  close waits for it, as for a forward started behind a FIN. With the
-  flag on, the `close_notify` ends only the read half, as before.
+  and the next one went to the offset already written. A file sink could
+  hold a corrupt or short prefix (18 of 30 runs with a 2 MB body),
+  `forward_to` did not return, and the reply was lost in every run. The
+  forward now runs to its end and the close waits for it, as for a forward
+  started behind a FIN, so a connection whose sink does not move keeps its
+  slot until the forward is dropped or `ConnCtx::close()` is called, where
+  the `close_notify` used to free it. With the flag on, the `close_notify` ends only the read half, as before.
   (RINGLINE-212)
 
   Which closes stop a `forward_to` in progress (its write in flight is
-  cancelled, and its future is not woken again): the application's
-  (`ConnCtx::close()`, `DriverCtx::close`, the connection task returning
-  or panicking), and the first close of a connection for any other reason
-  (a failed send, a TLS error, a read error or reset, an accumulator
-  overflow). Which do not: the close the peer's FIN requests, before the
-  forward starts or while it has bytes to write, and the close a TLS
-  `close_notify` requests. Neither does a close for an error that comes
-  after one of those, such as a failed send after the FIN: the connection
-  is already closing, and the forward started behind the FIN runs on.
+  cancelled and no more is written): `ConnCtx::close()`, the connection
+  task returning or panicking, and the first close of a connection for an
+  error (a failed send, a TLS error, a read error or reset, an accumulator
+  overflow). Which do not: the close the peer's FIN or a TLS
+  `close_notify` requests, and an error after that close has been
+  requested. A FIN that arrives while the forward has bytes to write
+  requests its close only when the forward ends, so a send that fails
+  before then still stops it. `DriverCtx::close` refuses later sends but
+  does not cancel the forward's write: a sink that does not take it keeps
+  the slot.
 
 - io_uring: after the application closes a connection (`ConnCtx::close()`,
   `DriverCtx::close`, the connection task returning or panicking), every
@@ -128,18 +130,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `ConnCtx::close()` it resolves `Ok(0)`, since that close has already
   given the held buffers back. A direct echo (`run_direct_echo`) echoes
   nothing more: it drops the bytes it receives and reports nothing. What
-  was queued before the close still goes out ahead of the end. With two or
-  more sends outstanding at the close (a `send_nowait` queued behind a
-  task's awaited send), each completion woke a task that loops on awaited
-  sends, whose next send was accepted before the queue drained, so the
+  was queued before the close still goes out first, unless this end closes
+  with unread input (the kernel can then reset the connection) or, on
+  io_uring, `DriverCtx::close` on TLS reaches `close_notify_timeout_ms`.
+  With two or more sends outstanding at the close (a `send_nowait` queued
+  behind a task's awaited send), each completion woke a task that loops on
+  awaited sends, whose next send was accepted before the queue drained, so the
   close never took effect and the peer kept receiving for as long as the
   writer went on (4 s in the test, with `keep_open_after_peer_fin` off
   and on). With one send outstanding the close was already committed
   (#1207). `forward_held` with bytes held now also refuses after a
   committed Close or a failed send, which it did not check for before.
-  mio already refused
-  such sends from the end of the event-loop pass that closed.
-  (RINGLINE-212)
+  mio already refused such sends from the end of the event-loop pass that
+  closed. (RINGLINE-212)
 
 - The rustdoc of `ConnCtx::close` promised a TLS `close_notify`. On
   io_uring that close sends none; `DriverCtx::close`, and both closes on

@@ -596,6 +596,13 @@ impl<'a> DriverCtx<'a> {
     /// after this callback returns, or from the completion of the last
     /// outstanding work.
     ///
+    /// If input the peer sent is still unread at the close, the kernel can
+    /// reset the connection, and the peer can lose part of what was sent.
+    ///
+    /// On TLS, what has not drained within `close_notify_timeout_ms` (default
+    /// 5 s) is dropped, and the peer then sees no close_notify. A `forward_to`
+    /// in progress is not cancelled.
+    ///
     /// Sends made after it, here or from any task's
     /// [`ConnCtx`](crate::ConnCtx) for the connection, are refused with
     /// `NotConnected`, as after [`ConnCtx::close`](crate::ConnCtx::close).
@@ -2239,6 +2246,9 @@ impl<'a> DriverCtx<'a> {
     /// close_notify. Sends made after it are refused with `NotConnected`
     /// from the end of the event-loop pass that made the close, as after
     /// [`ConnCtx::close`](crate::ConnCtx::close).
+    ///
+    /// If input the peer sent is still unread at the close, the kernel can
+    /// reset the connection, and the peer can lose part of what was sent.
     pub fn close(&mut self, conn: ConnToken) {
         if let Some(cs) = self.connections.get_mut(conn.index) {
             if cs.generation != conn.generation {

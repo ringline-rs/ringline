@@ -117,8 +117,7 @@ impl AsyncEventHandler for ForwardThenReply {
             } else {
                 let addr = SINK_ADDR.lock().unwrap().expect("sink address");
                 let s = TcpStream::connect(addr).expect("connect to sink");
-                // A small send buffer: writes are short, or do not fit and
-                // are retried on POLLOUT.
+                // A small send buffer, so the forward's writes are short.
                 set_buf(s.as_raw_fd(), libc::SO_SNDBUF, 4096);
                 s.set_nonblocking(true).unwrap();
                 Sink::Socket(s)

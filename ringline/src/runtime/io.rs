@@ -1121,17 +1121,14 @@ impl ConnCtx {
     ///
     /// # When the peer closes
     ///
-    /// On a plaintext connection, a FIN that arrives while the forward still
-    /// has received bytes to write does not close the connection until the
-    /// forward resolves or is dropped. Until then nothing more is received, so
-    /// a reset after the FIN is not noticed: put a timeout around a forward
-    /// whose sink can stall.
-    ///
-    /// The connection does close, without waiting for the forward, on a FIN
-    /// that arrives before this call and on a TLS peer's `close_notify`.
-    /// Received bytes that have not been forwarded can then be lost, and the
-    /// task ends with the connection. The same holds for a second forward
-    /// after one whose end closed the connection.
+    /// With `keep_open_after_peer_fin` off (the default), the peer's FIN, or on
+    /// TLS its close_notify, requests the close. The close waits for a forward
+    /// in progress, or for one started in the poll that end woke the task for,
+    /// until it resolves or is dropped, and a reply the task sends in the poll
+    /// in which it resolves still goes out. Until then the connection keeps its
+    /// slot, nothing more is received, and a reset is not noticed unless a send
+    /// fails: put a timeout around a forward whose sink can stall.
+    /// [`close`](Self::close) also stops it.
     ///
     /// With [`ConfigBuilder::keep_open_after_peer_fin`](crate::ConfigBuilder::keep_open_after_peer_fin)
     /// on, the peer's FIN or close_notify closes nothing, before or during a
@@ -2029,6 +2026,9 @@ impl ConnCtx {
     /// pass ends. The same holds once the connection's `on_accept` task
     /// returns or panics: sends from other tasks are refused from then on.
     ///
+    /// If input the peer sent is still unread at the close, the kernel can
+    /// reset the connection, and the peer can lose part of what was sent.
+    ///
     /// On TLS, mio sends a close_notify after what was queued. io_uring sends
     /// none here: the peer sees the TCP end without one (a rustls peer reads
     /// `UnexpectedEof` after the bytes sent before the close).
@@ -2036,11 +2036,12 @@ impl ConnCtx {
     /// backends.
     ///
     /// io_uring: a `forward_to` in progress stops. Its write in flight is
-    /// cancelled, no further write starts, and its future is not woken again:
-    /// the connection's task, if it waits on it, is dropped when the close
-    /// completes. The close gives the buffers held for `forward_held` back to
-    /// the ring, so a `forward_held` after it finds nothing held and resolves
-    /// `Ok(0)`.
+    /// cancelled and its rest is not written. If the connection's own task
+    /// waits on it, the task is dropped when the close completes; in another
+    /// task it then resolves with the count of the writes that had completed,
+    /// which can be less than the sink received. The close gives the buffers
+    /// held for `forward_held` back to the ring, so a `forward_held` after it
+    /// finds nothing held and resolves `Ok(0)`.
     ///
     /// Does nothing if the connection has already been released (its slot may
     /// now hold another connection). Called outside a task poll, such as from
