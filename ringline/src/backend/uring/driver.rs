@@ -1276,14 +1276,6 @@ pub(crate) struct Driver {
     /// polled, and a send it queues drains, before the Close is committed
     /// (#371).
     pub(crate) pending_finalize_closes: Vec<u32>,
-    /// Connections whose close `finalize_pending_closes` holds because a
-    /// bounded send the connection's task left waiting at its return is
-    /// still in the admission FIFO (`AsyncEventLoop::close_held_for_waiting_send`).
-    /// Checked at the end of every iteration, not on `pending_finalize_closes`,
-    /// which would keep the worker from blocking while the send waits. An
-    /// entry leaves once the send has left the FIFO (admitted, cancelled or
-    /// failed), and the close is then registered for the drain again.
-    pub(crate) closes_held_for_sends: Vec<u32>,
     /// Scratch buffers swapped with the corresponding `pending_*_retries`
     /// queue at drain time so the per-tick drain reuses a single allocation
     /// across ticks (the primary queue is left empty for in-iteration
@@ -1629,7 +1621,6 @@ impl Driver {
             capacity_released: false,
             track_room_waits: config.send_admission_order.lets_pass(),
             pending_finalize_closes: Vec::new(),
-            closes_held_for_sends: Vec::new(),
             resubmit_retry_scratch: Vec::new(),
             send_retry_scratch: Vec::new(),
             udp_sockets,

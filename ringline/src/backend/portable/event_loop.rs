@@ -2816,23 +2816,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.arm_deferred_recvs_before_wait(timeout)
     }
 
-    /// Whether the pending close of `conn_index` waits for a bounded send in
-    /// the admission FIFO: one left waiting when the connection's task
-    /// returned (`ConnSendState::task_returned`). An explicit `close()`,
-    /// `abort`, a panic, a shut write half or a queued close_notify fails
-    /// the waiting sends instead, so none is left to hold the close; worker
-    /// exit does not wait for them. `drain_pending_closes` runs every
-    /// iteration, so a send that leaves the FIFO by a cancel releases the
-    /// close in the iteration it was dropped in.
-    fn close_held_for_waiting_send(&self, conn_index: u32) -> bool {
-        let st = &self.driver.send_queues[conn_index as usize];
-        st.task_returned
-            && !st.aborted
-            && !self.driver.shutdown_local
-            && !self.driver.shutdown_flag.load(Ordering::Relaxed)
-            && self.executor.send_waiting_on(conn_index)
-    }
-
     /// Whether `pending_closes` holds a connection that `drain_pending_closes`
     /// can advance now (finalize, or place sealed output) without waiting for
     /// sends.
@@ -2852,8 +2835,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             let idx = conn_index as usize;
             let sq = &self.driver.send_queues[idx];
-            !(self.driver.close_waits_for_sends(idx)
-                || self.close_held_for_waiting_send(conn_index))
+            !self.driver.close_waits_for_sends(idx)
                 || sq.aborted
                 || sq.close_notify_deadline.is_some_and(|d| now >= d)
                 || !self.driver.has_stream(idx)
@@ -2885,11 +2867,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Executor cleanup runs first — the slot must not be released (and
     /// reusable) while a stale parked future, waiter flags, or a recv-sink
     /// raw pointer still reference it.
-    ///
-    /// A bounded send left waiting for send-pool capacity when the
-    /// connection's task returned holds the close as a queued send does
-    /// (`close_held_for_waiting_send`): it keeps its place and is sent
-    /// whole, all its pieces if it is split.
     fn drain_pending_closes(&mut self) {
         let mut i = 0;
         while i < self.driver.pending_closes.len() {
@@ -2912,8 +2889,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             let deadline_passed = self.driver.send_queues[idx]
                 .close_notify_deadline
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline);
-            let outstanding = self.driver.close_waits_for_sends(idx)
-                || self.close_held_for_waiting_send(conn_index);
+            let outstanding = self.driver.close_waits_for_sends(idx);
             let done = !outstanding || aborted || deadline_passed || !self.driver.has_stream(idx);
             if !done {
                 i += 1;
@@ -9107,6 +9083,36 @@ mod tests {
                 > dropped_before
         );
         el.driver.send_copy_pool.release_reservation(held);
+    }
+
+    /// A TLS connection whose task returns while the pool has no slot for
+    /// the close_notify the return seals is finalized behind a bare FIN, as
+    /// any close is: the alert's ticket in the admission FIFO does not hold
+    /// the close (RINGLINE-226, from the review of #1230).
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn tls_task_return_without_a_slot_for_the_close_notify_closes() {
+        let (mut el, ctx, _peer, held) = tls_conn_with_a_full_pool();
+        el.executor
+            .task_slab
+            .spawn(ctx.conn_index, Box::pin(std::future::ready(())));
+        el.executor.ready_queue.push_back(ctx.conn_index);
+        el.poll_ready_tasks();
+        assert!(
+            el.driver.sealed_waiting(ctx.conn_index),
+            "the alert had no slot"
+        );
+        for _ in 0..100 {
+            el.drain_pending_closes();
+        }
+        let pending = el.driver.pending_closes.len();
+        let bare_fins = el.driver.bare_fin_closes;
+        el.driver.send_copy_pool.release_reservation(held);
+        assert_eq!(
+            (pending, bare_fins),
+            (0, 1),
+            "the close waits for a slot for the close_notify"
+        );
     }
 
     /// When a closing TLS connection has no free send-pool slot at the close
