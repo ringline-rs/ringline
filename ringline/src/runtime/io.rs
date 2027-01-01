@@ -3507,8 +3507,7 @@ impl SendHalf {
     /// [`send_backpressured`](Self::send_backpressured) and
     /// [`forward_recv_buf`](Self::forward_recv_buf). A
     /// [`RecvHalf::forward_to_conn`] into the connection started after the
-    /// close fails with `EPIPE`, and one running at the close fails with
-    /// `EPIPE` before it sends its next chunk. An awaited
+    /// close fails with `EPIPE`. An awaited
     /// send accepted before the close resolves with its own result. So a
     /// task that keeps sending cannot hold the close open: it takes effect
     /// once what was accepted before it has drained.
