@@ -289,7 +289,8 @@ pub(super) fn encrypt_to_chunks_buffered(
     conn_index: u32,
     plaintext: &[u8],
     permit: &mut SlotReservation,
-) -> io::Result<Vec<PoolChunk>> {
+    out: &mut Vec<PoolChunk>,
+) -> io::Result<()> {
     let tls_conn = tls_table.get_mut(conn_index).ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotConnected, "no TLS state for connection")
     })?;
@@ -328,10 +329,10 @@ pub(super) fn encrypt_to_chunks_buffered(
     }
 
     let filled = writer.into_filled();
-    let mut chunks = Vec::with_capacity(filled.len());
+    out.reserve(filled.len());
     for (slot, len) in filled {
         let (ptr, _) = send_copy_pool.current_ptr_remaining(slot);
-        chunks.push(PoolChunk { slot, ptr, len });
+        out.push(PoolChunk { slot, ptr, len });
     }
-    Ok(chunks)
+    Ok(())
 }

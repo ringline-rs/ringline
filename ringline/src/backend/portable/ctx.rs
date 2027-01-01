@@ -45,6 +45,9 @@ pub(crate) struct DriverCtx<'a> {
     /// See `Driver::sealed_bytes`.
     #[cfg(uring_engine_only)]
     pub(crate) sealed_bytes: &'a mut usize,
+    /// See `Driver::tls_send_chunks`.
+    #[cfg(uring_engine_only)]
+    pub(crate) tls_send_chunks: &'a mut Vec<crate::tls::backend_portable_uring::PoolChunk>,
     pub(crate) pending_closes: &'a mut Vec<u32>,
     /// Per-connection connect timeout deadlines.
     pub(crate) connect_deadlines: &'a mut Vec<Option<std::time::Instant>>,
@@ -966,17 +969,24 @@ impl<'a> DriverCtx<'a> {
         Ok(())
     }
 
+    /// Return the slot of every chunk left in `tls_send_chunks` to the pool
+    /// and empty it. Only a panic caught while sealing leaves any there.
+    #[cfg(uring_engine_only)]
+    #[cold]
+    fn release_tls_send_chunks(&mut self) {
+        for chunk in self.tls_send_chunks.drain(..) {
+            self.core.send_copy_pool.release(chunk.slot);
+        }
+        *self.core.capacity_released = true;
+    }
+
     /// Encrypt `data` on TLS connection `conn` into `SendCopyPool` slots,
     /// reserving the pre-mutation ciphertext bound first and releasing unused
-    /// slots afterwards. On failure after encryption starts, closes `conn`
+    /// slots afterwards, and append their chunks to `tls_send_chunks`, which
+    /// is left as it was on `Err`. On failure after encryption starts, closes `conn`
     /// because sealed records have spent TLS sequence numbers.
     #[cfg(uring_engine_only)]
-    fn encrypt_tls_send(
-        &mut self,
-        conn: ConnId,
-        data: &[u8],
-        bounded: bool,
-    ) -> io::Result<Vec<crate::tls::backend_portable_uring::PoolChunk>> {
+    fn encrypt_tls_send(&mut self, conn: ConnId, data: &[u8], bounded: bool) -> io::Result<()> {
         // SAFETY: read-only probe; see `DriverCore::tls_table`.
         if unsafe { (*self.core.tls_table).close_notify_sent(conn.index) } {
             return Err(close_notify_sent_error());
@@ -1029,6 +1039,7 @@ impl<'a> DriverCtx<'a> {
             conn.index,
             data,
             &mut permit,
+            self.tls_send_chunks,
         );
         let surplus = permit.remaining() > 0;
         self.core.send_copy_pool.release_reservation(permit);
@@ -1036,7 +1047,7 @@ impl<'a> DriverCtx<'a> {
             *self.core.capacity_released = true;
         }
         match result {
-            Ok(chunks) => Ok(chunks),
+            Ok(()) => Ok(()),
             Err(e) => {
                 let marking = self.core.send_copy_pool.pause_passing();
                 self.close(conn);
@@ -1450,16 +1461,22 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         let idx = conn.index as usize;
         #[cfg(uring_engine_only)]
         if tls {
-            let chunks = self.encrypt_tls_send(conn, data, bounded)?;
-            if chunks.is_empty() {
+            // The chunks go into `tls_send_chunks` and are drained into the
+            // queue below. A panic caught while sealing can leave chunks
+            // there; they belong to no queued send.
+            if !self.tls_send_chunks.is_empty() {
+                self.release_tls_send_chunks();
+            }
+            self.encrypt_tls_send(conn, data, bounded)?;
+            if self.tls_send_chunks.is_empty() {
                 if let Some(id) = id {
                     self.core.settled_sends.push_back((id, Ok(len)));
                     *self.core.capacity_released = true;
                 }
                 return Ok(());
             }
-            let count = chunks.len();
-            for (i, chunk) in chunks.into_iter().enumerate() {
+            let count = self.tls_send_chunks.len();
+            for (i, chunk) in self.tls_send_chunks.drain(..).enumerate() {
                 let send_id = if i + 1 == count {
                     id.map(|id| (id, len))
                 } else {

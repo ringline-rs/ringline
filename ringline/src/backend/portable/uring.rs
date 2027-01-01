@@ -2959,17 +2959,18 @@ impl CompletionBackend for UringBackend {
                 // SAFETY: the iovec array is valid from `submit` on.
                 let raw_iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
                 let reg_slot = if region != RegionId::UNREGISTERED {
-                    let valid = if raw_iov.is_empty() {
-                        self.fixed_buffers.is_occupied(region.0)
-                    } else {
-                        raw_iov.iter().all(|v| {
-                            u32::try_from(v.iov_len).is_ok_and(|len| {
-                                self.fixed_buffers
-                                    .validate_region_ptr(region, v.iov_base as *const u8, len)
-                                    .is_ok()
-                            })
-                        })
-                    };
+                    // The region must be registered whatever the slices are.
+                    // An empty slice is dropped below, unsent, so it is not
+                    // validated against the region.
+                    let valid = self.fixed_buffers.is_occupied(region.0)
+                        && raw_iov.iter().all(|v| {
+                            v.iov_len == 0
+                                || u32::try_from(v.iov_len).is_ok_and(|len| {
+                                    self.fixed_buffers
+                                        .validate_region_ptr(region, v.iov_base as *const u8, len)
+                                        .is_ok()
+                                })
+                        });
                     if !valid {
                         self.complete_now(user_data, -libc::EFAULT);
                         return Ok(());
@@ -4928,6 +4929,63 @@ mod tests {
         );
     }
 
+    /// A region send's empty slice is dropped unsent, and so is not
+    /// validated: one outside the region does not fail the send. The portable
+    /// driver relies on this when it names a slab entry's iovecs directly: an
+    /// empty copy part beside guards of one region has no copy bytes, so its
+    /// iovec is `(null, 0)`, outside the region.
+    #[test]
+    fn region_send_does_not_validate_an_empty_slice() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let (buf, region) = leaked_region(4096, 0, false);
+        for (i, byte) in buf.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        b.register_region(0, &region).expect("register slot 0");
+        let outside = vec![0xbbu8; 64];
+        let iov = [
+            iov_of(&buf[..1024]),
+            iov_of(&outside[..0]),
+            iov_of(&buf[1024..2048]),
+        ];
+        // SAFETY: `buf` is leaked and `outside` outlives the send.
+        unsafe {
+            b.submit(
+                Op::SendZc {
+                    fd,
+                    iov: iov.as_ptr(),
+                    iovcnt: 3,
+                    region: RegionId(0),
+                },
+                1,
+            )
+            .expect("submit SendZc");
+        }
+        let mut out = Vec::new();
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while got.len() < 2048 {
+            assert!(Instant::now() < end, "peer read timed out");
+            h.peer_read(&mut b, &mut peer, &mut got);
+            b.poll(&mut out).expect("poll");
+            assert!(
+                out.iter().all(|c| c.result >= 0),
+                "the send failed: {out:?}"
+            );
+        }
+        let c = wait_final(&mut b, 1, &mut out);
+        assert_eq!(c.result, 2048, "the empty slice is skipped, not refused");
+        if c.flags & F_MORE != 0 {
+            let n = wait_notif(&mut b, 1, &mut out);
+            assert_eq!(n.result, 0);
+        }
+        assert_eq!(got.as_slice(), &buf[..2048]);
+        drop(outside);
+    }
+
     #[test]
     fn send_from_unregistered_slot_and_out_of_bounds_fails_with_efault() {
         use crate::backend::completion_backend::contract::Harness;
@@ -4938,9 +4996,25 @@ mod tests {
         let outside = vec![0xbbu8; 4096];
 
         // Empty slot 0, out-of-range slot, and multi-slice on empty slot.
+        // Then only empty slices, which are not validated against the region,
+        // on the empty slot and the out-of-range one: the region is checked
+        // all the same.
         let iov = [iov_of(&buf[..1024])];
         let two_iov = [iov_of(&buf[..512]), iov_of(&buf[512..1024])];
+        let empty_iov = [iov_of(&buf[..0]), iov_of(&outside[..0])];
         unsafe {
+            for (ud, region) in [(7, RegionId(0)), (8, RegionId(999))] {
+                b.submit(
+                    Op::SendZc {
+                        fd,
+                        iov: empty_iov.as_ptr(),
+                        iovcnt: 2,
+                        region,
+                    },
+                    ud,
+                )
+                .unwrap();
+            }
             b.submit(
                 Op::SendZc {
                     fd,
@@ -5014,7 +5088,7 @@ mod tests {
         }
         let mut out = Vec::new();
         b.poll(&mut out).expect("poll");
-        for ud in 1..=6 {
+        for ud in 1..=8 {
             let c = wait_final(&mut b, ud, &mut out);
             assert_eq!(c.result, -libc::EFAULT, "op {ud}: {out:?}");
         }

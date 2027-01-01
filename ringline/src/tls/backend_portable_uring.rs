@@ -4,9 +4,11 @@
 //! Ciphertext lands in [`SendCopyPool`] slots whose lifetime the portable
 //! driver's send queue and completion handlers own, mirroring
 //! `tls::backend_uring` without constructing io_uring driver `Sqe`s. Each
-//! function returns [`PoolChunk`]s (or places them into [`TlsOutput`]) so the
-//! portable driver can queue them as `PendingSend::pool_slot` entries and
-//! coalesce consecutive TLS ciphertext runs into `Op::SendZc` / `Op::SendV`.
+//! function that produces ciphertext appends [`PoolChunk`]s to a vector the
+//! caller passes in (for an application-data send, the driver's kept
+//! `tls_send_chunks`) or places it in a [`TlsOutput`]. The portable driver
+//! queues the chunks as `PendingSend::pool_slot` entries and coalesces
+//! consecutive TLS ciphertext runs into `Op::SendZc` / `Op::SendV`.
 //!
 //! **Never drive the state machine to "flush" leftovers after encrypting or
 //! queueing an alert.** rustls' `write_fragments` drains `sendable_tls` into
@@ -231,30 +233,36 @@ pub(crate) fn flush_tls_output(
     )
 }
 
-/// Encrypt application data into `SendCopyPool` slots taken from `permit`.
+/// Encrypt application data into `SendCopyPool` slots taken from `permit`,
+/// appending a chunk to `out` for each slot filled, in transmission order.
 ///
-/// On any failure every slot taken by this call is released before returning.
-/// Treat an error here as fatal for the connection and close it: records
-/// encrypted before the failure spent TLS sequence numbers.
+/// On any failure every slot taken by this call is released and `out` is
+/// left as it was before returning. Treat an error here as fatal for the
+/// connection and close it: records encrypted before the failure spent TLS
+/// sequence numbers.
 pub(crate) fn encrypt_to_chunks(
     tls_table: &mut TlsTable,
     send_copy_pool: &mut SendCopyPool,
     conn_index: u32,
     plaintext: &[u8],
     permit: &mut SlotReservation,
-) -> io::Result<Vec<PoolChunk>> {
+    out: &mut Vec<PoolChunk>,
+) -> io::Result<()> {
     #[cfg(not(feature = "tls-buffered"))]
     {
         let tls_conn = tls_table.get_mut(conn_index).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "no TLS state for connection")
         })?;
 
-        let mut filled: Vec<(u16, u32)> = Vec::new();
+        // Chunks this call appended start here. A chunk is pushed with its
+        // slot's base, which is where `set_filled` leaves the slot's bytes
+        // (`current_ptr_remaining` reads the same address).
+        let start = out.len();
         let mut offset = 0;
         while offset < plaintext.len() {
             let Some((slot, ptr, cap)) = send_copy_pool.alloc_raw_reserved(permit) else {
                 debug_assert!(false, "TLS ciphertext bound beaten");
-                release_all(send_copy_pool, &filled);
+                release_all(send_copy_pool, out, start);
                 return Err(io::Error::other("TLS ciphertext bound beaten"));
             };
             // SAFETY: `ptr`/`cap` are the base and size of the slot
@@ -262,31 +270,32 @@ pub(crate) fn encrypt_to_chunks(
             // exclusively until `set_filled`/`release`, and the borrow ends
             // before either.
             let dst = unsafe { std::slice::from_raw_parts_mut(ptr, cap as usize) };
-            match unbuffered::encrypt_chunk(tls_conn, &plaintext[offset..], dst) {
+            let sealed = unbuffered::encrypt_chunk(tls_conn, &plaintext[offset..], dst);
+            #[cfg(test)]
+            let sealed = inject::apply(out.len() - start, sealed);
+            match sealed {
                 Ok((used_pt, used_ct)) if used_pt > 0 && used_ct > 0 => {
                     send_copy_pool.set_filled(slot, used_ct as u32);
-                    filled.push((slot, used_ct as u32));
+                    out.push(PoolChunk {
+                        slot,
+                        ptr: ptr.cast_const(),
+                        len: used_ct as u32,
+                    });
                     offset += used_pt;
                 }
                 Ok(_) => {
                     send_copy_pool.release(slot);
-                    release_all(send_copy_pool, &filled);
+                    release_all(send_copy_pool, out, start);
                     return Err(io::Error::other("TLS encryption made no progress"));
                 }
                 Err(e) => {
                     send_copy_pool.release(slot);
-                    release_all(send_copy_pool, &filled);
+                    release_all(send_copy_pool, out, start);
                     return Err(e);
                 }
             }
         }
-
-        let mut chunks = Vec::with_capacity(filled.len());
-        for (slot, len) in filled {
-            let (ptr, _) = send_copy_pool.current_ptr_remaining(slot);
-            chunks.push(PoolChunk { slot, ptr, len });
-        }
-        Ok(chunks)
+        Ok(())
     }
     #[cfg(feature = "tls-buffered")]
     buffered_engine::encrypt_to_chunks_buffered(
@@ -295,14 +304,58 @@ pub(crate) fn encrypt_to_chunks(
         conn_index,
         plaintext,
         permit,
+        out,
     )
 }
 
-/// Return every slot in `filled` to the pool. Error paths only.
+/// Test-only failure injection for `encrypt_to_chunks`' unbuffered loop.
+#[cfg(all(test, not(feature = "tls-buffered")))]
+pub(crate) mod inject {
+    use std::cell::Cell;
+    use std::io;
+
+    /// How an injected chunk fails.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Failure {
+        /// The seal reports no progress (`Ok((0, 0))`).
+        NoProgress,
+        /// The seal returns an error.
+        Error,
+    }
+
+    thread_local! {
+        static AT: Cell<Option<(usize, Failure)>> = const { Cell::new(None) };
+    }
+
+    /// Fail the seal of the `chunk`th chunk (from 0) of the next
+    /// `encrypt_to_chunks` call on this thread that reaches it.
+    pub(crate) fn fail_chunk(chunk: usize, failure: Failure) {
+        AT.with(|at| at.set(Some((chunk, failure))));
+    }
+
+    pub(super) fn apply(
+        chunk: usize,
+        sealed: io::Result<(usize, usize)>,
+    ) -> io::Result<(usize, usize)> {
+        match AT.with(Cell::get) {
+            Some((at, failure)) if at == chunk => {
+                AT.with(|at| at.set(None));
+                match failure {
+                    Failure::NoProgress => Ok((0, 0)),
+                    Failure::Error => Err(io::Error::other("injected seal failure")),
+                }
+            }
+            _ => sealed,
+        }
+    }
+}
+
+/// Return the slot of every chunk in `out` from `start` on to the pool, and
+/// remove those chunks. Error paths only.
 #[cfg(not(feature = "tls-buffered"))]
-fn release_all(pool: &mut SendCopyPool, filled: &[(u16, u32)]) {
-    for &(slot, _) in filled {
-        pool.release(slot);
+fn release_all(pool: &mut SendCopyPool, out: &mut Vec<PoolChunk>, start: usize) {
+    for chunk in out.drain(start..) {
+        pool.release(chunk.slot);
     }
 }
 
@@ -381,6 +434,27 @@ impl TlsTable {
 #[cfg(all(test, not(feature = "tls-buffered")))]
 mod tests {
     use super::*;
+
+    /// `encrypt_to_chunks`' error path: the chunks this call appended, from
+    /// `start` on, are removed and their slots returned; the ones before
+    /// `start` are the caller's and stay.
+    #[test]
+    fn release_all_returns_only_this_calls_chunks() {
+        let mut pool = SendCopyPool::new(3, 64);
+        let mut out = Vec::new();
+        for byte in [1u8, 2, 3] {
+            let (slot, ptr, len) = pool
+                .copy_in(SlotOwner::NONE, &[byte; 10])
+                .expect("a free slot");
+            out.push(PoolChunk { slot, ptr, len });
+        }
+        assert_eq!(pool.free_count(), 0);
+        let kept = out[0].slot;
+        release_all(&mut pool, &mut out, 1);
+        assert_eq!(out.len(), 1, "the chunks from `start` on are removed");
+        assert_eq!(out[0].slot, kept, "the earlier chunk stays");
+        assert_eq!(pool.free_count(), 2, "their slots are returned");
+    }
 
     #[test]
     fn ciphertext_to_chunks_is_all_or_nothing_on_exhaustion() {
