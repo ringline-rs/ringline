@@ -34,7 +34,8 @@ pub(crate) struct TaskSlab {
     tasks: Vec<TaskSlot>,
     /// Per slot: how many tasks have been spawned in it. Tells a task from a
     /// later one that took the same id, even while a task that was cancelled
-    /// during its own poll is still running.
+    /// during its own poll is still running, unless that same poll has also
+    /// spawned the later one.
     #[cfg(has_io_uring)]
     spawns: Vec<u32>,
 }

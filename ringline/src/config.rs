@@ -776,11 +776,14 @@ impl ConfigBuilder {
     /// it has ended: the one that connected it, or the last to wait on it (a
     /// send that returns a future counts) or to call
     /// [`ConnCtx::enable_recv_forward`](crate::ConnCtx::enable_recv_forward)
-    /// on it (which leaves it with a live owner that is waiting on it). On
-    /// mio it stays open until a task closes it or a send on it fails. Either kind also closes on a failed send (as when the peer has
-    /// closed fully and answered a send with a reset, so the next send fails
-    /// with `EPIPE` or `ECONNRESET`) and on a TLS error. A FIN during a TLS
-    /// handshake still closes, as with the flag off.
+    /// on it. That call leaves the connection with its present owner while
+    /// the owner still runs and its last wait on the connection has not
+    /// completed, even one it gave up, as a `timeout` does. On mio it stays
+    /// open until a task closes it or a send on it fails. Either kind also
+    /// closes on a failed send (as when the peer has closed fully and
+    /// answered a send with a reset, so the next send fails with `EPIPE` or
+    /// `ECONNRESET`) and on a TLS error. A FIN during a TLS handshake still
+    /// closes, as with the flag off.
     ///
     /// Resets and read errors: on io_uring, one that arrives before the
     /// peer's end of stream closes the connection at once and drops the

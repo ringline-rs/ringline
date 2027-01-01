@@ -87,7 +87,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   connection whose read reported that the server closed it. It was marked
   disconnected but left open, on mio and, with `keep_open_after_peer_fin`
   on, on io_uring, so each server close held a slot of `max_connections`
-  and, once they ran out, every command failed.
+  and, once they ran out, every command failed. `ShardedClient`, `Pool`
+  and `ClusterClient` in `ringline-redis` also close a connection whose
+  AUTH failed; it leaked in the same way. `H2AsyncConn::connect` and
+  `connect_with_timeout` in `ringline-http` (and so
+  `HttpClient::connect_h2`, `connect_h2_with_timeout` and an HTTP/2
+  `Pool`) also close a connection whose HTTP/2 setup failed; it was left
+  open when the failure did not close it, as with
+  `keep_open_after_peer_fin` on, on both backends, when the server sends
+  close_notify before its SETTINGS.
+
+- `ringline-redis` and `ringline-memcache` (`ShardedClient` and `Pool`),
+  `ringline-ping` and `ringline-http` (`Pool`): `connect_all` closes the
+  connection it replaces in a slot that was already connected. It was
+  left open, on both backends and with `keep_open_after_peer_fin` on or
+  off, so each `connect_all` after the first (a retry after one that
+  failed part way, say) held a slot of `max_connections` for each
+  connection it replaced.
 
 - `ringline-redis`: `Pool` closes a connection it evicts after a
   `get_stream` because `is_alive()` is false. With
