@@ -128,12 +128,21 @@ impl ShardedClient {
     }
 
     /// Eagerly connect all connections on all shards.
+    ///
+    /// A slot that is already connected is connected again, and the
+    /// connection it replaces is closed.
     pub async fn connect_all(&mut self) -> Result<(), Error> {
         let opts = self.connect_opts();
         for shard in &mut self.shards {
             for slot in &mut shard.conns {
                 let conn = do_connect(shard.addr, &opts).await?;
-                *slot = ShardConn::Connected(conn);
+                // Close the connection this replaces, or it leaks (a
+                // `ConnCtx` has no `Drop`).
+                if let ShardConn::Connected(old) =
+                    std::mem::replace(slot, ShardConn::Connected(conn))
+                {
+                    old.close();
+                }
             }
         }
         Ok(())
