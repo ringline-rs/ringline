@@ -1554,6 +1554,15 @@ impl ConnCtx {
                 });
             }
 
+            // The same refusal as `DriverCtx::send`: a committed Close, a gap
+            // in the stream, or the application's close.
+            if driver.send_queues[conn_index as usize].refuses_sends() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "connection closing",
+                ));
+            }
+
             // Earlier sends queued, in flight or parked, or a chain active: the
             // forward is its own SQE and io_uring does not order independent
             // SQEs, so pushing it now would let the echoed bytes overtake them.
@@ -2009,6 +2018,16 @@ impl ConnCtx {
     // ── Close / metadata ─────────────────────────────────────────────
 
     /// Close this connection.
+    ///
+    /// What was sent before the close still goes out, in order, ahead of the
+    /// end (on TLS, the close_notify): sends queued or in flight, awaited or
+    /// not, from this task or another. Sends made after it, on this handle or
+    /// any other for the connection, are refused with `NotConnected`; an
+    /// awaited send accepted before it resolves with its own result. On
+    /// io_uring the refusal starts at once; on mio a send made in the same
+    /// pass of the event loop as the close is still accepted and delivered,
+    /// and the refusal starts when that pass ends. A forward in progress
+    /// (`forward_to`) stops.
     ///
     /// Does nothing if the connection has already been released (its slot may
     /// now hold another connection). Called outside a task poll, such as from

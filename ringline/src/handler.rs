@@ -129,10 +129,15 @@ pub(crate) struct ConnSendState {
 
 impl ConnSendState {
     /// Whether a new send must be refused: the Close is committed, or (io_uring)
-    /// an earlier send failed and the stream has a gap.
+    /// an earlier send failed and the stream has a gap, or the application
+    /// closed the connection (`close_by_app`). What was queued before the
+    /// application's close still goes out; a send after it would keep the
+    /// close waiting, and a task that loops on awaited sends would keep the
+    /// connection open for as long as it went on, each completion waking it
+    /// to queue the next before the queue drained (RINGLINE-212).
     #[cfg_attr(not(has_io_uring), allow(dead_code))]
     pub fn refuses_sends(&self) -> bool {
-        self.close_submitted || self.send_failed
+        self.close_submitted || self.send_failed || self.close_by_app
     }
 
     pub fn new() -> Self {

@@ -96,6 +96,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   peer's FIN requested waits for it, as it waits for sends. With the flag
   on this did not happen. (RINGLINE-212)
 
+- io_uring: after the application closes a connection (`ConnCtx::close()`,
+  `DriverCtx::close`, the connection task returning or panicking), every
+  later send on it is refused with `NotConnected`: `send`, `send_nowait`,
+  `send_parts` (`build`, `submit_batch`, `submit_batch_await`),
+  `send_chain`, `send_chain_nowait`, `forward_held`, `forward_recv_buf`
+  and a direct echo, plaintext and TLS. What was queued before the close
+  still goes out ahead of the end. With two or more sends outstanding at
+  the close (a `send_nowait` queued behind a task's awaited send), each
+  completion woke a task that loops on awaited sends, whose next send was
+  accepted before the queue drained, so the close never took effect and
+  the peer kept receiving for as long as the writer went on (4 s in the
+  test, with `keep_open_after_peer_fin` off and on). With one send
+  outstanding the close was already committed (#1207). `forward_held`
+  also no longer checked for a committed Close or a failed send. mio
+  already refused such sends from the end of the event-loop pass that
+  closed. (RINGLINE-212)
+
 - An awaited `send` of no bytes, and on io_uring an awaited `send_chain`
   whose closure submits nothing (an empty chain, or no `finish`), resolve
   `Ok(0)` (#617). Nothing is submitted for either, so no
