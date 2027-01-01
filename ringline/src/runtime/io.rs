@@ -414,7 +414,7 @@ pub fn connect(addr: SocketAddr) -> io::Result<ConnectFuture> {
             .connect(addr)
             .map_err(io::Error::other::<crate::error::Error>)?;
         let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-        executor.owner_task[token.index as usize] = Some(calling_task);
+        executor.set_owner(token.index as usize, calling_task);
         executor.connect_waiters[token.index as usize] = true;
         Ok(ConnectFuture {
             conn_index: token.index,
@@ -439,7 +439,7 @@ pub fn connect_with_timeout(addr: SocketAddr, timeout_ms: u64) -> io::Result<Con
             .connect_with_timeout(addr, timeout_ms)
             .map_err(io::Error::other::<crate::error::Error>)?;
         let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-        executor.owner_task[token.index as usize] = Some(calling_task);
+        executor.set_owner(token.index as usize, calling_task);
         executor.connect_waiters[token.index as usize] = true;
         Ok(ConnectFuture {
             conn_index: token.index,
@@ -466,7 +466,7 @@ pub fn connect_unix(path: impl AsRef<std::path::Path>) -> io::Result<ConnectFutu
             .connect_unix(path.as_ref())
             .map_err(io::Error::other::<crate::error::Error>)?;
         let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-        executor.owner_task[token.index as usize] = Some(calling_task);
+        executor.set_owner(token.index as usize, calling_task);
         executor.connect_waiters[token.index as usize] = true;
         Ok(ConnectFuture {
             conn_index: token.index,
@@ -501,7 +501,7 @@ pub fn connect_tls(addr: SocketAddr, server_name: &str) -> io::Result<ConnectFut
             .connect_tls(addr, server_name)
             .map_err(io::Error::other::<crate::error::Error>)?;
         let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-        executor.owner_task[token.index as usize] = Some(calling_task);
+        executor.set_owner(token.index as usize, calling_task);
         executor.connect_waiters[token.index as usize] = true;
         Ok(ConnectFuture {
             conn_index: token.index,
@@ -536,7 +536,7 @@ pub fn connect_tls_with_timeout(
             .connect_tls_with_timeout(addr, server_name, timeout_ms)
             .map_err(io::Error::other::<crate::error::Error>)?;
         let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-        executor.owner_task[token.index as usize] = Some(calling_task);
+        executor.set_owner(token.index as usize, calling_task);
         executor.connect_waiters[token.index as usize] = true;
         Ok(ConnectFuture {
             conn_index: token.index,
@@ -1484,7 +1484,7 @@ impl ConnCtx {
             // would go elsewhere. A wait given up leaves its flag set.
             let waiting = executor.recv_waiters[idx] || executor.send_waiters[idx];
             if !(waiting && executor.has_owner(self.conn_index)) {
-                executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+                executor.set_owner(idx, CURRENT_TASK_ID.with(|c| c.get()));
             }
         });
     }
@@ -1544,7 +1544,7 @@ impl ConnCtx {
             // Nothing held (connection closed or spurious wake) — resolve to 0.
             if n == 0 {
                 executor.io_results[conn_index as usize] = Some(IoResult::Send(Ok(0)));
-                executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+                executor.set_owner(conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
                 executor.send_waiters[conn_index as usize] = true;
                 return Ok(SendFuture {
                     conn_index,
@@ -1611,8 +1611,7 @@ impl ConnCtx {
                     {
                         driver.close_connection(conn_index);
                     }
-                    executor.owner_task[conn_index as usize] =
-                        Some(CURRENT_TASK_ID.with(|c| c.get()));
+                    executor.set_owner(conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
                     executor.send_waiters[conn_index as usize] = true;
                     Ok(SendFuture {
                         conn_index,
@@ -1658,7 +1657,7 @@ impl ConnCtx {
             let data = driver.accumulators.data(conn_index).to_vec();
             if data.is_empty() {
                 executor.io_results[conn_index as usize] = Some(IoResult::Send(Ok(0)));
-                executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+                executor.set_owner(conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
                 executor.send_waiters[conn_index as usize] = true;
                 return Ok(SendFuture {
                     conn_index,
@@ -1672,7 +1671,7 @@ impl ConnCtx {
             // that was never written and swallowed write errors.
             ctx.mark_last_send_awaited(conn_index);
             driver.accumulators.consume(conn_index, data.len());
-            executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.send_waiters[conn_index as usize] = true;
             Ok(SendFuture {
                 conn_index,
@@ -1726,7 +1725,7 @@ impl ConnCtx {
             // that was never written and swallowed write errors).
             #[cfg(not(has_io_uring))]
             ctx.mark_last_send_awaited(self.conn_index);
-            executor.owner_task[self.conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.send_waiters[self.conn_index as usize] = true;
             Ok(SendFuture {
                 conn_index: self.conn_index,
@@ -1747,7 +1746,7 @@ impl ConnCtx {
                 .connect(addr)
                 .map_err(io::Error::other::<crate::error::Error>)?;
             let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-            executor.owner_task[token.index as usize] = Some(calling_task);
+            executor.set_owner(token.index as usize, calling_task);
             executor.connect_waiters[token.index as usize] = true;
             Ok(ConnectFuture {
                 conn_index: token.index,
@@ -1770,7 +1769,7 @@ impl ConnCtx {
                 .connect_with_timeout(addr, timeout_ms)
                 .map_err(io::Error::other::<crate::error::Error>)?;
             let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-            executor.owner_task[token.index as usize] = Some(calling_task);
+            executor.set_owner(token.index as usize, calling_task);
             executor.connect_waiters[token.index as usize] = true;
             Ok(ConnectFuture {
                 conn_index: token.index,
@@ -1791,7 +1790,7 @@ impl ConnCtx {
                 .connect_unix(path.as_ref())
                 .map_err(io::Error::other::<crate::error::Error>)?;
             let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-            executor.owner_task[token.index as usize] = Some(calling_task);
+            executor.set_owner(token.index as usize, calling_task);
             executor.connect_waiters[token.index as usize] = true;
             Ok(ConnectFuture {
                 conn_index: token.index,
@@ -1842,7 +1841,7 @@ impl ConnCtx {
             let token = ConnToken::new(self.conn_index, self.generation);
             let builder = ctx.send_chain(token);
             f(builder)?;
-            executor.owner_task[self.conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.send_waiters[self.conn_index as usize] = true;
             Ok(SendFuture {
                 conn_index: self.conn_index,
@@ -1922,7 +1921,7 @@ impl ConnCtx {
                 .connect_tls(addr, server_name)
                 .map_err(io::Error::other::<crate::error::Error>)?;
             let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-            executor.owner_task[token.index as usize] = Some(calling_task);
+            executor.set_owner(token.index as usize, calling_task);
             executor.connect_waiters[token.index as usize] = true;
             Ok(ConnectFuture {
                 conn_index: token.index,
@@ -1949,7 +1948,7 @@ impl ConnCtx {
                 .connect_tls_with_timeout(addr, server_name, timeout_ms)
                 .map_err(io::Error::other::<crate::error::Error>)?;
             let calling_task = CURRENT_TASK_ID.with(|c| c.get());
-            executor.owner_task[token.index as usize] = Some(calling_task);
+            executor.set_owner(token.index as usize, calling_task);
             executor.connect_waiters[token.index as usize] = true;
             Ok(ConnectFuture {
                 conn_index: token.index,
@@ -2181,7 +2180,7 @@ impl AsyncSendBuilder {
             }
             builder.submit()?;
             let conn_index = self.token.index;
-            executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.send_waiters[conn_index as usize] = true;
             Ok((
                 consumed,
@@ -2315,7 +2314,7 @@ impl AsyncSendBuilder {
             // matching `ConnCtx::send`.
             ctx.mark_last_send_awaited(self.token.index);
             let conn_index = self.token.index;
-            executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.send_waiters[conn_index as usize] = true;
             Ok((
                 consumed,
@@ -2468,8 +2467,7 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> Future for WithDataFuture<F> {
                 }
 
                 // No data available — register as recv waiter and park.
-                executor.owner_task[self.conn_index as usize] =
-                    Some(CURRENT_TASK_ID.with(|c| c.get()));
+                executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
                 executor.recv_waiters[self.conn_index as usize] = true;
                 return Poll::Pending;
             }
@@ -2504,7 +2502,7 @@ impl<F: FnMut(&[u8]) -> ParseResult + Unpin> Future for WithDataFuture<F> {
             }
 
             // Connection still open — wait for more data before retrying.
-            executor.owner_task[self.conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.recv_waiters[self.conn_index as usize] = true;
             Poll::Pending
         })
@@ -2570,8 +2568,7 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> Future for WithBytesFuture<F> {
                     });
                 }
 
-                executor.owner_task[self.conn_index as usize] =
-                    Some(CURRENT_TASK_ID.with(|c| c.get()));
+                executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
                 executor.recv_waiters[self.conn_index as usize] = true;
                 return Poll::Pending;
             }
@@ -2614,7 +2611,7 @@ impl<F: FnMut(Bytes) -> ParseResult + Unpin> Future for WithBytesFuture<F> {
                 return Poll::Ready(0);
             }
 
-            executor.owner_task[self.conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.recv_waiters[self.conn_index as usize] = true;
             Poll::Pending
         })
@@ -2839,7 +2836,7 @@ impl<'a> Future for SegmentNext<'a> {
 
             // Open and nothing held yet — park as a recv waiter. `handle_recv_multi`
             // pushes into `segment_hold` and calls `wake_recv` on the next arrival.
-            executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(idx, CURRENT_TASK_ID.with(|c| c.get()));
             executor.recv_waiters[idx] = true;
             Poll::Pending
         })
@@ -3109,7 +3106,7 @@ impl Future for RecvOwnedSegment {
 
             // Open and nothing held yet — park as a recv waiter, resumed by
             // `handle_recv_multi`'s `wake_recv` on the next arrival.
-            executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(idx, CURRENT_TASK_ID.with(|c| c.get()));
             executor.recv_waiters[idx] = true;
             Poll::Pending
         })
@@ -3328,7 +3325,7 @@ impl ForwardToFuture<'_> {
 
                 // A write is still in flight — one at a time. Park for its CQE.
                 if driver.forward_write[idx].is_some() {
-                    executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+                    executor.set_owner(idx, CURRENT_TASK_ID.with(|c| c.get()));
                     executor.recv_waiters[idx] = true;
                     return Poll::Pending;
                 }
@@ -3411,7 +3408,7 @@ impl ForwardToFuture<'_> {
                         me.is_file,
                     ) {
                         Ok(()) => {
-                            executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+                            executor.set_owner(idx, CURRENT_TASK_ID.with(|c| c.get()));
                             executor.recv_waiters[idx] = true;
                             return Poll::Pending;
                         }
@@ -3435,7 +3432,7 @@ impl ForwardToFuture<'_> {
                 }
 
                 // Open and nothing held — park for the next arrival (`wake_recv`).
-                executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+                executor.set_owner(idx, CURRENT_TASK_ID.with(|c| c.get()));
                 executor.recv_waiters[idx] = true;
                 Poll::Pending
             }
@@ -3564,7 +3561,7 @@ impl<F: FnMut(&SegChain<'_>) -> SegConsumed + Unpin> Future for WithSegmentsFutu
                 }
                 // Open + nothing buffered → park; `handle_recv_multi` holds a
                 // buffer and calls `wake_recv` on the next arrival.
-                executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+                executor.set_owner(idx, CURRENT_TASK_ID.with(|c| c.get()));
                 executor.recv_waiters[idx] = true;
                 return Poll::Pending;
             }
@@ -3707,7 +3704,7 @@ impl<F: FnMut(&SegChain<'_>) -> SegConsumed + Unpin> Future for WithSegmentsFutu
                 self.f.take();
                 return Poll::Ready(Ok(0));
             }
-            executor.owner_task[idx] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(idx, CURRENT_TASK_ID.with(|c| c.get()));
             executor.recv_waiters[idx] = true;
             Poll::Pending
         })
@@ -3765,7 +3762,7 @@ impl Future for RecvReadyFuture {
             }
 
             // Not ready — register as recv waiter and park.
-            executor.owner_task[self.conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.recv_waiters[self.conn_index as usize] = true;
             Poll::Pending
         })
@@ -3800,8 +3797,7 @@ impl Future for SendFuture {
                 Some(IoResult::Send(result)) => Poll::Ready(result),
                 _ => {
                     // Not ready yet — re-register waiter.
-                    executor.owner_task[self.conn_index as usize] =
-                        Some(CURRENT_TASK_ID.with(|c| c.get()));
+                    executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
                     executor.send_waiters[self.conn_index as usize] = true;
                     Poll::Pending
                 }
@@ -3923,7 +3919,7 @@ impl Future for DirectEchoFuture {
 
             // Park until close — handle_recv_multi calls wake_recv when
             // result == 0 (EOF) or on error, which will wake this future.
-            executor.owner_task[self.conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(self.conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.recv_waiters[self.conn_index as usize] = true;
             Poll::Pending
         })

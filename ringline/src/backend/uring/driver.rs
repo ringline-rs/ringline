@@ -246,8 +246,9 @@ pub(crate) struct Driver {
     /// With `keep_open_after_peer_fin`, the peer's end of stream ended the
     /// read half (`RecvMode::Closed`) and left the connection open
     /// (`Driver::end_read_half`). Used only to close a connection from
-    /// `connect` once no live task owns it (`close_ownerless_fins`); an
-    /// accepted connection closes when its task ends.
+    /// `connect` once the task that owns it has ended
+    /// (`close_ownerless_fins`); an accepted connection closes when its task
+    /// ends.
     pub(crate) read_half_ended: Vec<bool>,
     /// The connections from `connect` whose close waits (`recv_fin_deferred`;
     /// entries can be stale). No task's end closes these, so the event loop
@@ -1117,7 +1118,10 @@ impl Driver {
 
     /// Task `task_id` has ended: it no longer owns the connections from
     /// `connect` that it left forwarding. A FIN can come after its id has gone
-    /// to another task, which would pass for the owner (`has_owner`).
+    /// to another task, which would pass for the owner (`has_owner`). (With
+    /// `keep_open_after_peer_fin`, `close_ownerless_fins` asks
+    /// `has_current_owner` instead, which a later task with the same id does
+    /// not pass, for every connection from `connect`.)
     pub(crate) fn disown_forwarders(&self, executor: &mut crate::runtime::Executor, task_id: u32) {
         for &c in &self.outbound_forwarders {
             let owner = &mut executor.owner_task[c as usize];
@@ -1334,8 +1338,8 @@ impl Driver {
     /// Receiving stops (`RecvMode::Closed`, so reads see the end once what
     /// was received is consumed), and the task is woken. Sends stay open:
     /// the connection closes when its task ends or closes it, on a failed
-    /// send, or, for a connection from `connect`, once no live task owns it
-    /// (`close_ownerless_fins`). Does nothing to a connection already
+    /// send, or, for a connection from `connect`, once the task that owns it
+    /// has ended (`close_ownerless_fins`). Does nothing to a connection already
     /// closing. A multishot recv still armed (a TLS close_notify before the
     /// FIN) stays armed; `try_finalize_close` cancels it.
     pub(crate) fn end_read_half(&mut self, conn_index: u32) {

@@ -2700,15 +2700,25 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         }
     }
 
-    /// Start the close that a peer's FIN left waiting for a forward on a
-    /// connection from `connect` whose owning task has ended, or was dropped
-    /// when its own connection closed. Nothing else would free its slot.
+    /// Start the close that a peer's FIN left waiting (for a forward, or with
+    /// `keep_open_after_peer_fin` on the task) on a connection from `connect`
+    /// whose owning task has ended, or was dropped when its own connection
+    /// closed. Nothing else would free its slot.
+    ///
+    /// With the flag on, a later task that took the ended owner's id does not
+    /// keep the connection open (`has_current_owner`). With it off, the check
+    /// is `has_owner`, which relies on `disown_forwarders`.
     fn close_ownerless_fins(&mut self) {
         let mut i = 0;
         while let Some(&conn_index) = self.driver.fin_deferred_outbound.get(i) {
             let deferred = self.driver.recv_fin_deferred[conn_index as usize]
                 || self.driver.read_half_ended[conn_index as usize];
-            if deferred && self.executor.has_owner(conn_index) {
+            let owned = if self.driver.keep_open_after_peer_fin {
+                self.executor.has_current_owner(conn_index)
+            } else {
+                self.executor.has_owner(conn_index)
+            };
+            if deferred && owned {
                 i += 1;
                 continue;
             }
@@ -4356,7 +4366,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 return;
             }
         };
-        self.executor.owner_task[conn_index as usize] = Some(conn_index);
+        self.executor.set_owner(conn_index as usize, conn_index);
         self.executor.task_slab.spawn(conn_index, future);
         self.executor.ready_queue.push_back(conn_index);
     }
@@ -6076,7 +6086,7 @@ mod tests {
         let generation = el.driver.connections.generation(conn_index);
         let token = crate::handler::ConnToken::new(conn_index, generation);
         el.executor.send_waiters[conn_index as usize] = true;
-        el.executor.owner_task[conn_index as usize] = Some(conn_index);
+        el.executor.set_owner(conn_index as usize, conn_index);
 
         // The initial push and both retries are refused.
         el.driver.ring.force_push_failures(3);
@@ -11803,7 +11813,7 @@ mod tests {
         let source = accept_connection(&mut el);
         let si = source as usize;
         el.driver.connections.get_mut(source).unwrap().outbound = true;
-        el.executor.owner_task[si] = Some(owner);
+        el.executor.set_owner(si, owner);
         el.driver.recv_fin_deferred[si] = true;
         el.driver.fin_deferred_outbound.push(source);
 

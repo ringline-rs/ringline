@@ -491,10 +491,16 @@ fn ownerless_outbound_after_id_reuse(keep_open: bool, use_tls: bool) {
         }
         tls = Some(c);
     }
-    assert_eq!(wait_for_result(Duration::from_secs(5)), Some(Ok(())), "connect");
+    assert_eq!(
+        wait_for_result(Duration::from_secs(5)),
+        Some(Ok(())),
+        "connect"
+    );
     // The first task has returned, and its connection has closed.
     let mut rest = Vec::new();
-    first.read_to_end(&mut rest).expect("first connection closes");
+    first
+        .read_to_end(&mut rest)
+        .expect("first connection closes");
     // A second client takes the freed slot, so its task has the same id.
     let second = connect(addr);
     let deadline = Instant::now() + Duration::from_secs(5);
