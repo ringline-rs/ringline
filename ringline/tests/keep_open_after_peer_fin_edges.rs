@@ -7,7 +7,8 @@
 //!   ran dry mid-message) and, with the `timestamps` feature, by the
 //!   timestamping recvmsg, ends the read half like the multishot recv's.
 //! - io_uring: a connection from `connect` whose task ended without
-//!   `close()` closes at the peer's end of stream (no live task owns it).
+//!   `close()` closes at the peer's end of stream (no live task owns it),
+//!   also when a later task has taken the ended task's id.
 //!
 //! See also `keep_open_after_peer_fin.rs`.
 
@@ -17,7 +18,7 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,16 @@ const MODE_READ_TO_END: u8 = 0;
 const MODE_NEED_MORE_THEN_LEN: u8 = 1;
 /// Read to the end of stream, wait `WAIT`, echo what was read.
 const MODE_WAIT_THEN_ECHO: u8 = 2;
+/// The first connection's task connects out as `OUT` says (to `TARGET`,
+/// recording the outcome in `RESULT`) and returns without closing; every
+/// later one holds for `HOLD`. `on_start` does nothing.
+#[cfg(has_io_uring)]
+const MODE_CONNECT_ONCE: u8 = 3;
+
+/// Connection tasks started (`MODE_CONNECT_ONCE`).
+static ACCEPTS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(has_io_uring)]
+const HOLD: Duration = Duration::from_secs(3);
 
 /// What the worker's `on_start` task does; one of the `OUT_*` constants.
 static OUT: AtomicU8 = AtomicU8::new(0);
@@ -94,35 +105,49 @@ impl AsyncEventHandler for Handler {
                         let _ = sending.await;
                     }
                 }
+                #[cfg(has_io_uring)]
+                MODE_CONNECT_ONCE => {
+                    if ACCEPTS.fetch_add(1, Ordering::SeqCst) == 0 {
+                        connect_out().await;
+                    } else {
+                        ringline::sleep(HOLD).await;
+                    }
+                }
                 _ => unreachable!(),
             }
         }
     }
 
     fn on_start(&self) -> Option<Pin<Box<dyn Future<Output = ()> + 'static>>> {
-        let out = OUT.load(Ordering::SeqCst);
-        if out == OUT_NONE {
+        // 3 is `MODE_CONNECT_ONCE`, which connects from `on_accept`.
+        if OUT.load(Ordering::SeqCst) == OUT_NONE || MODE.load(Ordering::SeqCst) == 3 {
             return None;
         }
-        let target = (*TARGET.lock().unwrap())?;
-        Some(Box::pin(async move {
-            let connecting = if out == OUT_TLS {
-                ringline::connect_tls(target, "localhost")
-            } else {
-                ringline::connect(target)
-            };
-            let outcome = match connecting {
-                Ok(f) => f.await.map(|_| ()).map_err(|e| e.kind()),
-                Err(_) => Err(std::io::ErrorKind::Other),
-            };
-            *RESULT.lock().unwrap() = Some(outcome);
-            // Return without `close()`: no live task owns the connection.
-        }))
+        Some(Box::pin(connect_out()))
     }
 
     fn create_for_worker(_id: usize) -> Self {
         Handler
     }
+}
+
+/// Connect to `TARGET` as `OUT` says, record the outcome in `RESULT`, and
+/// return without `close()`: no live task owns the connection then.
+async fn connect_out() {
+    let out = OUT.load(Ordering::SeqCst);
+    let Some(target) = *TARGET.lock().unwrap() else {
+        return;
+    };
+    let connecting = if out == OUT_TLS {
+        ringline::connect_tls(target, "localhost")
+    } else {
+        ringline::connect(target)
+    };
+    let outcome = match connecting {
+        Ok(f) => f.await.map(|_| ()).map_err(|e| e.kind()),
+        Err(_) => Err(std::io::ErrorKind::Other),
+    };
+    *RESULT.lock().unwrap() = Some(outcome);
 }
 
 type Workers = Vec<std::thread::JoinHandle<Result<(), ringline::Error>>>;
@@ -140,6 +165,7 @@ fn reset(mode: u8, out: u8, target: Option<SocketAddr>) {
     OUT.store(out, Ordering::SeqCst);
     *TARGET.lock().unwrap() = target;
     *RESULT.lock().unwrap() = None;
+    ACCEPTS.store(0, Ordering::SeqCst);
 }
 
 /// Launch with a listener.
@@ -430,4 +456,82 @@ fn ownerless_outbound_closes_at_the_peer_end_plaintext() {
 fn ownerless_outbound_closes_at_the_peer_end_tls() {
     ownerless_outbound(true, true);
     ownerless_outbound(false, true);
+}
+
+/// io_uring: as `ownerless_outbound`, but the task that connected was an
+/// accepted connection's, and a new client has since been accepted into
+/// the same slot, so a live task has the ended task's id. The connection
+/// from `connect` still closes at its peer's end of stream, not when the
+/// unrelated task ends (`HOLD` later).
+#[cfg(has_io_uring)]
+fn ownerless_outbound_after_id_reuse(keep_open: bool, use_tls: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (server, client) = tls_configs();
+    let target = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = builder(keep_open)
+        .tls_client(TlsClientConfig::new(client))
+        .build()
+        .unwrap();
+    let out = if use_tls { OUT_TLS } else { OUT_PLAIN };
+    reset(MODE_CONNECT_ONCE, out, Some(target.local_addr().unwrap()));
+    let (shutdown, handles) = RinglineBuilder::new(config)
+        .bind("127.0.0.1:0".parse().unwrap())
+        .launch::<Handler>()
+        .expect("launch");
+    let addr = shutdown.bound_addr().expect("bound address");
+
+    let mut first = connect(addr);
+    let (mut peer, _) = target.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut tls = None;
+    if use_tls {
+        let mut c = rustls::ServerConnection::new(server).unwrap();
+        while c.is_handshaking() {
+            c.complete_io(&mut peer).expect("server handshake");
+        }
+        tls = Some(c);
+    }
+    assert_eq!(wait_for_result(Duration::from_secs(5)), Some(Ok(())), "connect");
+    // The first task has returned, and its connection has closed.
+    let mut rest = Vec::new();
+    first.read_to_end(&mut rest).expect("first connection closes");
+    // A second client takes the freed slot, so its task has the same id.
+    let second = connect(addr);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ACCEPTS.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(ACCEPTS.load(Ordering::SeqCst), 2, "second task started");
+    std::thread::sleep(Duration::from_millis(50));
+
+    if let Some(c) = tls.as_mut() {
+        c.send_close_notify();
+        while c.wants_write() {
+            c.write_tls(&mut peer).unwrap();
+        }
+    }
+    peer.shutdown(Shutdown::Write).unwrap();
+    let start = Instant::now();
+    let r = peer.read_to_end(&mut rest);
+    let elapsed = start.elapsed();
+    drop(second);
+    stop(shutdown, handles);
+    assert!(
+        r.is_ok() && elapsed < Duration::from_secs(1),
+        "keep_open={keep_open} tls={use_tls}: the ownerless connection stayed open: {r:?} after {elapsed:?}"
+    );
+}
+
+#[cfg(has_io_uring)]
+#[test]
+fn ownerless_outbound_closes_at_the_peer_end_after_id_reuse_plaintext() {
+    ownerless_outbound_after_id_reuse(true, false);
+    ownerless_outbound_after_id_reuse(false, false);
+}
+
+#[cfg(has_io_uring)]
+#[test]
+fn ownerless_outbound_closes_at_the_peer_end_after_id_reuse_tls() {
+    ownerless_outbound_after_id_reuse(true, true);
+    ownerless_outbound_after_id_reuse(false, true);
 }
