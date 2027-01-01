@@ -82,6 +82,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring: `DriverCtx::close` on a connection with
+  `enable_recv_forward` left the received buffers held for `forward_held`
+  in place, and the slot's next connection received them: a client got the
+  previous client's bytes ahead of its own (20 of 20 runs in the test). It
+  also did not cancel a `forward_to` in progress, so a forward into a sink
+  that takes nothing kept the connection's slot (still held after 3 s in
+  every run, plaintext and TLS, `keep_open_after_peer_fin` off and on).
+  `DriverCtx::close` now runs the same receive- and forward-side teardown
+  as `ConnCtx::close()`, right after the callback that called it returns:
+  the held buffers go back to the ring once, and the forward's write is
+  cancelled. On TLS it still sends a `close_notify`, bounded by
+  `close_notify_timeout_ms`. A `forward_held` after it now resolves
+  `Ok(0)`, as after `ConnCtx::close()`, where it was refused with
+  `NotConnected`. The `Close` completion now also gives back any buffer
+  still held, as a backstop. (RINGLINE-224)
+
 - io_uring, with `keep_open_after_peer_fin` off (the default): a
   `forward_to` started in the poll the peer's FIN woke the task for (the
   data and the FIN arrived in one batch) now wakes the task when its
@@ -116,18 +132,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `close_notify` requests, and an error after that close has been
   requested. A FIN that arrives while the forward has bytes to write
   requests its close only when the forward ends, so a send that fails
-  before then still stops it. `DriverCtx::close` refuses later sends but
-  does not cancel the forward's write: a sink that does not take it keeps
-  the slot.
+  before then still stops it. `DriverCtx::close` stops it too, as
+  `ConnCtx::close()` does (RINGLINE-224).
 
 - io_uring: after the application closes a connection (`ConnCtx::close()`,
   `DriverCtx::close`, the connection task returning or panicking), every
   later send on it is refused with `NotConnected`: `send`, `send_nowait`,
   `send_parts` (`build`, `submit_batch`, `submit_batch_await`),
   `send_chain`, `send_chain_nowait` and `forward_recv_buf`, plaintext and
-  TLS. A `forward_held` after `DriverCtx::close` is refused too; after
-  `ConnCtx::close()` it resolves `Ok(0)`, since that close has already
-  given the held buffers back. A direct echo (`run_direct_echo`) echoes
+  TLS. A `forward_held` after either close resolves `Ok(0)`, since the
+  close has already given the held buffers back (`DriverCtx::close` since
+  RINGLINE-224). A direct echo (`run_direct_echo`) echoes
   nothing more: it drops the bytes it receives and reports nothing. What
   was queued before the close still goes out first, unless this end closes
   with unread input (the kernel can then reset the connection) or, on

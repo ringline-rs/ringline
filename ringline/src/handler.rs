@@ -269,6 +269,10 @@ pub struct DriverCtx<'a> {
     /// on the same deferred path as `close_connection` — the Close SQE is
     /// only submitted once in-flight sends, queued sends, and chains drain.
     pub(crate) pending_finalize_closes: &'a mut Vec<u32>,
+    /// Closes started by `DriverCtx::close`, finished by the event loop once
+    /// the callback returns (`Driver::finish_ctx_closes`). Same list as
+    /// `backend::uring::driver::Driver::ctx_closes`.
+    pub(crate) ctx_closes: &'a mut Vec<(u32, u32, bool)>,
     /// Connections whose queued head send could not be pushed (SQ still
     /// full after submit); `submit_or_queue` parks the entry here instead of
     /// failing. Same list as `backend::uring::driver::Driver::pending_send_retries`,
@@ -600,16 +604,18 @@ impl<'a> DriverCtx<'a> {
     /// reset the connection, and the peer can lose part of what was sent.
     ///
     /// On TLS, what has not drained within `close_notify_timeout_ms` (default
-    /// 5 s) is dropped, and the peer then sees no close_notify. A `forward_to`
-    /// in progress is not cancelled.
+    /// 5 s) is dropped, and the peer then sees no close_notify.
+    ///
+    /// Once this callback returns, the connection is torn down as by
+    /// [`ConnCtx::close`](crate::ConnCtx::close): a `forward_to` in progress
+    /// is stopped (its write in flight is cancelled, and it writes no more),
+    /// and the received buffers held for
+    /// [`ConnCtx::forward_held`](crate::ConnCtx::forward_held) go back to the
+    /// ring unsent, so a `forward_held` after it resolves `Ok(0)`.
     ///
     /// Sends made after it, here or from any task's
     /// [`ConnCtx`](crate::ConnCtx) for the connection, are refused with
     /// `NotConnected`, as after [`ConnCtx::close`](crate::ConnCtx::close).
-    /// Unlike that close, this one leaves the buffers held for
-    /// [`ConnCtx::forward_held`](crate::ConnCtx::forward_held) in place, and
-    /// a `forward_held` after it is refused with `NotConnected` rather than
-    /// resolving `Ok(0)`.
     pub fn close(&mut self, conn: ConnToken) {
         if let Some(conn_state) = self.connections.get_mut(conn.index) {
             if conn_state.generation != conn.generation {
@@ -628,9 +634,16 @@ impl<'a> DriverCtx<'a> {
             // `cancel()` marks the receive side closed without starting a
             // close, so the mark alone does not mean a close is pending.
             let state = &self.send_queues[conn.index as usize];
-            if matches!(conn_state.recv_mode, crate::connection::RecvMode::Closed)
-                && (state.close_pending || state.close_submitted)
-            {
+            let already_closing =
+                matches!(conn_state.recv_mode, crate::connection::RecvMode::Closed)
+                    && (state.close_pending || state.close_submitted);
+            // The receive- and forward-side teardown needs parts of the
+            // driver this ctx does not borrow; the event loop runs it once
+            // the callback returns (`Driver::finish_ctx_closes`), the same
+            // teardown as `ConnCtx::close`.
+            self.ctx_closes
+                .push((conn.index, conn.generation, !already_closing));
+            if already_closing {
                 return;
             }
             conn_state.recv_mode = crate::connection::RecvMode::Closed;
