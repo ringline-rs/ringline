@@ -2959,15 +2959,18 @@ impl CompletionBackend for UringBackend {
                 // SAFETY: the iovec array is valid from `submit` on.
                 let raw_iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
                 let reg_slot = if region != RegionId::UNREGISTERED {
+                    // An empty slice is dropped below, unsent, so it is not
+                    // validated either.
                     let valid = if raw_iov.is_empty() {
                         self.fixed_buffers.is_occupied(region.0)
                     } else {
                         raw_iov.iter().all(|v| {
-                            u32::try_from(v.iov_len).is_ok_and(|len| {
-                                self.fixed_buffers
-                                    .validate_region_ptr(region, v.iov_base as *const u8, len)
-                                    .is_ok()
-                            })
+                            v.iov_len == 0
+                                || u32::try_from(v.iov_len).is_ok_and(|len| {
+                                    self.fixed_buffers
+                                        .validate_region_ptr(region, v.iov_base as *const u8, len)
+                                        .is_ok()
+                                })
                         })
                     };
                     if !valid {
@@ -4837,6 +4840,62 @@ mod tests {
                 .expect("drain"),
             0
         );
+    }
+
+    /// A region send's empty slice is dropped unsent, and so is not
+    /// validated: one outside the region does not fail the send, which the
+    /// portable driver relies on when it names a slab entry's iovecs, empty
+    /// guards included, directly.
+    #[test]
+    fn region_send_does_not_validate_an_empty_slice() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(UringBackend::setup);
+        let mut b = h.setup();
+        let (fd, mut peer) = h.stream(&mut b);
+        let (buf, region) = leaked_region(4096, 0, false);
+        for (i, byte) in buf.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        b.register_region(0, &region).expect("register slot 0");
+        let outside = vec![0xbbu8; 64];
+        let iov = [
+            iov_of(&buf[..1024]),
+            iov_of(&outside[..0]),
+            iov_of(&buf[1024..2048]),
+        ];
+        // SAFETY: `buf` is leaked and `outside` outlives the send.
+        unsafe {
+            b.submit(
+                Op::SendZc {
+                    fd,
+                    iov: iov.as_ptr(),
+                    iovcnt: 3,
+                    region: RegionId(0),
+                },
+                1,
+            )
+            .expect("submit SendZc");
+        }
+        let mut out = Vec::new();
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(10);
+        while got.len() < 2048 {
+            assert!(Instant::now() < end, "peer read timed out");
+            h.peer_read(&mut b, &mut peer, &mut got);
+            b.poll(&mut out).expect("poll");
+            assert!(
+                out.iter().all(|c| c.result >= 0),
+                "the send failed: {out:?}"
+            );
+        }
+        let c = wait_final(&mut b, 1, &mut out);
+        assert_eq!(c.result, 2048, "the empty slice is skipped, not refused");
+        if c.flags & F_MORE != 0 {
+            let n = wait_notif(&mut b, 1, &mut out);
+            assert_eq!(n.result, 0);
+        }
+        assert_eq!(got.as_slice(), &buf[..2048]);
+        drop(outside);
     }
 
     #[test]

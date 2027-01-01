@@ -410,7 +410,8 @@ pub(crate) struct InFlightSend {
     /// completion; 0 before one.
     pub(crate) written: usize,
     /// The slices the operation names, into `entries`' buffers. Empty for
-    /// `SendEntries::One`, whose `Op::Send` names its one slice directly.
+    /// `SendEntries::One`, whose `Op::Send` names its one slice directly, or
+    /// whose `Op::SendZc` names its slab entry's iovecs.
     pub(crate) iov: Vec<libc::iovec>,
     /// Bytes the operation writes.
     pub(crate) total: usize,
@@ -434,12 +435,15 @@ pub(crate) struct InFlightSend {
 
 /// The entries of an [`InFlightSend`].
 pub(crate) enum SendEntries {
-    /// One entry sent whole or in part as one `Op::Send`, with no `iov`
-    /// vector: the common send, which then takes no vector from
+    /// One entry sent whole or in part as one `Op::Send`, or one
+    /// `SendExtra::ZeroCopy` entry sent whole from its start as one
+    /// `Op::SendZc` naming the slab entry's iovecs, with no `iov` vector:
+    /// the common send, which then takes no vector from
     /// `Driver::spare_send_vecs`.
     One(PendingSend),
     /// The entries of a send taken from a queue of several, or one
-    /// `SendExtra::ZeroCopy` entry. The operation's slices are in
+    /// `SendExtra::ZeroCopy` entry that an earlier operation started or one
+    /// operation cannot carry whole. The operation's slices are in
     /// `InFlightSend::iov`.
     Many(Vec<PendingSend>),
 }
@@ -4637,6 +4641,24 @@ impl Driver {
         // coalesced TLS run needs two entries, so it is never this.
         // `one` is where those bytes start.
         let mut one: Option<*const u8> = None;
+        // A zero-copy entry that one operation carries whole goes out naming
+        // its slab entry's iovecs, which outlive the operation (the slab
+        // holds them until the notifications land), so it takes no vectors
+        // either and is not copied into `iov`. `UringBackend` copies the
+        // array at submission and drops empty slices without validating
+        // them, as the loop below drops them.
+        #[cfg(uring_engine_only)]
+        let mut zc_iov: Option<(*const libc::iovec, u32)> = None;
+        #[cfg(uring_engine_only)]
+        let zc_whole = matches!(
+            queue.front(),
+            Some(PendingSend {
+                extra: Some(SendExtra::ZeroCopy { total, .. }),
+                ..
+            }) if *total <= max_send_bytes
+        );
+        #[cfg(not(uring_engine_only))]
+        let zc_whole = false;
         let (entries, iov) = if queue.len() == 1 && !front_zero_copy {
             let entry = queue.pop_front().expect("one entry");
             let (base_ptr, rest_len, _) = entry.unsent();
@@ -4650,6 +4672,30 @@ impl Driver {
             }
             one = Some(base_ptr);
             (SendEntries::One(entry), Vec::new())
+        } else if zc_whole {
+            #[cfg(uring_engine_only)]
+            {
+                let entry = queue.pop_front().expect("front exists");
+                let Some(SendExtra::ZeroCopy {
+                    slab_idx,
+                    region,
+                    total: len,
+                }) = entry.extra
+                else {
+                    unreachable!()
+                };
+                // No operation has started it: one that did left more than
+                // `max_send_bytes` unsent (`partial`), so `len` would be
+                // larger.
+                debug_assert_eq!(entry.offset, 0);
+                let v = self.send_slab.iovecs(slab_idx);
+                zc_iov = Some((v.as_ptr(), v.len() as u32));
+                total = len;
+                zc_send = Some((slab_idx, region));
+                (SendEntries::One(entry), Vec::new())
+            }
+            #[cfg(not(uring_engine_only))]
+            unreachable!()
         } else {
             #[cfg(uring_engine_only)]
             let is_tls = self.backend_conns[idx].tls
@@ -4889,10 +4935,12 @@ impl Driver {
                 len: total as u32,
             }
         } else if let Some((_, region)) = zc_send {
+            let (iov, iovcnt) =
+                zc_iov.unwrap_or((in_flight.iov.as_ptr(), in_flight.iov.len() as u32));
             Op::SendZc {
                 fd,
-                iov: in_flight.iov.as_ptr(),
-                iovcnt: in_flight.iov.len() as u32,
+                iov,
+                iovcnt,
                 region,
             }
         } else if in_flight.iov.len() == 1 {
@@ -4933,8 +4981,11 @@ impl Driver {
         // entries' buffers (for `SendEntries::One`, the one entry's buffer
         // directly), which `send_slots[slot]` owns until the
         // completion: moving the `InFlightSend` into the table moves no heap
-        // buffer, and nothing writes to the entries meanwhile. The worker
-        // drains the backend before the driver drops.
+        // buffer, and nothing writes to the entries meanwhile. A whole
+        // zero-copy entry's `Op::SendZc` names its slab entry's iovecs
+        // instead, which the slab keeps unchanged until it releases the
+        // entry, after the operation's final completion and notifications.
+        // The worker drains the backend before the driver drops.
         match unsafe { self.backend.submit(op, user_data) } {
             Ok(()) => {
                 #[cfg(uring_engine_only)]
@@ -7199,6 +7250,142 @@ pub(crate) mod tests {
         let mut ops = 0;
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while driver.sends_outstanding(idx) {
+            if driver.backend_conns[idx].send == SendSide::Idle
+                && !driver.queued_sends[idx].is_empty()
+            {
+                ops += 1;
+                assert!(
+                    driver.settled_sends.is_empty(),
+                    "settled before the last part"
+                );
+            }
+            assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+            assert!(std::time::Instant::now() < deadline, "never sent");
+        }
+        assert_eq!(ops, 4, "three full operations and the rest");
+        assert_eq!(read.join().expect("reader"), payload, "in order and intact");
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(*completions[0].1.as_ref().expect("sent"), len as u32);
+    }
+
+    /// A guard for the zero-copy send tests below.
+    #[cfg(uring_engine_only)]
+    struct VecGuard(Vec<u8>);
+
+    #[cfg(uring_engine_only)]
+    impl crate::guard::SendGuard for VecGuard {
+        fn as_bytes(&self) -> &[u8] {
+            &self.0
+        }
+        fn region(&self) -> crate::buffer::fixed::RegionId {
+            crate::buffer::fixed::RegionId::UNREGISTERED
+        }
+    }
+
+    /// Queue a zero-copy send of `payload` on `conn`, settling `id`.
+    #[cfg(uring_engine_only)]
+    fn queue_guarded(driver: &mut Driver, conn: ConnId, payload: &[u8], id: SendId) {
+        let mut ctx = driver.make_ctx();
+        let builder = ctx.send_parts(conn).expect("a builder");
+        builder
+            .guard(crate::guard::GuardBox::new(VecGuard(payload.to_vec())))
+            .submit_awaited(id)
+            .expect("queued");
+        assert!(
+            matches!(
+                driver.queued_sends[conn.index as usize]
+                    .front()
+                    .and_then(|e| e.extra.as_ref()),
+                Some(SendExtra::ZeroCopy { .. })
+            ),
+            "queued as a zero-copy entry"
+        );
+    }
+
+    /// A zero-copy entry that one operation carries whole goes out as one
+    /// `Op::SendZc` naming its slab entry's iovecs: the in-flight send holds
+    /// the entry alone (`SendEntries::One`) and no vector of its own. The
+    /// bytes arrive intact, the id settles once, and the slab entry is
+    /// released after the notification.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn a_whole_zero_copy_entry_names_its_slab_iovecs() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(1);
+        let len = 64 * 1024;
+        let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let slab_free = driver.send_slab.free_count();
+        queue_guarded(&mut driver, conn, &payload, ids[0]);
+        let spare = driver.spare_send_vecs.len();
+        driver.submit_dirty_sends();
+        let SendSide::Send { slot } = driver.backend_conns[idx].send else {
+            panic!("the send is in flight");
+        };
+        let in_flight = driver.send_slots[slot as usize]
+            .as_ref()
+            .expect("in flight");
+        assert!(
+            matches!(in_flight.entries, SendEntries::One(_)),
+            "the entry alone"
+        );
+        assert!(in_flight.iov.is_empty(), "no vector of its own");
+        assert_eq!(in_flight.total, len);
+        assert!(!in_flight.partial);
+        assert_eq!(
+            driver.spare_send_vecs.len(),
+            spare,
+            "no spare vectors taken"
+        );
+        let mut reader = client;
+        let read = std::thread::spawn(move || {
+            let mut got = vec![0u8; len];
+            reader.read_exact(&mut got).expect("read it all");
+            got
+        });
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        assert_eq!(read.join().expect("reader"), payload, "intact");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while driver.send_slab.free_count() != slab_free {
+            assert!(std::time::Instant::now() < deadline, "slab never released");
+            assert!(pump_sends(&mut driver, Duration::from_millis(10)).is_empty());
+        }
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1, "settles once");
+        assert_eq!(*completions[0].1.as_ref().expect("sent"), len as u32);
+    }
+
+    /// A zero-copy entry longer than one operation carries
+    /// (`max_send_bytes`, 64 KiB here) goes out in several, in order, with
+    /// its id settled once, after the last: the whole-entry path of
+    /// `submit_sends` does not take it.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn a_zero_copy_entry_longer_than_one_operation_goes_out_in_several() {
+        let config = test_config();
+        let (mut driver, _wake) = test_driver(&config);
+        let (conn_index, client) = attach_conn(&mut driver);
+        let idx = conn_index as usize;
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(1);
+        driver.max_send_bytes = 64 * 1024;
+        let len = 3 * driver.max_send_bytes + 100;
+        let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let slab_free = driver.send_slab.free_count();
+        queue_guarded(&mut driver, conn, &payload, ids[0]);
+        let mut reader = client;
+        let read = std::thread::spawn(move || {
+            let mut got = vec![0u8; len];
+            reader.read_exact(&mut got).expect("read it all");
+            got
+        });
+        let mut ops = 0;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while driver.sends_outstanding(idx) || driver.send_slab.free_count() != slab_free {
             if driver.backend_conns[idx].send == SendSide::Idle
                 && !driver.queued_sends[idx].is_empty()
             {
