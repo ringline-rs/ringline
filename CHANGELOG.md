@@ -51,8 +51,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   usually succeeds; the next one fails and closes it. With the flag off
   nothing changes. It fixes, when on, the reply still lost on io_uring
   after #1207 (a send made in a poll something other than the connection
-  woke), a reply after a `forward_to` started once the peer's FIN had
-  been read, and on mio a reply sent after a TLS close_notify that an
+  woke), and on mio a reply sent after a TLS close_notify that an
   established connection read, from a later poll (20 of 20 lost with a
   50 ms timer before the reply; mio's plaintext FIN already closes
   nothing). Backport of the semantics of #809, opt-in on this line.
@@ -82,6 +81,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   its `"0.2"` requirement, as on main.
 
 ### Fixed
+
+- io_uring, with `keep_open_after_peer_fin` off (the default): a
+  `forward_to` started in the poll the peer's FIN woke the task for (the
+  data and the FIN arrived in one batch) now wakes the task when its
+  writes complete, so the task's reply after it is delivered. The FIN had
+  already requested the close, and the forward write's completion saw it
+  and returned without waking the task: the close was committed, the task
+  dropped and the reply lost, for file and socket sinks alike (0 reply
+  bytes in most runs, 5 B to 700 KB). A short write to a socket sink was
+  not resubmitted either. The close now waits for the forward, as it
+  waits for sends, and is committed once its last write has completed and
+  the task has been polled, even if the task goes on to wait on something
+  else. With the flag on this did not happen. (RINGLINE-212)
+
+- io_uring, with `keep_open_after_peer_fin` off: a TLS peer's
+  `close_notify` that arrives while a `forward_to` is writing no longer
+  stops it. The close it requested cancelled the write in flight, or
+  dropped the result of one just completed; that write was not counted,
+  and the next one went to the offset already written. A file sink could
+  hold a corrupt or short prefix (18 of 30 runs with a 2 MB body),
+  `forward_to` did not return, and the reply was lost in every run. The
+  forward now runs to its end and the close waits for it, as for a forward
+  started behind a FIN, so a connection whose sink does not move keeps its
+  slot until the forward is dropped or `ConnCtx::close()` is called, where
+  the `close_notify` used to free it. With the flag on, the
+  `close_notify` ends only the read half, as before. (RINGLINE-212)
+
+  Which closes stop a `forward_to` in progress (its write in flight is
+  cancelled and no more is written): `ConnCtx::close()`, the connection
+  task returning or panicking, and the first close of a connection for an
+  error (a failed send, a TLS error, a read error or reset, an accumulator
+  overflow). Which do not: the close the peer's FIN or a TLS
+  `close_notify` requests, and an error after that close has been
+  requested. A FIN that arrives while the forward has bytes to write
+  requests its close only when the forward ends, so a send that fails
+  before then still stops it. `DriverCtx::close` refuses later sends but
+  does not cancel the forward's write: a sink that does not take it keeps
+  the slot.
+
+- io_uring: after the application closes a connection (`ConnCtx::close()`,
+  `DriverCtx::close`, the connection task returning or panicking), every
+  later send on it is refused with `NotConnected`: `send`, `send_nowait`,
+  `send_parts` (`build`, `submit_batch`, `submit_batch_await`),
+  `send_chain`, `send_chain_nowait` and `forward_recv_buf`, plaintext and
+  TLS. A `forward_held` after `DriverCtx::close` is refused too; after
+  `ConnCtx::close()` it resolves `Ok(0)`, since that close has already
+  given the held buffers back. A direct echo (`run_direct_echo`) echoes
+  nothing more: it drops the bytes it receives and reports nothing. What
+  was queued before the close still goes out first, unless this end closes
+  with unread input (the kernel can then reset the connection) or, on
+  io_uring, `DriverCtx::close` on TLS reaches `close_notify_timeout_ms`.
+  With two or more sends outstanding at the close (a `send_nowait` queued
+  behind a task's awaited send), each completion woke a task that loops on
+  awaited sends, whose next send was accepted before the queue drained, so the
+  close never took effect and the peer kept receiving for as long as the
+  writer went on (4 s in the test, with `keep_open_after_peer_fin` off
+  and on). With one send outstanding the close was already committed
+  (#1207). `forward_held` with bytes held now also refuses after a
+  committed Close or a failed send, which it did not check for before.
+  mio already refused such sends from the end of the event-loop pass that
+  closed. (RINGLINE-212)
+
+- The rustdoc of `ConnCtx::close` promised a TLS `close_notify`. On
+  io_uring that close sends none; `DriverCtx::close`, and both closes on
+  mio, do. The rustdoc now says so, and which sends are refused after
+  each close. (RINGLINE-212)
 
 - An awaited `send` of no bytes, and on io_uring an awaited `send_chain`
   whose closure submits nothing (an empty chain, or no `finish`), resolve
@@ -186,20 +251,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   I/O) once the pass in which the connection's last send completed has
   ended, since the Close is committed then. Send the reply in the poll
   that sees the end, or in the polls its own sends' completions wake.
-  Also still lost, as before this change: a reply sent after a
-  `forward_to` that was started once the peer's FIN had been processed.
   `ConfigBuilder::keep_open_after_peer_fin(true)` (see Added) delivers
-  both.
+  it. A reply sent after a `forward_to` that was started once the peer's
+  FIN had been processed is delivered with the flag off too; see the
+  first entry of this section (RINGLINE-212).
   A close the application asks for (`ConnCtx::close()`, the connection
   task returning or panicking) is committed as before: at once when
   nothing is outstanding, otherwise by the completion of the last
-  outstanding send, chain or shutdown. So a send made after `close()`
-  with nothing queued before it is refused, and a task that loops on
-  awaited sends is refused and the peer sees the end promptly, as long as
-  no other send of that connection is outstanding when the task's send
-  completes; while one is, that completion is not the last, and the
-  task's next send is accepted. What was queued before the close still
-  goes out. After the peer's FIN or
+  outstanding send, chain or shutdown. So a send made after `close()` is
+  refused, and a task that loops on awaited sends is refused and the peer
+  sees the end promptly, also with another send of that connection
+  outstanding (RINGLINE-212, above, which says what can keep a send
+  queued before the close from arriving). After the peer's FIN or
   close_notify, a task that keeps sending, each send in the poll the
   previous one's completion woke, keeps the connection open for as long as
   it does, as mio does for plaintext; until now io_uring refused its first
@@ -308,8 +371,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   called `enable_recv_forward`; call `close()` if it stops calling
   `forward_held` before that has sent everything and goes on to other work.
   A FIN that arrives before `forward_to` is called, and a TLS peer's
-  `close_notify`, still close the connection without waiting for the
-  forward to finish.
+  `close_notify`, request the close at once; the forward still runs to
+  its end, and the close waits for it (RINGLINE-212).
 - io_uring: a `ConnCtx::forward_to` started after the peer's FIN had closed
   the connection could send another connection's bytes to its sink. When the
   sink was slow, the close finished first and freed the buffer the write was

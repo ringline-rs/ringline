@@ -227,9 +227,11 @@ zero-copy through encryption. All TLS ciphertext chunks are serialized through
 the same connection queue: independent io_uring SQEs are not wire-ordered, so
 parallel TLS record submissions can interleave records.
 
-On close, the runtime emits `close_notify`, drains its queued ciphertext, then
-closes the socket. `close_notify_timeout_ms` bounds this graceful phase; an
-expired deadline forces close. `ConnCtx::eof_truncated` distinguishes a TCP FIN
+`DriverCtx::close`, and on mio every close the application makes, emits
+`close_notify` after the queued ciphertext, then closes the socket. On io_uring
+`ConnCtx::close` and the task's return close without one, and
+`close_notify_timeout_ms` bounds `DriverCtx::close`: an expired deadline forces
+the close. `ConnCtx::eof_truncated` distinguishes a TCP FIN
 without peer `close_notify` from a clean TLS EOF.
 
 ## Backpressure, shutdown, and failures
