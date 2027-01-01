@@ -641,14 +641,8 @@ impl<'a> DriverCtx<'a> {
             // driver this ctx does not borrow; the event loop runs it once
             // the callback returns (`Driver::finish_ctx_closes`), the same
             // teardown as `ConnCtx::close`.
-            if !self
-                .ctx_closes
-                .iter()
-                .any(|&(i, g, _)| i == conn.index && g == conn.generation)
-            {
-                self.ctx_closes
-                    .push((conn.index, conn.generation, !already_closing));
-            }
+            self.ctx_closes
+                .push((conn.index, conn.generation, !already_closing));
             if already_closing {
                 return;
             }

@@ -404,8 +404,6 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 }
             }
             drop(guard);
-            // The rest of each `DriverCtx::close` the callback made.
-            self.driver.finish_ctx_closes();
 
             // Commit the closes registered since the last drain.
             // `close_connection` registers a connection it closes with
@@ -519,8 +517,9 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
 
     /// The end-of-iteration drain of `pending_finalize_closes`.
     fn finalize_pending_closes(&mut self) {
-        // Each callback finishes its own `DriverCtx::close`s; this catches a
-        // ctx made anywhere else.
+        // The rest of each `DriverCtx::close` made since the last drain:
+        // `on_tick`'s, which runs just before this, and any other ctx's.
+        // (`on_notify` runs it right after its callback.)
         self.driver.finish_ctx_closes();
         if !self.driver.pending_finalize_closes.is_empty() {
             let mut pending = std::mem::take(&mut self.driver.pending_finalize_closes);
@@ -11719,6 +11718,27 @@ mod tests {
         assert_eq!(el.driver.provided_bufs.free(), entries);
     }
 
+    /// The `Close` completion gives back a buffer still held for
+    /// `forward_held`, once, and clears the opt-in flag: a close that missed
+    /// them cannot hand them to the slot's next connection.
+    #[test]
+    fn close_completion_gives_back_a_held_buffer_once() {
+        let mut el = make_test_loop();
+        let conn_index = stage_recv_forward(&mut el, &[3], 100);
+        let ci = conn_index as usize;
+        el.test_dispatch_cqe(UserData::encode(OpTag::Close, conn_index, 0).raw(), 0, 0);
+        assert!(el.driver.recv_hold[ci].is_empty());
+        assert!(!el.driver.recv_forward[ci]);
+        assert_eq!(
+            el.driver
+                .pending_replenish
+                .iter()
+                .filter(|&&b| b == 3)
+                .count(),
+            1
+        );
+    }
+
     /// `DriverCtx::close` during a `forward_to` write stops the write, as
     /// `ConnCtx::close` does: the Close waits for its (cancelled) CQE rather
     /// than for a sink that may never take the bytes.
@@ -11751,6 +11771,49 @@ mod tests {
                 .as_ref()
                 .is_some_and(|w| w.stopped_by_close),
             "the write is cancelled and marked"
+        );
+        el.driver.forward_write[ci] = None;
+    }
+
+    /// The peer's close_notify started the close and left the forward
+    /// running (`close_connection_for_peer_end`); `DriverCtx::close` after it
+    /// stops the forward, as `ConnCtx::close` (`close_by_app`) does.
+    #[test]
+    fn driver_ctx_close_after_the_peers_end_stops_a_forward_write() {
+        let mut el = make_test_loop();
+        let conn_index = accept_connection(&mut el);
+        let ci = conn_index as usize;
+        let generation = el.driver.connections.generation(conn_index);
+        el.driver.forward_write[ci] = Some(crate::backend::uring::driver::ForwardWriteState {
+            backing: crate::backend::HeldRecvBuf::Owned(bytes::Bytes::from_static(b"x")),
+            total: 1,
+            written: 0,
+            wait_backoff: 0,
+            abandoned: false,
+            stopped_by_close: false,
+            base_offset: 0,
+            sink_fd: -1,
+            is_file: false,
+            generation: 7,
+        });
+        el.driver.close_connection_for_peer_end(conn_index);
+        assert!(
+            !el.driver.forward_write[ci]
+                .as_ref()
+                .unwrap()
+                .stopped_by_close
+        );
+
+        el.driver
+            .make_ctx()
+            .close(crate::handler::ConnToken::new(conn_index, generation));
+        el.driver.finish_ctx_closes();
+
+        assert!(
+            el.driver.forward_write[ci]
+                .as_ref()
+                .is_some_and(|w| w.stopped_by_close),
+            "the application's close stops the forward"
         );
         el.driver.forward_write[ci] = None;
     }
