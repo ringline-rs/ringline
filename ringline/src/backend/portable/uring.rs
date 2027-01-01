@@ -2959,20 +2959,18 @@ impl CompletionBackend for UringBackend {
                 // SAFETY: the iovec array is valid from `submit` on.
                 let raw_iov = unsafe { std::slice::from_raw_parts(iov, iovcnt as usize) };
                 let reg_slot = if region != RegionId::UNREGISTERED {
+                    // The region must be registered whatever the slices are.
                     // An empty slice is dropped below, unsent, so it is not
-                    // validated either.
-                    let valid = if raw_iov.is_empty() {
-                        self.fixed_buffers.is_occupied(region.0)
-                    } else {
-                        raw_iov.iter().all(|v| {
+                    // validated against the region.
+                    let valid = self.fixed_buffers.is_occupied(region.0)
+                        && raw_iov.iter().all(|v| {
                             v.iov_len == 0
                                 || u32::try_from(v.iov_len).is_ok_and(|len| {
                                     self.fixed_buffers
                                         .validate_region_ptr(region, v.iov_base as *const u8, len)
                                         .is_ok()
                                 })
-                        })
-                    };
+                        });
                     if !valid {
                         self.complete_now(user_data, -libc::EFAULT);
                         return Ok(());
@@ -4932,9 +4930,10 @@ mod tests {
     }
 
     /// A region send's empty slice is dropped unsent, and so is not
-    /// validated: one outside the region does not fail the send, which the
-    /// portable driver relies on when it names a slab entry's iovecs, empty
-    /// guards included, directly.
+    /// validated: one outside the region does not fail the send. The portable
+    /// driver relies on this when it names a slab entry's iovecs directly: an
+    /// empty copy part beside guards of one region has no copy bytes, so its
+    /// iovec is `(null, 0)`, outside the region.
     #[test]
     fn region_send_does_not_validate_an_empty_slice() {
         use crate::backend::completion_backend::contract::Harness;
@@ -4997,9 +4996,25 @@ mod tests {
         let outside = vec![0xbbu8; 4096];
 
         // Empty slot 0, out-of-range slot, and multi-slice on empty slot.
+        // Then only empty slices, which are not validated against the region,
+        // on the empty slot and the out-of-range one: the region is checked
+        // all the same.
         let iov = [iov_of(&buf[..1024])];
         let two_iov = [iov_of(&buf[..512]), iov_of(&buf[512..1024])];
+        let empty_iov = [iov_of(&buf[..0]), iov_of(&outside[..0])];
         unsafe {
+            for (ud, region) in [(7, RegionId(0)), (8, RegionId(999))] {
+                b.submit(
+                    Op::SendZc {
+                        fd,
+                        iov: empty_iov.as_ptr(),
+                        iovcnt: 2,
+                        region,
+                    },
+                    ud,
+                )
+                .unwrap();
+            }
             b.submit(
                 Op::SendZc {
                     fd,
@@ -5073,7 +5088,7 @@ mod tests {
         }
         let mut out = Vec::new();
         b.poll(&mut out).expect("poll");
-        for ud in 1..=6 {
+        for ud in 1..=8 {
             let c = wait_final(&mut b, ud, &mut out);
             assert_eq!(c.result, -libc::EFAULT, "op {ud}: {out:?}");
         }

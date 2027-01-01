@@ -285,7 +285,8 @@ pub(crate) enum Op<F> {
     /// [`Limits::max_in_flight`] until its `F_NOTIF` (if any) is returned.
     ///
     /// When `region != RegionId::UNREGISTERED`, completes with `-EFAULT` if
-    /// `region` is not registered or any slice lies outside it. When
+    /// `region` is not registered or any non-empty slice lies outside it. An
+    /// empty slice is not sent and may lie anywhere. When
     /// [`Caps::FIXED_BUFFER_SENDS`] is set and the backend's fixed-buffer
     /// send probe enabled this send for `region`, it names `region`'s
     /// registered buffer; otherwise it sends as an unregistered zero-copy

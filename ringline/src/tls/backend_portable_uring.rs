@@ -4,9 +4,11 @@
 //! Ciphertext lands in [`SendCopyPool`] slots whose lifetime the portable
 //! driver's send queue and completion handlers own, mirroring
 //! `tls::backend_uring` without constructing io_uring driver `Sqe`s. Each
-//! function returns [`PoolChunk`]s (or places them into [`TlsOutput`]) so the
-//! portable driver can queue them as `PendingSend::pool_slot` entries and
-//! coalesce consecutive TLS ciphertext runs into `Op::SendZc` / `Op::SendV`.
+//! function appends [`PoolChunk`]s to a vector the caller passes in (for an
+//! application-data send, the driver's kept `tls_send_chunks`) or places them
+//! into [`TlsOutput`], so the portable driver can queue them as
+//! `PendingSend::pool_slot` entries and coalesce consecutive TLS ciphertext
+//! runs into `Op::SendZc` / `Op::SendV`.
 //!
 //! **Never drive the state machine to "flush" leftovers after encrypting or
 //! queueing an alert.** rustls' `write_fragments` drains `sendable_tls` into
@@ -268,7 +270,10 @@ pub(crate) fn encrypt_to_chunks(
             // exclusively until `set_filled`/`release`, and the borrow ends
             // before either.
             let dst = unsafe { std::slice::from_raw_parts_mut(ptr, cap as usize) };
-            match unbuffered::encrypt_chunk(tls_conn, &plaintext[offset..], dst) {
+            let sealed = unbuffered::encrypt_chunk(tls_conn, &plaintext[offset..], dst);
+            #[cfg(test)]
+            let sealed = inject::apply(out.len() - start, sealed);
+            match sealed {
                 Ok((used_pt, used_ct)) if used_pt > 0 && used_ct > 0 => {
                     send_copy_pool.set_filled(slot, used_ct as u32);
                     out.push(PoolChunk {
@@ -301,6 +306,48 @@ pub(crate) fn encrypt_to_chunks(
         permit,
         out,
     )
+}
+
+/// Test-only failure injection for `encrypt_to_chunks`' unbuffered loop.
+#[cfg(all(test, not(feature = "tls-buffered")))]
+pub(crate) mod inject {
+    use std::cell::Cell;
+    use std::io;
+
+    /// How an injected chunk fails.
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum Failure {
+        /// The seal reports no progress (`Ok((0, 0))`).
+        NoProgress,
+        /// The seal returns an error.
+        Error,
+    }
+
+    thread_local! {
+        static AT: Cell<Option<(usize, Failure)>> = const { Cell::new(None) };
+    }
+
+    /// Fail the seal of the `chunk`th chunk (from 0) of the next
+    /// `encrypt_to_chunks` call on this thread that reaches it.
+    pub(crate) fn fail_chunk(chunk: usize, failure: Failure) {
+        AT.with(|at| at.set(Some((chunk, failure))));
+    }
+
+    pub(super) fn apply(
+        chunk: usize,
+        sealed: io::Result<(usize, usize)>,
+    ) -> io::Result<(usize, usize)> {
+        match AT.with(Cell::get) {
+            Some((at, failure)) if at == chunk => {
+                AT.with(|at| at.set(None));
+                match failure {
+                    Failure::NoProgress => Ok((0, 0)),
+                    Failure::Error => Err(io::Error::other("injected seal failure")),
+                }
+            }
+            _ => sealed,
+        }
+    }
 }
 
 /// Return the slot of every chunk in `out` from `start` on to the pool, and

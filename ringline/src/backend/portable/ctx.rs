@@ -969,6 +969,17 @@ impl<'a> DriverCtx<'a> {
         Ok(())
     }
 
+    /// Return the slot of every chunk left in `tls_send_chunks` to the pool
+    /// and empty it. Only a panic caught while sealing leaves any there.
+    #[cfg(uring_engine_only)]
+    #[cold]
+    fn release_tls_send_chunks(&mut self) {
+        for chunk in self.tls_send_chunks.drain(..) {
+            self.core.send_copy_pool.release(chunk.slot);
+        }
+        *self.core.capacity_released = true;
+    }
+
     /// Encrypt `data` on TLS connection `conn` into `SendCopyPool` slots,
     /// reserving the pre-mutation ciphertext bound first and releasing unused
     /// slots afterwards, and append their chunks to `tls_send_chunks`, which
@@ -1451,8 +1462,11 @@ impl<'a> DriverOps<'a> for DriverCtx<'a> {
         #[cfg(uring_engine_only)]
         if tls {
             // The chunks go into `tls_send_chunks`, empty between sends, and
-            // are drained into the queue below.
-            debug_assert!(self.tls_send_chunks.is_empty());
+            // are drained into the queue below. A panic caught while sealing
+            // can leave chunks there; they belong to no queued send.
+            if !self.tls_send_chunks.is_empty() {
+                self.release_tls_send_chunks();
+            }
             self.encrypt_tls_send(conn, data, bounded)?;
             if self.tls_send_chunks.is_empty() {
                 if let Some(id) = id {

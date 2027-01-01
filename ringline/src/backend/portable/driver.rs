@@ -7368,6 +7368,84 @@ pub(crate) mod tests {
         assert_eq!(*completions[0].1.as_ref().expect("sent"), len as u32);
     }
 
+    /// A guard over a registered region, for the test below.
+    #[cfg(uring_engine_only)]
+    struct RegionGuard(&'static [u8], crate::buffer::fixed::RegionId);
+
+    #[cfg(uring_engine_only)]
+    impl crate::guard::SendGuard for RegionGuard {
+        fn as_bytes(&self) -> &[u8] {
+            self.0
+        }
+        fn region(&self) -> crate::buffer::fixed::RegionId {
+            self.1
+        }
+    }
+
+    /// An empty copy part beside a guard in a registered region has no copy
+    /// bytes, so its slab iovec is `(null, 0)`, outside the region. The
+    /// whole entry goes out as one `Op::SendZc` naming the region and that
+    /// iovec; the backend skips the empty slice rather than refusing the
+    /// send, and the guard's bytes arrive.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn an_empty_copy_part_beside_a_region_guard_is_delivered() {
+        use crate::buffer::fixed::{MemoryRegion, RegionId};
+        let config = ConfigBuilder::new()
+            .workers(1)
+            .pin_to_core(false)
+            .max_connections(16)
+            .send_pool(4, 64)
+            .max_registered_regions(1)
+            .build()
+            .expect("valid config");
+        let (mut driver, _wake) = test_driver(&config);
+        let len = 64 * 1024;
+        let buf: &'static mut [u8] = Box::leak(vec![0u8; len].into_boxed_slice());
+        for (i, byte) in buf.iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+        // SAFETY: leaked, so valid and unmoved for the life of the process.
+        let region = unsafe { MemoryRegion::new(buf.as_mut_ptr(), len) };
+        driver
+            .backend
+            .register_region(0, &region)
+            .expect("register slot 0");
+        let buf: &'static [u8] = buf;
+        let (conn_index, client) = attach_conn(&mut driver);
+        let conn = token(&driver, conn_index);
+        let ids = bounded_ids(1);
+        {
+            let mut ctx = driver.make_ctx();
+            ctx.send_parts(conn)
+                .expect("a builder")
+                .copy(b"")
+                .guard(crate::guard::GuardBox::new(RegionGuard(buf, RegionId(0))))
+                .submit_awaited(ids[0])
+                .expect("queued");
+        }
+        assert!(
+            matches!(
+                driver.queued_sends[conn_index as usize]
+                    .front()
+                    .and_then(|e| e.extra.as_ref()),
+                Some(SendExtra::ZeroCopy { region, .. }) if *region == RegionId(0)
+            ),
+            "queued as a zero-copy entry naming the region"
+        );
+        let mut reader = client;
+        let read = std::thread::spawn(move || {
+            let mut got = vec![0u8; len];
+            reader.read_exact(&mut got).expect("read it all");
+            got
+        });
+        assert!(pump_until_sent(&mut driver, conn_index).is_empty());
+        let completions = take_completions(&mut driver);
+        assert_eq!(completions.len(), 1, "settles once");
+        assert_eq!(*completions[0].1.as_ref().expect("sent"), len as u32);
+        assert_eq!(read.join().expect("reader"), buf, "intact");
+    }
+
     /// A zero-copy entry longer than one operation carries
     /// (`max_send_bytes`, 64 KiB here) goes out in several, in order, with
     /// its id settled once, after the last: the whole-entry path of
@@ -8616,6 +8694,91 @@ pub(crate) mod tests {
             .unwrap()
             .insert_for_test(conn_index, server);
         (conn_index, conn, client, peer)
+    }
+
+    /// A seal that fails on a send's second chunk, with no progress or with
+    /// an error, returns the first chunk's slot and the rest of the
+    /// reservation to the pool, leaves `tls_send_chunks` empty and closes the
+    /// connection, since the first record spent a sequence number. The
+    /// 40,000-byte send needs three chunks of 16 KiB records.
+    #[cfg(all(uring_engine_only, not(feature = "tls-buffered")))]
+    #[test]
+    fn a_seal_failure_on_a_later_chunk_releases_the_earlier_chunks() {
+        use crate::tls::backend_portable_uring::inject::{Failure, fail_chunk};
+        for failure in [Failure::NoProgress, Failure::Error] {
+            let (mut driver, _wake) = tls_zc_driver(0);
+            let (conn_index, conn, _client, _peer) = attach_tls_conn_with_peer(&mut driver);
+            let free_before = driver.send_copy_pool.free_count();
+            let id = bounded_ids(1)[0];
+            let payload = vec![b'q'; TLS_ZC_PLAINTEXT];
+            fail_chunk(1, failure);
+            let result = driver.make_ctx().send_bounded(conn, &payload, id);
+            assert!(result.is_err(), "{failure:?}: the send fails");
+            assert!(
+                driver.tls_send_chunks.is_empty(),
+                "{failure:?}: no chunk left behind"
+            );
+            // The close queues a close_notify, one short record in one
+            // slot; no chunk of the failed send is queued.
+            let queued = &driver.queued_sends[conn_index as usize];
+            assert!(queued.len() <= 1, "{failure:?}: at most the close_notify");
+            assert!(
+                queued.iter().all(|e| e.byte_len() < 64),
+                "{failure:?}: no record of the send is queued"
+            );
+            assert_eq!(
+                driver.send_copy_pool.free_count(),
+                free_before - queued.len(),
+                "{failure:?}: every slot of the call is back in the pool"
+            );
+            assert!(
+                driver
+                    .connections
+                    .get(conn_index)
+                    .unwrap()
+                    .close_requested(),
+                "{failure:?}: the connection is closing"
+            );
+        }
+    }
+
+    /// A chunk left in `tls_send_chunks` (as a panic caught while sealing
+    /// would leave one) is not queued by the next TLS send, on another
+    /// connection, and its slot is returned to the pool.
+    #[cfg(uring_engine_only)]
+    #[test]
+    fn a_chunk_left_behind_is_released_by_the_next_tls_send() {
+        let (mut driver, _wake) = tls_zc_driver(0);
+        let (first_index, first, _client1, _peer1) = attach_tls_conn_with_peer(&mut driver);
+        let (second_index, second, _client2, _peer2) = attach_tls_conn_with_peer(&mut driver);
+        let free_before = driver.send_copy_pool.free_count();
+        let (slot, ptr, len) = driver
+            .send_copy_pool
+            .copy_in(
+                crate::buffer::send_copy::SlotOwner::conn(first_index, first.generation),
+                b"left behind",
+            )
+            .expect("a free slot");
+        driver
+            .tls_send_chunks
+            .push(crate::tls::backend_portable_uring::PoolChunk { slot, ptr, len });
+        let id = bounded_ids(1)[0];
+        driver
+            .make_ctx()
+            .send_bounded(second, b"the next send", id)
+            .expect("admitted");
+        assert!(driver.tls_send_chunks.is_empty());
+        // One record, so one chunk: the one left behind would be a second.
+        // Its slot may be the one the send reuses, so it is told apart by
+        // count, not address.
+        let queued = &driver.queued_sends[second_index as usize];
+        assert_eq!(queued.len(), 1, "only the send's own chunk is queued");
+        assert!(driver.queued_sends[first_index as usize].is_empty());
+        assert_eq!(
+            driver.send_copy_pool.free_count(),
+            free_before - 1,
+            "the chunk left behind is back in the pool"
+        );
     }
 
     #[cfg(uring_engine_only)]
