@@ -2,7 +2,7 @@
 
 - **Status:** closed. Prediction 1 refuted; prediction 2 held in fwd:2048:1024 and not resolved in fwd:64:16384. RINGLINE-201 is worth merging.
 - **Span:** Dec 2026 – Jan 2027 · RINGLINE-206 · specs `experiments/portable-cpu-split-build.toml` (with `base_ref` and the `portable-base` arm) and `experiments/ringline-206-cuts.toml`; analysis `experiments/ringline-206-analyze.py`, output `experiments/ringline-206-analysis.md`; ledger `experiments/ringline-206-ledger.md` · SystemsLab context `01a2cdcb-c5c5-701a-ad29-097c2682d788`, experiments `01a2cdcb-e18c-7122-79f4-3fe1be403649` (build) and `01a2ce4a-15a9-71eb-1b6f-d349a8acb401` (rig)
-- **Doc:** autobahn `experiments/ringline-206-portable-completion-cuts` v1 (this entry carries its full text below)
+- **Doc:** autobahn `experiments/ringline-206-portable-completion-cuts` (a summary; this entry is the full text)
 - **Follows:** RINGLINE-204 ([2026-12-portable-tls-user-ipc.md](2026-12-portable-tls-user-ipc.md))
 
 
@@ -55,12 +55,12 @@ The sampled rows agree (measured, rs runs):
 - fwd:2048:1024: on_op_cqe −302 and reap +218 instructions per op.
 - tls:512:16384: on_op_cqe −229, reap +138, `handle_completion` −181.
 
-The change also moves code between roles by inlining:
+Three rows in "other ringline" also move between parent and fix:
 - `ConnectionTable::get_mut` +99 in fwd:2048:1024;
 - `Executor::wake_recv` +190 in tls:512:16384;
-- `Driver::abort_drain_pending` −62 to −83, now inlined away.
+- `Driver::abort_drain_pending` −62 to −83: no longer sampled. Its symbol is still in the fix's binary, with one call site in place of two.
 
-All three are in "other ringline". So the role figures show where the samples landed, and **the total is the figure to judge the change on**.
+Changed inlining may be the cause, which was not measured. `handle_completion` has the same number of out-of-line `wake_recv` calls in both binaries (10 in each copy), so the binaries do not show it for `wake_recv`. The role figures show where the samples landed, and **the total is the figure to judge the change on**.
 
 ## Results
 
@@ -120,7 +120,38 @@ In fwd:2048:1024 and tls:512:16384, P − B is negative in every hwc round.
 
 With all 8 fwd:2048:1024 rounds, completion + loop is in the analysis file's "rounds all" table.
 
-**By role, user cycles per op** (sampled, rs runs). The profile check warns that sampled and counted `cycles:u` disagree by more than 10% in every rs run of all three cells. Sampled cycles cover 0.43–0.87 of the counted. Cycle role figures are therefore not a split of the counted total, and the role claims below rest on instructions. For the record, in tls:512:16384 completion is −290 (floor 143) and completion + loop is −377 (floor 209), neither with the same sign in every round. The fwd rows are in the analysis file.
+**By role, user cycles per op** (sampled, rs runs). The profile check compares each run's sampled `cycles:u` with its counted total and flags a difference of more than 10%:
+
+| cell | sampled ÷ counted `cycles:u` | rs runs flagged |
+|---|---|---|
+| fwd:2048:1024 | 0.432–0.839 | 32 of 32 |
+| fwd:64:16384 | 0.423–0.911 | 31 of 32 |
+| tls:512:16384 | 0.914–0.994 | 0 of 32 |
+
+So the cycle split is usable in tls:512:16384 and not in the two fwd cells, where the role claims rest on instructions. The fwd rows are given for completeness:
+
+| cell (rounds) | role | P − B | floor |
+|---|---|---|---|
+| fwd:2048:1024 (7 kept; fails the check) | completion | −66 (4 of 7 negative) | 137 |
+|  | loop | +16 (2 of 7 negative) | 113 |
+|  | completion + loop | −51 (4 of 7 negative) | 217 |
+|  | send | +35 (3 of 7 negative) | 387 |
+|  | other ringline | −20 (4 of 7 negative) | 336 |
+|  | total sampled | −37 (4 of 7 negative) | 1,372 |
+| fwd:64:16384 (8, all dropped; fails the check) | completion | +291 (2 of 8 negative) | 284 |
+|  | loop | +655 (1 of 8 negative) | 1,018 |
+|  | completion + loop | +1,001 (2 of 8 negative) | 1,280 |
+|  | send | +716 (2 of 8 negative) | 898 |
+|  | other ringline | +382 (1 of 8 negative) | 692 |
+|  | total sampled | +2,848 (2 of 8 negative) | 3,920 |
+| tls:512:16384 (8; passes the check) | completion | −290 (6 of 8 negative) | 143 |
+|  | loop | −47 (5 of 8 negative) | 159 |
+|  | completion + loop | −377 (5 of 8 negative) | 209 |
+|  | send | +28 (4 of 8 negative) | 224 |
+|  | other ringline | +88 (4 of 8 negative) | 458 |
+|  | total sampled | −442 (5 of 8 negative) | 1,394 |
+
+In tls:512:16384, completion and completion + loop fall by more than their floors, though not in every round. In fwd:64:16384, completion is nominally outside its floor; those samples fail the check, so no claim rests on it.
 
 Sampled `instructions:u` matched the counted total within 10% in every run of fwd:2048:1024 except run 77 (portable-base, slot 20, ratio 0.839). That is the round in which completion + loop shows +166. In fwd:64:16384, sampled instructions cover 0.86–0.90 of the counted in every run of every arm, so role instruction figures there undercount by 10–14% in all arms alike. In tls:512:16384 no instruction WARNING fired.
 
@@ -134,15 +165,17 @@ Sampled `instructions:u` matched the counted total within 10% in every run of fw
 
 **Misses (miss1, 4 per arm).**
 - tls:512:16384, `l1d_miss`: P − B is +4.0 per op [−0.1, +11.5], floor 6.6. P − U is +78.8, and B − U +73.8.
+- fwd:64:16384, `l1d_miss`: P − B is +0.2, floor 26.8.
 - fwd:2048:1024, `l1d_miss`: P − B is +0.4, floor 5.8.
-- `dram_refill` P − B: −0.80 per op in fwd:2048:1024 (floor 1.87) and −0.42 in tls:512:16384 (floor 1.15), both within their floors. `dtlb_l1_miss` P − B: −2.6 in fwd:2048:1024 (floor 6.1) and −6.3 in tls:512:16384 (floor 1.73, all 4 rounds negative).
+- `dram_refill` P − B: −0.80 per op in fwd:2048:1024 (floor 1.87) and −0.42 in tls:512:16384 (floor 1.15), both within their floors. `dtlb_l1_miss` P − B: −2.6 in fwd:2048:1024 (floor 6.1), −8.2 in fwd:64:16384 (floor 6.3, all 4 rounds negative) and −6.3 in tls:512:16384 (floor 1.73, all 4 rounds negative).
+- `l2d_miss` P − B: −4.2 in tls:512:16384 (floor 1.9, all 4 rounds negative) and −5.2 in fwd:64:16384 (floor 22.4).
 
 ### Inferred
 
 - **The instruction saving is real, but it is about 8% of the portable driver's user-instruction excess in fwd:2048:1024 and about 14% in tls:512:16384.** The fix takes 100 of 1,201 and 176 of 1,274 (hwc medians). This rests on the hwc rows above.
-- **Completion + loop overstates the saving in tls:512:16384.** Of the −336 there, about +169 reappears in "other ringline", mostly `Executor::wake_recv` (+190), which the fix no longer inlines into `handle_completion` (−181). The counted total, −161 to −176, is the net. This rests on the per-symbol rows and on a reading of inlining, not on a measurement of it.
+- **Completion + loop overstates the saving in tls:512:16384.** Of the −336 there, about +169 reappears in "other ringline", mostly `Executor::wake_recv` (+190), while `handle_completion` falls by 181. The cause is not known; a change in inlining is one possibility, and the binaries do not show it. The counted total, −161 to −176, is the net. This rests on the per-symbol rows.
 - **No saving shows in fwd:64:16384 at this floor.** That cell's uring2 − uring floor (829 instructions per op in hwc) is about four times the saving measured elsewhere. So a fall of 100–180 could be there and not be seen. The per-symbol shift does appear there: on_op_cqe −88, reap +68, the `CompletionBackend` wait −48, and `abort_drain_pending` −42. This rests on sampled rows from rounds the drop rule rejects.
-- **The cycle saving is too small for these floors to resolve.** The fall is about 90 user cycles per op in fwd:2048:1024 (floor 104) and about 350 in tls:512:16384 (floor 15,484 from one outlier round; even the floor's other bound, +1,077, is larger). In both cells the instruction fall is outside its floor and negative in every hwc round.
+- **The saving in total user cycles is too small for the hwc floors to resolve.** The fall is about 90 user cycles per op in fwd:2048:1024 (floor 104) and about 350 in tls:512:16384 (floor 15,484 from one outlier round; even the floor's other bound, +1,077, is larger). In both cells the instruction fall is outside its floor and negative in every hwc round.
 - **The fix's effect on CPU per op is not resolved.** P − B is within the floor in all three cells. The portable driver's excess over the io_uring driver is about +3.8% in fwd:2048:1024 and +2.4% in tls:512:16384 at the fix, and +4.8% and +2.7% at the parent. The gap between those pairs is within the floor, so it is not a measured change.
 
 ## Conclusion
@@ -158,11 +191,14 @@ Sampled `instructions:u` matched the counted total within 10% in every run of fw
 - Indeterminate (control): send-role user instructions per op differ by +18 in fwd:2048:1024 (floor 173), by −37 in fwd:64:16384 (floor 230) and by −105 in tls:512:16384 (floor 142). The send role did not rise. [01a2ce4a]
 - Control (A-vs-A): uring2 − uring total user instructions per op (hwc, median of 8 rounds) are −1 in fwd:2048:1024, −6 in fwd:64:16384 and −6 in tls:512:16384. Their max |per-round| values are the floors quoted above. The two io_uring arms, byte-identical, show no difference in median. [01a2ce4a]
 - Indeterminate: total user cycles per op (hwc, 8 rounds) differ by −92 in fwd:2048:1024, within the noise floor of 104. They differ by −279 in fwd:64:16384, within 990, and by −347 in tls:512:16384, within 15,484 (set by one round; the floor range's other bound, +1,077, is also larger than the difference). [01a2ce4a]
-- Valid for role cycle comparison: not met. Sampled and counted cycles:u disagree by more than 10% in every rs run, so role claims rest on instructions. [01a2ce4a]
+- Valid for role cycle comparison (sampled within 10% of counted cycles:u): met in tls:512:16384 (0 of 32 rs runs flagged); not met in fwd:2048:1024 (32 of 32) and fwd:64:16384 (31 of 32), where role claims rest on instructions. [01a2ce4a]
+- Significant: completion-role user cycles per op differ by −290 in tls:512:16384 (rs, 8 rounds, 6 negative); the noise floor is 143. Completion + loop differs by −377 (5 of 8 negative); the noise floor is 209. [01a2ce4a]
+- Significant: total user cycles per op in the miss1 runs differ by −177 in fwd:2048:1024 (4 rounds, 3 negative); the noise floor is 155. This is weak: the hwc runs (8 rounds) and the rs runs (7) are within their floors. [01a2ce4a]
 - Indeterminate: CPU per op (none mode, median of 4 paired rounds) differs between portable and portable-base by −49 ns in fwd:2048:1024 (floor 222 ns), by −1,076 ns in fwd:64:16384 (floor 4,046 ns) and by +26 ns in tls:512:16384 (floor 586 ns). [01a2ce4a]
 - Significant: CPU per op of portable over uring is +386 ns (3.8%) in fwd:2048:1024 and +1,276 ns (2.4%) in tls:512:16384; the noise floors are 222 ns and 586 ns. For portable-base they are +488 ns and +1,420 ns. Indeterminate in fwd:64:16384: −71 ns (portable) and +1,399 ns (portable-base), within 4,046 ns. [01a2ce4a]
 - Indeterminate: L1d misses per op in tls:512:16384 differ by +4.0, within the noise floor of 6.6 (miss1, 4 rounds). [01a2ce4a]
-- Significant: L1 dTLB misses per op in tls:512:16384 differ by −6.3; the noise floor is 1.7 (miss1, 4 rounds, every round negative). Not predicted; one cell, 4 rounds. [01a2ce4a]
+- Significant: L1 dTLB misses per op differ by −6.3 in tls:512:16384 (noise floor 1.7) and by −8.2 in fwd:64:16384 (noise floor 6.3); miss1, 4 rounds, every round negative. Indeterminate: −2.6 in fwd:2048:1024, within 6.1. Not predicted. [01a2ce4a]
+- Significant: L2 data misses per op in tls:512:16384 differ by −4.2; the noise floor is 1.9 (miss1, 4 rounds, every round negative). Not predicted. [01a2ce4a]
 
 **Prediction 1: refuted.**
 - In fwd:2048:1024 the fall is 100 total, or 155 in completion + loop. That is not about 350.
@@ -173,13 +209,13 @@ Sampled `instructions:u` matched the counted total within 10% in every run of fw
 - tls:512:16384 was not in the prediction. Its total fall, 176, is inside the range. Its completion + loop fall, 336, is above the range, but about 169 of it reappears in another role.
 - In fwd:64:16384 the floor (829 total, 224 in completion + loop) is wider than the predicted fall. So that cell can neither confirm nor refute it.
 
-**Refutation test.** Read literally, the refutation needs the fall to be inside the floor in both fwd cells. It is not: in fwd:2048:1024 both the total and completion + loop fall by more than their floors. So the change is **not refuted as a saving**. In fwd:64:16384 the fall is inside the floor in both measures. The send role did not rise by what completion + loop fell. The case acceptance item 5 anticipates, completion + loop inside its floor while the hwc total is outside, does not occur: in fwd:2048:1024 both are outside, and in fwd:64:16384 both are inside.
+**Refutation test.** Read literally, the refutation needs the fall to be inside the floor in both fwd cells. It is not: in fwd:2048:1024 both the total and completion + loop fall by more than their floors. So the change is **not refuted as a saving**. In fwd:64:16384 the fall is inside the floor in both measures. The send role did not rise by what completion + loop fell. The case acceptance item 5 anticipates, completion + loop inside its floor while the hwc total is outside, does not occur: in fwd:2048:1024 both are outside, and in fwd:64:16384 both are inside. A stricter test, which asked for a fall outside the floor in both fwd cells, would not be met.
 
-**Worth merging: yes.** The change removes a measured 100–176 user instructions per op (8–14% of the portable driver's user-instruction excess over the io_uring driver) in two of three cells. It costs nothing measurable anywhere: no total rises outside its floor, and the one role that does, "other ringline" in tls:512:16384 (+169), takes code that the fix moved out of completion by inlining; the counted total nets it out. The CPU-time effect is below what these floors resolve, so the merge should not be justified as a CPU-per-op win.
+**Worth merging: yes.** The change removes a measured 100–176 user instructions per op (8–14% of the portable driver's user-instruction excess over the io_uring driver) in two of three cells. No cost was measured: no total rises outside its floor. The one role that does, "other ringline" in tls:512:16384 (+169, mostly `wake_recv`), is inside the counted total, which falls. CPU per op is not resolved in any cell, so a cost smaller than its floor is not excluded: about 2.2% of the io_uring driver's CPU per op in fwd:2048:1024, 10% in fwd:64:16384 and 1.1% in tls:512:16384. For the same reason the merge should not be justified as a CPU-per-op win.
 
 ## Differences from earlier measurements
 
-- RINGLINE-204 (doc `experiments/ringline-204-portable-tls-user-ipc`) measured the completion role's excess over the io_uring driver in tls:512:16384 as +1,728 user cycles per op (floor 96). Here, rs cycles in completion give B − U +1,188 and P − U +863. The instructions excess is +843 for B and +532 for P. The B − U cycle figure is lower than 204's. Both are sampled cycles, which this run's profile check flags as disagreeing with counted cycles by more than 10%, so the two are not directly comparable. **Open.**
+- RINGLINE-204 (doc `experiments/ringline-204-portable-tls-user-ipc`) measured the completion role's excess over the io_uring driver in tls:512:16384 as +1,728 user cycles per op (floor 96). Here, rs cycles in completion give B − U +1,188 and P − U +863. The instructions excess is +843 for B and +532 for P. The B − U cycle figure is lower than 204's. This run's samples pass the profile check in that cell, so the check does not explain the difference. **Open.**
 - RINGLINE-201's body gave the completion excess as +701 (fwd:2048:1024) and +1,113 (fwd:64:16384) user instructions per op. Here B − U in completion is +584 and +836. The role patterns differ slightly (this task adds patterns), and the runs are on a different day. **Not explained further.**
 - The lead's local microbenchmark predicted a fall of 114 (1 KiB) and 68 (16 KiB) instructions per iteration. The rig measured 100 in fwd:2048:1024 (consistent) and could not resolve fwd:64:16384.
 
