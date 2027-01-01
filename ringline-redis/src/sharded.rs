@@ -1124,9 +1124,15 @@ async fn do_connect(addr: SocketAddr, opts: &ConnectOpts) -> Result<ConnCtx, Err
         fut.await?
     };
 
-    Client::new(conn)
+    // The connection is ours until it is returned: close it if AUTH
+    // failed, or it leaks (a `ConnCtx` has no `Drop`).
+    if let Err(e) = Client::new(conn)
         .maybe_auth(opts.password.as_deref(), opts.username.as_deref())
-        .await?;
+        .await
+    {
+        conn.close();
+        return Err(e);
+    }
     Ok(conn)
 }
 

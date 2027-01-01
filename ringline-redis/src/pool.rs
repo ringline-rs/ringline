@@ -339,10 +339,15 @@ impl Pool {
             fut.await?
         };
 
-        Client::new(conn)
+        // The connection is ours until it is returned: close it if AUTH
+        // failed, or it leaks (a `ConnCtx` has no `Drop`).
+        if let Err(e) = Client::new(conn)
             .maybe_auth(self.password.as_deref(), self.username.as_deref())
-            .await?;
-
+            .await
+        {
+            conn.close();
+            return Err(e);
+        }
         Ok(conn)
     }
 }
