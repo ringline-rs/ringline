@@ -2020,14 +2020,27 @@ impl ConnCtx {
     /// Close this connection.
     ///
     /// What was sent before the close still goes out, in order, ahead of the
-    /// end (on TLS, the close_notify): sends queued or in flight, awaited or
-    /// not, from this task or another. Sends made after it, on this handle or
-    /// any other for the connection, are refused with `NotConnected`; an
-    /// awaited send accepted before it resolves with its own result. On
-    /// io_uring the refusal starts at once; on mio a send made in the same
-    /// pass of the event loop as the close is still accepted and delivered,
-    /// and the refusal starts when that pass ends. A forward in progress
-    /// (`forward_to`) stops.
+    /// end: sends queued or in flight, awaited or not, from this task or
+    /// another. Sends made after it, on this handle or any other for the
+    /// connection, are refused with `NotConnected`; an awaited send accepted
+    /// before it resolves with its own result. On io_uring the refusal starts
+    /// at once; on mio a send made in the same pass of the event loop as the
+    /// close is still accepted and delivered, and the refusal starts when that
+    /// pass ends. The same holds once the connection's `on_accept` task
+    /// returns or panics: sends from other tasks are refused from then on.
+    ///
+    /// On TLS, mio sends a close_notify after what was queued. io_uring sends
+    /// none here: the peer sees the TCP end without one (a rustls peer reads
+    /// `UnexpectedEof` after the bytes sent before the close).
+    /// [`DriverCtx::close`](crate::DriverCtx::close) sends one on both
+    /// backends.
+    ///
+    /// io_uring: a `forward_to` in progress stops. Its write in flight is
+    /// cancelled, no further write starts, and its future is not woken again:
+    /// the connection's task, if it waits on it, is dropped when the close
+    /// completes. The close gives the buffers held for `forward_held` back to
+    /// the ring, so a `forward_held` after it finds nothing held and resolves
+    /// `Ok(0)`.
     ///
     /// Does nothing if the connection has already been released (its slot may
     /// now hold another connection). Called outside a task poll, such as from

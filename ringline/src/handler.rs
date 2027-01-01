@@ -591,9 +591,18 @@ impl<'a> DriverCtx<'a> {
     ///
     /// The close is serialized behind the connection's outstanding work:
     /// queued and in-flight sends drain first (their bytes still reach the
-    /// wire), then the deferred Close SQE is submitted by
-    /// `try_finalize_close`: from the event loop's drain after this callback
-    /// returns, or from the completion of the last outstanding work.
+    /// wire, and on TLS a close_notify follows them), then the deferred Close
+    /// SQE is submitted by `try_finalize_close`: from the event loop's drain
+    /// after this callback returns, or from the completion of the last
+    /// outstanding work.
+    ///
+    /// Sends made after it, here or from any task's
+    /// [`ConnCtx`](crate::ConnCtx) for the connection, are refused with
+    /// `NotConnected`, as after [`ConnCtx::close`](crate::ConnCtx::close).
+    /// Unlike that close, this one leaves the buffers held for
+    /// [`ConnCtx::forward_held`](crate::ConnCtx::forward_held) in place, and
+    /// a `forward_held` after it is refused with `NotConnected` rather than
+    /// resolving `Ok(0)`.
     pub fn close(&mut self, conn: ConnToken) {
         if let Some(conn_state) = self.connections.get_mut(conn.index) {
             if conn_state.generation != conn.generation {
@@ -2225,6 +2234,11 @@ impl<'a> DriverCtx<'a> {
     /// drain_pending_closes — releasing the slot here left the executor's
     /// parked future, waiter flags, and recv sink alive into the slot's
     /// next occupant.
+    ///
+    /// What was queued before it still goes out, followed on TLS by a
+    /// close_notify. Sends made after it are refused with `NotConnected`
+    /// from the end of the event-loop pass that made the close, as after
+    /// [`ConnCtx::close`](crate::ConnCtx::close).
     pub fn close(&mut self, conn: ConnToken) {
         if let Some(cs) = self.connections.get_mut(conn.index) {
             if cs.generation != conn.generation {
