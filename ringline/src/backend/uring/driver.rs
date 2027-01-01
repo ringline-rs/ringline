@@ -168,6 +168,13 @@ pub(crate) struct ForwardWriteState {
     /// next forward on the same connection, with the same generation, waits
     /// for this CQE instead of taking it as its own.
     pub(crate) abandoned: bool,
+    /// A close that stops the forward cancelled this write
+    /// (`Driver::stop_forward_for_close`): its CQE only releases the backing
+    /// and drives the close; it is not resubmitted and the task is not woken.
+    /// A close the peer's FIN requested before the forward started does not
+    /// set it, so that forward runs to its end and wakes the task, which can
+    /// still reply (RINGLINE-212).
+    pub(crate) stopped_by_close: bool,
 }
 
 impl ForwardWriteState {
@@ -1100,6 +1107,7 @@ impl Driver {
                     written: 0,
                     wait_backoff: 0,
                     abandoned: false,
+                    stopped_by_close: false,
                     base_offset,
                     sink_fd,
                     is_file,
@@ -1251,9 +1259,8 @@ impl Driver {
         // forward. `try_finalize_close` will not submit the `Close` SQE — and so the
         // slot is not reused and the captured generation stays valid — while
         // `forward_write[conn]` is still `Some`.
-        if let Some(state) = self.forward_write[conn_index as usize].as_ref() {
-            let write_gen = state.generation;
-            self.cancel_forward_write(conn_index, write_gen);
+        if self.forward_write[conn_index as usize].is_some() {
+            self.stop_forward_for_close(conn_index);
         } else {
             // No forward write in flight — safe to clear a stale completed result.
             self.forward_done[conn_index as usize] = None;
@@ -1487,7 +1494,26 @@ impl Driver {
     pub(crate) fn close_by_app(&mut self, conn_index: u32) {
         self.send_queues[conn_index as usize].close_by_app = true;
         self.close_connection(conn_index);
+        // A close the peer's FIN requested earlier leaves a forward started
+        // after it running (`close_connection` returned early above); the
+        // application's close stops it.
+        self.stop_forward_for_close(conn_index);
         self.try_finalize_close(conn_index);
+    }
+
+    /// Stop the in-flight forward write of a connection that is closing:
+    /// cancel it and mark it (`stopped_by_close`), so its CQE releases the
+    /// backing and drives the close instead of resubmitting or waking the
+    /// task. Does nothing without a forward write, or for one already
+    /// stopped.
+    pub(crate) fn stop_forward_for_close(&mut self, conn_index: u32) {
+        if let Some(state) = self.forward_write[conn_index as usize].as_mut()
+            && !state.stopped_by_close
+        {
+            state.stopped_by_close = true;
+            let write_gen = state.generation;
+            self.cancel_forward_write(conn_index, write_gen);
+        }
     }
 
     /// Register a connection whose close is pending on

@@ -83,6 +83,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- io_uring, with `keep_open_after_peer_fin` off (the default): a
+  `forward_to` started in the poll the peer's FIN woke the task for (the
+  data and the FIN arrived in one batch) now wakes the task when its
+  writes complete, so the task's reply after it is delivered. The FIN had
+  already requested the close, and the forward write's completion saw it
+  and returned without waking the task: the close was committed, the task
+  dropped and the reply lost, for file and socket sinks alike (0 reply
+  bytes in every run, 5 B to 700 KB). A short write to a socket sink was
+  not resubmitted either. Only a close that cancels the forward (an error,
+  a reset, teardown) or the application's close now stops it; a close the
+  peer's FIN requested waits for it, as it waits for sends. With the flag
+  on this did not happen. (RINGLINE-212)
+
 - An awaited `send` of no bytes, and on io_uring an awaited `send_chain`
   whose closure submits nothing (an empty chain, or no `finish`), resolve
   `Ok(0)` (#617). Nothing is submitted for either, so no

@@ -2737,15 +2737,16 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Release the backing of the in-flight forward write, record an error for
     /// the `ForwardToFuture`, and wake it. A pinned bid returns to the ring.
     fn fail_forward_write(&mut self, conn_index: u32, errno: i32) {
+        let stopped = self.forward_stopped_by_close(conn_index);
         let state = self.driver.forward_write[conn_index as usize].take();
         let abandoned = state.as_ref().is_some_and(|s| s.abandoned);
         if let Some(crate::backend::HeldRecvBuf::Pinned { bid, .. }) = state.map(|s| s.backing) {
             self.driver.pending_replenish.push(bid);
         }
-        // On a closing connection this is the cancelled-write's (ECANCELED) CQE:
-        // the backing is now released, so continue the deferred close instead of
-        // waking the doomed forward future.
-        if self.driver.send_queues[conn_index as usize].close_pending {
+        // A close stopped this forward: this is the cancelled write's
+        // (ECANCELED) CQE. The backing is now released, so continue the
+        // deferred close instead of waking the doomed forward future.
+        if stopped {
             self.driver.defer_finalize_close(conn_index);
             return;
         }
@@ -2755,6 +2756,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.driver.forward_done[conn_index as usize] = Some(Err(errno));
         }
         self.executor.wake_recv(conn_index);
+        // A close the peer's FIN requested before this forward started waited
+        // for the write; the drain commits it after the woken task's poll.
+        self.driver.defer_finalize_close(conn_index);
+    }
+
+    /// Whether the in-flight forward write of `conn_index` must stop for a
+    /// close: a close cancelled it (`stopped_by_close`), or the application
+    /// closed the connection. A close the peer's FIN requested before the
+    /// forward started is neither: that forward runs to its end and wakes the
+    /// task, which may still reply, and the close waits for it (RINGLINE-212).
+    fn forward_stopped_by_close(&self, conn_index: u32) -> bool {
+        self.driver.send_queues[conn_index as usize].close_by_app
+            || self.driver.forward_write[conn_index as usize]
+                .as_ref()
+                .is_some_and(|s| s.stopped_by_close)
     }
 
     /// Resubmit the remaining bytes of the in-flight forward write (after a short
@@ -2928,17 +2944,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             return;
         }
 
-        // If the connection is closing, `close_connection` cancelled this write;
-        // stop forwarding regardless of the result. Reclaim the backing (the CQE
-        // means the kernel is done reading it) and drive the deferred close — do
-        // not resubmit a short write, arm POLLOUT, or wake the doomed future.
-        let close_pending = self.driver.send_queues[conn_index as usize].close_pending;
+        // If a close stopped this forward (`close_connection` cancelled the
+        // write, or the application closed), stop forwarding regardless of the
+        // result. Reclaim the backing (the CQE means the kernel is done reading
+        // it) and drive the deferred close — do not resubmit a short write, arm
+        // POLLOUT, or wake the doomed future. A close the peer's FIN requested
+        // before this forward started does not stop it: the forward carries
+        // what the peer sent before its FIN, and the task it wakes may reply
+        // (RINGLINE-212).
+        let stopped = self.forward_stopped_by_close(conn_index);
         // A write whose future was dropped stops the same way: the sink may be
         // closed by now, so its descriptor must not be written to again.
         let abandoned = self.driver.forward_write[conn_index as usize]
             .as_ref()
             .is_some_and(|s| s.abandoned);
-        let closing = close_pending || abandoned;
+        let closing = stopped || abandoned;
 
         if result > 0 {
             let n = result as u32;
@@ -2965,7 +2985,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             if let crate::backend::HeldRecvBuf::Pinned { bid, .. } = state.backing {
                 self.driver.pending_replenish.push(bid);
             }
-            if close_pending {
+            if stopped {
                 // The forward write was the last thing pinning this slot; its bid
                 // is now released, so it no longer holds the close
                 // back: hand it to `defer_finalize_close`.
@@ -2976,6 +2996,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                 // No future to resolve; a next forward may wait behind it.
                 self.executor.wake_recv(conn_index);
                 self.maybe_rearm_throttled_forward(conn_index);
+                self.driver.defer_finalize_close(conn_index);
                 return;
             }
             metrics::BYTES.add(metrics::bytes::SENT, total as u64);
@@ -2986,6 +3007,10 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             // cap and the hold is now below it (and the throttle-cancel's ECANCELED
             // has been observed), re-arm the multishot so the source resumes.
             self.maybe_rearm_throttled_forward(conn_index);
+            // A close the peer's FIN requested before this forward started
+            // waited for the write. Registered for the drain, which runs after
+            // the woken task's poll: its next write or its reply goes first.
+            self.driver.defer_finalize_close(conn_index);
             return;
         }
 
@@ -3033,14 +3058,14 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             self.fail_forward_write(conn_index, -result);
             return;
         }
-        // A closing connection cancelled its forward write; even if this POLLOUT
-        // raced in writable, stop forwarding — reclaim the backing and finalize
+        // A close that stopped the forward cancelled its write; even if this
+        // POLLOUT raced in writable, stop forwarding — reclaim the backing and finalize
         // the close rather than resubmitting onto a doomed connection.
         // The same for a write whose future was dropped: its sink may be closed.
         let abandoned = self.driver.forward_write[conn_index as usize]
             .as_ref()
             .is_some_and(|s| s.abandoned);
-        if self.driver.send_queues[conn_index as usize].close_pending || abandoned {
+        if self.forward_stopped_by_close(conn_index) || abandoned {
             self.fail_forward_write(conn_index, libc::ECANCELED);
             return;
         }
@@ -7106,6 +7131,7 @@ mod tests {
                             written: 0,
                             wait_backoff: 0,
                             abandoned: false,
+                            stopped_by_close: false,
                             base_offset: 0,
                             sink_fd: -1,
                             is_file: false,
@@ -12013,6 +12039,7 @@ mod tests {
             written: 0,
             wait_backoff: 0,
             abandoned: false,
+            stopped_by_close: false,
             base_offset: 0,
             sink_fd: -1,
             is_file: false,
@@ -12064,6 +12091,7 @@ mod tests {
                 written: 0,
                 wait_backoff: 0,
                 abandoned: false,
+                stopped_by_close: false,
                 base_offset: 0,
                 sink_fd: -1,
                 is_file: false,
