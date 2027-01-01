@@ -2081,13 +2081,21 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         };
         self.driver.recv_slots_free.push(slot);
         let idx = conn_index as usize;
-        // A connection reading its socket after a failed send takes the bytes of
-        // the receives that read its socket (`abort_connection`).
-        let draining = self.driver.abort_drain_pending(conn_index);
-        let same_gen = self.is_live(conn_index, generation);
-        let open_or_draining = self.driver.connections.get(conn_index).is_some_and(|c| {
-            c.generation == generation && (matches!(c.lifecycle, Lifecycle::Open) || draining)
-        });
+        // One lookup of the connection gives what `is_live`,
+        // `Driver::abort_drain_pending` and the lifecycle check would each
+        // look up again. A connection reading its socket after a failed send
+        // takes the bytes of the receives that read its socket
+        // (`abort_connection`). The occupant's state is read only when its
+        // generation is the completion's.
+        let (same_gen, draining, open) = match self.driver.connections.get(conn_index) {
+            Some(c) if c.generation == generation => (
+                true,
+                c.abort_draining,
+                matches!(c.lifecycle, Lifecycle::Open),
+            ),
+            _ => (false, false, false),
+        };
+        let open_or_draining = open || draining;
         if !open_or_draining || self.driver.backend_conns[idx].arm != (RecvArm::Recv { slot }) {
             metrics::RECV_DIRECT.increment(metrics::recv_direct::STALE);
             if same_gen && self.driver.backend_conns[idx].arm == (RecvArm::Recv { slot }) {
@@ -6975,6 +6983,28 @@ mod tests {
         assert!(!stale, "a stale handle does not");
     }
 
+    /// A receive that completes after its connection's close was requested,
+    /// while the slot is still occupied, delivers nothing.
+    #[test]
+    fn a_recv_completing_while_its_connection_is_closing_delivers_nothing() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn(&mut el.driver);
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        let RecvArm::Recv { slot } = el.driver.backend_conns[conn_index as usize].arm else {
+            panic!("no Recv armed");
+        };
+        el.driver.close_connection(conn_index);
+        std::io::Write::write_all(&mut client, b"x").expect("peer write");
+        pump_until(&mut el, |el| el.driver.recv_slots[slot as usize].is_none());
+        assert!(el.driver.pending_closes.contains(&conn_index));
+        assert_eq!(el.driver.recv_buffered(conn_index), 0);
+        assert_eq!(
+            el.driver.backend_conns[conn_index as usize].arm,
+            RecvArm::Idle
+        );
+    }
+
     /// A TLS connection closed with its `Recv` in flight: the receive's
     /// target moves out of the TLS state, which is released, and the
     /// cancelled completion frees it later.
@@ -7017,6 +7047,51 @@ mod tests {
         std::thread::sleep(CLOSE_DRAIN_TIMEOUT);
         el.fire_deadlines();
         pump_until(&mut el, |el| el.driver.recv_slots[slot as usize].is_none());
+    }
+
+    /// A TLS connection closed with its `Recv` in flight, whose slot a new
+    /// connection takes before the receive completes: the completion carries
+    /// the closed connection's generation, so it is not taken for the new
+    /// occupant's, and it ends the closed connection's `CloseDrain`, which
+    /// was waiting on it, without the drain's deadline.
+    #[test]
+    fn a_recv_completing_after_its_slot_is_reused_ends_the_old_close_drain() {
+        let config = test_config();
+        let (mut el, _wake) = test_loop(&config);
+        let (conn_index, mut client) = attach_backend_conn_with(&mut el.driver, true);
+        let old_generation = el.driver.connections.generation(conn_index);
+        let _peer = install_handshaked_tls(&mut el, conn_index);
+        assert!(el.driver.arm_recv(conn_index, None).is_none());
+        let RecvArm::Recv { slot } = el.driver.backend_conns[conn_index as usize].arm else {
+            panic!("no Recv armed");
+        };
+        el.driver.close_connection_graceful(conn_index);
+        el.drain_pending_closes();
+        pump_until(&mut el, |el| {
+            !el.driver.sends_outstanding(conn_index as usize)
+        });
+        el.drain_pending_closes();
+        assert!(!el.driver.pending_closes.contains(&conn_index));
+        assert!(
+            el.driver.close_drains.len() == 1 && el.driver.close_drains.first().unwrap().waiting,
+            "the close's drain waits on the receive"
+        );
+        let (reused, _c2) = attach_backend_conn(&mut el.driver);
+        assert_eq!(reused, conn_index, "the new connection takes the slot");
+        assert_ne!(el.driver.connections.generation(reused), old_generation);
+        // The receive in flight reads these bytes and completes.
+        std::io::Write::write_all(&mut client, b"x").expect("peer write");
+        pump_until(&mut el, |el| el.driver.recv_slots[slot as usize].is_none());
+        assert!(
+            el.driver.close_drains.is_empty(),
+            "the receive's completion did not end the old connection's drain"
+        );
+        assert!(
+            el.driver.connections.get(reused).is_some_and(|c| {
+                matches!(c.lifecycle, Lifecycle::Open) && matches!(c.read, ReadHalf::Open)
+            }),
+            "the completion touched the new connection"
+        );
     }
 
     /// The client end of an already-handshaked TLS session whose server end

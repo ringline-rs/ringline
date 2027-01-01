@@ -625,7 +625,11 @@ pub(crate) struct UringBackend {
     kernel_sqes: usize,
     /// Operations the submission queue had no room for, in order.
     overflow: VecDeque<Sqe>,
+    /// Completions posted and not yet collected, in order.
     ready: Vec<Completion>,
+    /// How many of `ready` are final completions (neither `F_PROGRESS` nor
+    /// `F_MORE`). `post` adds to it and `collect` takes it.
+    ready_final: usize,
     cqes: Vec<(u64, i32, u32)>,
     efd: Arc<OwnedFd>,
     wake_buf: Box<u64>,
@@ -754,6 +758,7 @@ impl UringBackend {
             kernel_sqes: 0,
             overflow: VecDeque::new(),
             ready: Vec::new(),
+            ready_final: 0,
             cqes: Vec::new(),
             efd,
             wake_buf: Box::new(0),
@@ -1185,21 +1190,24 @@ impl UringBackend {
     /// completions and `SendZc` operation completions carrying `F_MORE` leave
     /// it in flight.
     fn collect(&mut self, out: &mut Vec<Completion>) {
-        // `UringBackend` never sets `F_MORE` on `Recv` (no `Caps::RECV_HINTS`),
-        // so `F_MORE` here appears only on a `SendZc` operation completion
-        // whose `F_NOTIF` completion is still owed or on a `RecvMsgMulti`
-        // completion while the multishot stays armed.
-        let ended = self
-            .ready
-            .iter()
-            .filter(|c| c.flags & (F_PROGRESS | F_MORE) == 0)
-            .count();
-        self.in_flight -= ended;
+        self.in_flight -= std::mem::take(&mut self.ready_final);
         out.append(&mut self.ready);
     }
 
+    /// Post `c` for the next `collect`, counting it in `ready_final` when it
+    /// is an operation's final completion. `UringBackend` never sets
+    /// `F_MORE` on `Recv` (no `Caps::RECV_HINTS`), so `F_MORE` appears only
+    /// on a `SendZc` operation completion whose `F_NOTIF` completion is
+    /// still owed or on a `RecvMsgMulti` completion while the multishot
+    /// stays armed.
+    #[inline]
+    fn post(&mut self, c: Completion) {
+        self.ready_final += usize::from(c.flags & (F_PROGRESS | F_MORE) == 0);
+        self.ready.push(c);
+    }
+
     fn complete_now(&mut self, user_data: u64, result: i32) {
-        self.ready.push(Completion {
+        self.post(Completion {
             user_data,
             result,
             flags: 0,
@@ -1218,7 +1226,7 @@ impl UringBackend {
             let target = encode(TAG_ROOM, index, e.generation);
             self.push_cancel(target);
         }
-        self.ready.push(Completion {
+        self.post(Completion {
             user_data: ud,
             result,
             flags,
@@ -1275,7 +1283,7 @@ impl UringBackend {
                 self.push_cancel(target);
             }
             let flags = (if waited { F_WAITED } else { 0 }) | F_MORE;
-            self.ready.push(Completion {
+            self.post(Completion {
                 user_data: ud,
                 result,
                 flags,
@@ -1438,7 +1446,7 @@ impl UringBackend {
         let list = !st.in_backstop;
         st.in_backstop = true;
         if let Some(p) = progress {
-            self.ready.push(Completion {
+            self.post(Completion {
                 user_data: ud,
                 result: p,
                 flags: F_PROGRESS | F_WAITED,
@@ -1603,7 +1611,12 @@ impl UringBackend {
                 self.pump_installs();
                 return;
             }
-            TAG_MAIN | TAG_ROOM => {}
+            TAG_MAIN => {
+                if self.finish_direct(index, generation, res, flags) {
+                    return;
+                }
+            }
+            TAG_ROOM => {}
             _ => {
                 crate::metrics::RING.increment(crate::metrics::ring::CQE_UNKNOWN_TAG);
                 debug_assert!(false, "unknown completion tag {tag}");
@@ -1611,6 +1624,69 @@ impl UringBackend {
             }
         }
         self.on_op_cqe(tag, index, generation, res, flags);
+    }
+
+    /// Finish operation `index` at its [`TAG_MAIN`] completion without
+    /// [`on_op_cqe`](Self::on_op_cqe), when that completion is the common
+    /// one: a `Recv` that read bytes or a `PlainSend` that wrote all `len`
+    /// bytes, with the operation's generation, only this SQE, no room poll
+    /// and no notification owed, and no `Close` waiting on the descriptor.
+    /// Returns whether it finished the operation; when it returns `false` it
+    /// has changed nothing, and `on_op_cqe` handles the completion (a stale
+    /// one included).
+    ///
+    /// It does what `on_op_cqe` does for such a completion (`on_main`,
+    /// `finish`, `maybe_free`; `try_close` has nothing to do), with one
+    /// lookup of the operation and one of the slot. It is a function of its
+    /// own, inlined into `on_cqe`, so that these completions do not pay for
+    /// `on_op_cqe`'s frame.
+    #[inline(always)]
+    fn finish_direct(&mut self, index: u32, generation: u32, res: i32, flags: u32) -> bool {
+        let Some(e) = self.ops.get_mut(index as usize) else {
+            return false;
+        };
+        if e.generation != generation
+            || e.sqes != 1
+            || e.finished
+            || e.room != Room::None
+            || e.slot == DETACHED_SLOT
+            || cqueue::more(flags)
+        {
+            return false;
+        }
+        let recv = match e.kind {
+            Kind::Recv { probe: false, .. } => true,
+            Kind::PlainSend { .. } => false,
+            _ => return false,
+        };
+        let direct = match e.kind {
+            Kind::PlainSend { len, .. } => res >= 0 && res as u32 == len,
+            _ => res > 0,
+        };
+        let s = &mut self.slots[e.slot as usize];
+        if !direct || s.close.is_some() {
+            return false;
+        }
+        if recv {
+            s.recv_drained = !cqueue::sock_nonempty(flags);
+        }
+        s.sqes -= 1;
+        if let Some(pos) = s.ops.iter().position(|&i| i == index) {
+            s.ops.swap_remove(pos);
+        }
+        e.sqes = 0;
+        e.finished = true;
+        // Neither kind owns anything to drop.
+        e.kind = Kind::File;
+        let user_data = e.user_data;
+        self.kernel_sqes -= 1;
+        self.free_ops.push(index);
+        self.post(Completion {
+            user_data,
+            result: res,
+            flags: 0,
+        });
+        true
     }
 
     /// A completion of operation `index`'s SQE tagged `tag` ([`TAG_MAIN`],
@@ -1629,49 +1705,6 @@ impl UringBackend {
         if e.generation != generation {
             debug_assert!(false, "a completion outlived its operation");
             return;
-        }
-        // The common completion is a `Recv` that read bytes or a `PlainSend`
-        // that wrote all `len` bytes. When the operation has only this SQE,
-        // no room poll and no notification owed, and no `Close` waits on the
-        // descriptor, finish it here with one lookup of the operation and
-        // one of the slot. This does what the path below does for it
-        // (`on_main`, `finish`, `maybe_free`), and `try_close` has nothing
-        // to do.
-        if tag == TAG_MAIN
-            && e.sqes == 1
-            && !e.finished
-            && e.room == Room::None
-            && e.slot != DETACHED_SLOT
-            && !cqueue::more(flags)
-        {
-            let direct = match e.kind {
-                Kind::Recv { probe: false, .. } => res > 0,
-                Kind::PlainSend { len, .. } => res >= 0 && res as u32 == len,
-                _ => false,
-            };
-            let s = &mut self.slots[e.slot as usize];
-            if direct && s.close.is_none() {
-                if matches!(e.kind, Kind::Recv { .. }) {
-                    s.recv_drained = !cqueue::sock_nonempty(flags);
-                }
-                s.sqes -= 1;
-                if let Some(pos) = s.ops.iter().position(|&i| i == index) {
-                    s.ops.swap_remove(pos);
-                }
-                e.sqes = 0;
-                e.finished = true;
-                // Neither kind owns anything to drop.
-                e.kind = Kind::File;
-                let user_data = e.user_data;
-                self.kernel_sqes -= 1;
-                self.free_ops.push(index);
-                self.ready.push(Completion {
-                    user_data,
-                    result: res,
-                    flags: 0,
-                });
-                return;
-            }
         }
         let more = (tag == TAG_ROOM || tag == TAG_MAIN) && cqueue::more(flags);
         let slot = e.slot;
@@ -1913,7 +1946,7 @@ impl UringBackend {
                 if cqueue::more(flags) {
                     out_flags |= F_MORE;
                     let ud = self.ops[index as usize].user_data;
-                    self.ready.push(Completion {
+                    self.post(Completion {
                         user_data: ud,
                         result: res,
                         flags: out_flags,
@@ -4415,11 +4448,67 @@ mod tests {
         assert!(!b.submit_refused());
     }
 
+    /// A completion carrying an older generation of a live operation's
+    /// entry is not taken for the operation's own, even when the operation
+    /// is a `Recv` that the direct path (`finish_direct`) would finish: the
+    /// operation stays in flight and nothing is posted for it. A debug build
+    /// asserts that no completion outlives its operation, so there the
+    /// stale completion panics in `on_op_cqe` instead.
+    #[test]
+    fn a_completion_with_an_older_generation_does_not_finish_the_operation() {
+        use crate::backend::completion_backend::contract::Harness;
+        let mut h = LoopbackHarness::with_setup(setup_without_fds);
+        let mut b = h.setup();
+        let (fd, _peer) = h.stream(&mut b);
+        let slot = b.live_slot(fd).expect("the stream is registered");
+        let mut buf = [0u8; 64];
+        // SAFETY: `buf` lives until the test returns, and the peer sends
+        // nothing, so the kernel writes nothing to it.
+        unsafe {
+            b.submit(
+                Op::Recv {
+                    fd,
+                    buf: buf.as_mut_ptr(),
+                    len: 64,
+                },
+                1,
+            )
+        }
+        .expect("submit Recv");
+        let index = *b.slots[slot].ops.last().expect("the receive is listed");
+        let generation = b.ops[index as usize].generation;
+        assert_eq!(b.ops[index as usize].sqes, 1);
+        let stale = encode(TAG_MAIN, index, generation.wrapping_sub(1));
+        b.ring.submit_nop_inject(stale, 4).expect("inject");
+        let mut out = Vec::new();
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..5 {
+                b.wait(&mut out, Some(Duration::from_millis(20)))
+                    .expect("wait");
+            }
+        }));
+        assert_eq!(
+            waited.is_err(),
+            cfg!(debug_assertions),
+            "a debug build asserts on the stale completion"
+        );
+        let e = &b.ops[index as usize];
+        assert!(
+            e.generation == generation && !e.finished && e.sqes == 1,
+            "the stale completion finished the receive"
+        );
+        assert!(
+            out.iter().all(|c| c.user_data != 1),
+            "a completion was posted for the receive: {out:?}"
+        );
+        assert_eq!(b.in_flight, 1);
+    }
+
     /// A `Recv` that reads bytes and a one-slice `Send` that writes all its
-    /// bytes, the completions `on_op_cqe` finishes without `on_main`, each
-    /// leave the descriptor with no operation and no SQE, put their entry on
-    /// `free_ops`, and post one completion; the receive records whether it
-    /// left the socket empty; and a `Close` after them completes.
+    /// bytes, the completions `finish_direct` finishes without `on_op_cqe`,
+    /// each leave the descriptor with no operation and no SQE, put their
+    /// entry on `free_ops`, and post one completion; the receive records
+    /// whether it left the socket empty; and a `Close` after them completes.
     #[test]
     fn directly_finished_completions_leave_nothing_on_the_descriptor() {
         use crate::backend::completion_backend::contract::Harness;
