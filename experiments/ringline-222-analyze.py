@@ -40,7 +40,21 @@ libc's malloc family and Rust's global-allocator shims only (ALLOC_STRICT;
 the "allocator" group of ringline-204-analyze.py matches any symbol with
 "alloc" or "free" in it), "driver: send + allocator" and "driver: send +
 allocator (strict)", and a list of the rows in the allocator groups per arm.
-Everything else is RINGLINE-206's script unchanged.
+The strict row leaves out `RawVecInner::finish_grow`, which the loose one
+counts. It also adds two TLS-send rows: "changed TLS-send functions"
+(TLS_SEND_FNS: `DriverCtx::encrypt_tls_send`,
+`DriverCtx::release_tls_send_chunks`,
+`backend_portable_uring::encrypt_to_chunks` / `release_all` and `PoolChunk`
+methods; the role patterns file these under "other ringline" or "payload: tls
+record", not the send role), and "send + changed TLS-send functions +
+allocator (strict)". In the uring arms the first holds the io_uring driver's
+own `encrypt_tls_send`, so it is not like for like there.
+
+The "(in floor)" / "(out floor)" label in the CPU and counter tables compares
+the comparison's median with max |uring2 - uring| over rounds (the "floor max
+abs" column), not with the signed range of uring2 - uring (changed for
+RINGLINE-222's method review). Everything else is RINGLINE-206's script
+unchanged.
 """
 
 import importlib.util
@@ -206,7 +220,7 @@ def main(argv):
 
         def table(title, vals, modes, variant):
             # vals: {(mode, arm, idx): value}
-            out("| mode | n per arm | %s | %s | floor uring2 - uring |\n|---|---|%s%s---|\n"
+            out("| mode | n per arm | %s | %s | floor uring2 - uring | floor max abs |\n|---|---|%s%s---|---|\n"
                 % (" | ".join(arms), " | ".join("%s - %s" % c for c in comps), "---|" * len(arms), "---|" * len(comps)))
             res = {}
             for mode in modes:
@@ -219,11 +233,13 @@ def main(argv):
                 flag = {}
                 for c in comps:
                     if d[c] and fl:
-                        flag[c] = "out" if (d[c][0] > fl[2] or d[c][0] < fl[1]) else "in"
-                out("| %s | %s | %s | %s | %s |\n" % (
+                        # Floor = max |uring2 - uring| over rounds (RINGLINE-222 review item 1);
+                        # the signed range [min, max] is not the floor.
+                        flag[c] = "out" if abs(d[c][0]) > max(abs(fl[1]), abs(fl[2])) else "in"
+                out("| %s | %s | %s | %s | %s | %s |\n" % (
                     mode, "/".join(str(s[a][3]) for a in arms), " | ".join("%.5g" % s[a][0] for a in arms),
                     " | ".join("%s %s" % (f4(d[c]), "(%s floor)" % flag[c] if c in flag else "") for c in comps),
-                    f4(fl)))
+                    f4(fl), "%.4g" % max(abs(fl[1]), abs(fl[2])) if fl else ""))
                 res[mode] = dict(arms=s, diffs={"%s-%s" % c: d[c] for c in comps}, floor=fl)
             jc.setdefault(variant, {})[title] = res
             out("\n")
