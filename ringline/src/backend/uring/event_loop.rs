@@ -1092,15 +1092,55 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// committed (#371). `try_finalize_close` is guarded: a connection with
     /// sends or a `Shutdown` still outstanding is dropped from the
     /// list here and registered again by the completion that drains it.
+    ///
+    /// A close whose connection's task returned with a bounded send waiting
+    /// for send-pool capacity is held while the send waits
+    /// (`close_held_for_waiting_send`), on `Driver::closes_held_for_sends`:
+    /// the send keeps its place, and a Close committed while it waited
+    /// would refuse it once admitted, or release the slot under it.
     fn finalize_pending_closes(&mut self) {
+        if !self.driver.closes_held_for_sends.is_empty() {
+            let mut held = std::mem::take(&mut self.driver.closes_held_for_sends);
+            held.retain(|&conn_index| {
+                if self.close_held_for_waiting_send(conn_index) {
+                    return true;
+                }
+                self.driver.defer_finalize_close(conn_index);
+                false
+            });
+            self.driver.closes_held_for_sends = held;
+        }
         if self.driver.pending_finalize_closes.is_empty() {
             return;
         }
         let mut pending = std::mem::take(&mut self.driver.pending_finalize_closes);
         for conn_index in pending.drain(..) {
+            if self.close_held_for_waiting_send(conn_index) {
+                if !self.driver.closes_held_for_sends.contains(&conn_index) {
+                    self.driver.closes_held_for_sends.push(conn_index);
+                }
+                continue;
+            }
             self.driver.try_finalize_close(conn_index);
         }
         self.driver.pending_finalize_closes = pending;
+    }
+
+    /// Whether the pending close of `conn_index` waits for a bounded send in
+    /// the admission FIFO: one left waiting when the connection's task
+    /// returned (`ConnSendState::task_returned`), which keeps its place and
+    /// is sent whole, all its pieces if it is split. An explicit `close()`,
+    /// `abort`, a panic, a shut write half or a queued close_notify fails
+    /// the waiting sends instead, so none is left to hold the close; so does
+    /// worker exit, which does not wait here.
+    fn close_held_for_waiting_send(&self, conn_index: u32) -> bool {
+        let st = &self.driver.send_queues[conn_index as usize];
+        st.close_pending
+            && st.task_returned
+            && !st.aborted
+            && !self.driver.shutdown_local
+            && !self.driver.shutdown_flag.load(Ordering::Relaxed)
+            && self.executor.send_waiting_on(conn_index)
     }
 
     /// How long a blocking wait may last: until the next tick

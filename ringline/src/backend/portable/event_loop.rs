@@ -2816,6 +2816,23 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         self.arm_deferred_recvs_before_wait(timeout)
     }
 
+    /// Whether the pending close of `conn_index` waits for a bounded send in
+    /// the admission FIFO: one left waiting when the connection's task
+    /// returned (`ConnSendState::task_returned`). An explicit `close()`,
+    /// `abort`, a panic, a shut write half or a queued close_notify fails
+    /// the waiting sends instead, so none is left to hold the close; worker
+    /// exit does not wait for them. `drain_pending_closes` runs every
+    /// iteration, so a send that leaves the FIFO by a cancel releases the
+    /// close in the iteration it was dropped in.
+    fn close_held_for_waiting_send(&self, conn_index: u32) -> bool {
+        let st = &self.driver.send_queues[conn_index as usize];
+        st.task_returned
+            && !st.aborted
+            && !self.driver.shutdown_local
+            && !self.driver.shutdown_flag.load(Ordering::Relaxed)
+            && self.executor.send_waiting_on(conn_index)
+    }
+
     /// Whether `pending_closes` holds a connection that `drain_pending_closes`
     /// can advance now (finalize, or place sealed output) without waiting for
     /// sends.
@@ -2835,7 +2852,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             }
             let idx = conn_index as usize;
             let sq = &self.driver.send_queues[idx];
-            !self.driver.close_waits_for_sends(idx)
+            !(self.driver.close_waits_for_sends(idx)
+                || self.close_held_for_waiting_send(conn_index))
                 || sq.aborted
                 || sq.close_notify_deadline.is_some_and(|d| now >= d)
                 || !self.driver.has_stream(idx)
@@ -2867,6 +2885,11 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
     /// Executor cleanup runs first — the slot must not be released (and
     /// reusable) while a stale parked future, waiter flags, or a recv-sink
     /// raw pointer still reference it.
+    ///
+    /// A bounded send left waiting for send-pool capacity when the
+    /// connection's task returned holds the close as a queued send does
+    /// (`close_held_for_waiting_send`): it keeps its place and is sent
+    /// whole, all its pieces if it is split.
     fn drain_pending_closes(&mut self) {
         let mut i = 0;
         while i < self.driver.pending_closes.len() {
@@ -2889,7 +2912,8 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
             let deadline_passed = self.driver.send_queues[idx]
                 .close_notify_deadline
                 .is_some_and(|deadline| std::time::Instant::now() >= deadline);
-            let outstanding = self.driver.close_waits_for_sends(idx);
+            let outstanding = self.driver.close_waits_for_sends(idx)
+                || self.close_held_for_waiting_send(conn_index);
             let done = !outstanding || aborted || deadline_passed || !self.driver.has_stream(idx);
             if !done {
                 i += 1;

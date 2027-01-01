@@ -36,12 +36,13 @@ impl ConnCtx {
         let generation = self.generation;
         let armed = try_with_state(|driver, executor| {
             let src = source as usize;
-            // A stale source or sink, or a sink the application closed
-            // (`ConnSendState::app_closed`; `forward_refusal` stops a
-            // forward into a sink whose close comes later).
+            // A stale source or sink, or a sink the application closed or
+            // whose task returned (`ConnSendState::sends_ended`;
+            // `forward_refusal` stops a forward into a sink whose close
+            // comes later).
             if driver.connections.generation(source) != generation
                 || driver.connections.generation(sink_index) != sink_generation
-                || driver.send_queues[sink_index as usize].app_closed
+                || driver.send_queues[sink_index as usize].sends_ended()
             {
                 return Err(io::Error::from_raw_os_error(libc::EPIPE));
             }
@@ -190,6 +191,9 @@ impl AsyncSendBuilder {
         F: FnOnce(crate::handler::SendBuilder<'_, '_>) -> io::Result<()>,
     {
         try_with_state(|driver, executor| {
+            if let Some(e) = crate::runtime::io::task_returned_refusal(driver, self.token) {
+                return Err(e);
+            }
             let conn_index = self.token.index;
             let id = executor.register_send(conn_index);
             let unwinding = WithdrawUnlessDisarmed(Some(id));
@@ -234,6 +238,9 @@ impl AsyncSendBuilder {
                     io::ErrorKind::InvalidInput,
                     "empty send batch",
                 ));
+            }
+            if let Some(e) = crate::runtime::io::task_returned_refusal(driver, self.token) {
+                return Err(e);
             }
             let conn_index = self.token.index;
             let id = executor.register_send(conn_index);
@@ -300,6 +307,9 @@ impl AsyncSendBuilder {
         F: FnOnce(MioSendBuilder<'_>) -> io::Result<()>,
     {
         try_with_state(|driver, executor| {
+            if let Some(e) = crate::runtime::io::task_returned_refusal(driver, self.token) {
+                return Err(e);
+            }
             let mut buf = Vec::new();
             let mut submitted = false;
             f(MioSendBuilder {
@@ -360,6 +370,9 @@ impl AsyncSendBuilder {
                     io::ErrorKind::InvalidInput,
                     "empty send batch",
                 ));
+            }
+            if let Some(e) = crate::runtime::io::task_returned_refusal(driver, self.token) {
+                return Err(e);
             }
             let id = executor.register_send(conn_index);
             let mut ctx = send_ctx(driver, executor, conn_index);

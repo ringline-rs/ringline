@@ -75,6 +75,29 @@ pub trait AsyncEventHandler: 'static {
     /// Handle an accepted connection. When the returned future completes, the
     /// connection is closed, even if a half moved to a spawned task.
     ///
+    /// The close is graceful: sends accepted before the return, from this
+    /// task or another, are written to the socket in order ahead of the end
+    /// (on TLS, ahead of the close_notify the return queues), unless the
+    /// connection fails or is aborted first. The peer can still lose the
+    /// tail of them when this end closes with input no task has read, since
+    /// Linux then sends a reset in place of the FIN. Sends a spawned task
+    /// starts after the return are refused, so a task that keeps sending
+    /// cannot hold the close open: [`SendHalf::send`](crate::SendHalf::send),
+    /// [`send_parts`](crate::SendHalf::send_parts) (`build`, `submit_batch`)
+    /// and [`forward_recv_buf`](crate::SendHalf::forward_recv_buf) fail with
+    /// `NotConnected`, and so do
+    /// [`send_admitted`](crate::SendHalf::send_admitted),
+    /// [`send_backpressured`](crate::SendHalf::send_backpressured) and
+    /// `submit_batch_admitted` until the connection is released, after which
+    /// they fail with `ConnectionAborted`. A
+    /// [`forward_to_conn`](crate::RecvHalf::forward_to_conn) into the
+    /// connection fails with `EPIPE`. A
+    /// bounded send already waiting for send-pool capacity at the return
+    /// keeps its place and is sent whole, all its pieces if it is split, on
+    /// a plaintext connection; on TLS it fails with `NotConnected`, since it
+    /// would follow the close_notify. A panic closes at once, without the
+    /// close_notify, and fails the waiting bounded sends.
+    ///
     /// Dropping the [`Connection`] also closes it, and the task then ends when
     /// the close completes. An unused `_conn` parameter is not captured by an
     /// `async move` block, so it drops when this method returns. To keep the

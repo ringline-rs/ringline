@@ -214,6 +214,23 @@ pub(crate) struct ConnSendState {
     /// retry) do not pass this check. Cleared by `reset_send_state` at slot
     /// reactivation (io_uring) and by `finish_close` (mio).
     pub app_closed: bool,
+    /// The current occupant's `on_accept` task returned, and its return
+    /// closed the connection (`close_for_ended_task`). Every send the
+    /// application starts afterwards is refused with `NotConnected`
+    /// ([`start_refusal`](Self::start_refusal)), and a forward into the
+    /// connection fails with `EPIPE`; what was queued before the return
+    /// still goes out ahead of the end. Unlike
+    /// [`app_closed`](Self::app_closed), [`closing_refusal`](Self::closing_refusal)
+    /// does not read it: a bounded send already waiting for send-pool
+    /// capacity at the return keeps its place, and when the FIFO admits it,
+    /// it and each later piece of it, if it is split, are submitted through
+    /// `send_bounded`, which checks `closing_refusal` alone. A send is
+    /// "started" when it is submitted, or, for a bounded send, at its first
+    /// poll (`Admission`, `BatchAdmission`). Without it, a task spawned by
+    /// the connection task and looping on awaited sends kept the close
+    /// waiting for as long as it went on (RINGLINE-226). Not set after a
+    /// panic, which closes without draining. Cleared with `app_closed`.
+    pub task_returned: bool,
     /// The split bounded send between pieces on this slot (`Admission`,
     /// RINGLINE-72), or `None`. While it names the current occupant's
     /// generation, a non-waiting send is refused
@@ -425,6 +442,7 @@ impl ConnSendState {
             sealed: None,
             aborted: false,
             app_closed: false,
+            task_returned: false,
             split_open: None,
             split_truncated: None,
             #[cfg(has_io_uring)]
@@ -471,6 +489,27 @@ impl ConnSendState {
         } else {
             None
         }
+    }
+
+    /// The error a send the application starts now fails with, if it is
+    /// refused: [`closing_refusal`](Self::closing_refusal)'s, or
+    /// `NotConnected` once the connection's task has returned
+    /// ([`task_returned`](Self::task_returned)). The public send entry
+    /// points call it; a bounded send admitted from the FIFO, started
+    /// before, is checked against `closing_refusal` only.
+    pub(crate) fn start_refusal(&self) -> Option<io::Error> {
+        self.closing_refusal().or_else(|| {
+            self.task_returned
+                .then(|| io::Error::new(io::ErrorKind::NotConnected, "connection closing"))
+        })
+    }
+
+    /// Whether the application has ended the current occupant's sends:
+    /// [`app_closed`](Self::app_closed) or
+    /// [`task_returned`](Self::task_returned). A forward into such a
+    /// connection fails with `EPIPE`.
+    pub(crate) fn sends_ended(&self) -> bool {
+        self.app_closed || self.task_returned
     }
 
     /// The refusal of a non-waiting send on the occupant with `generation`

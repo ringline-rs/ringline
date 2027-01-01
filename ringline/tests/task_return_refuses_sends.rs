@@ -73,9 +73,10 @@ const RUNS: usize = 3;
 const POOL_SLOTS: u16 = 64;
 const SLOT_SIZE: u32 = 16384;
 const FILL_LEN: usize = 16384;
-/// The bounded send queued behind the one that waits: half the pool, so it
-/// is admitted in pieces.
-const BIG_LEN: usize = 512 * 1024;
+/// The bounded send queued behind the one that waits: 48 of the pool's 64
+/// slots, above both the quarter of the pool and the 32 slots a send must
+/// exceed to be split, so it is admitted in pieces of 4 slots.
+const BIG_LEN: usize = 768 * 1024;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -342,6 +343,10 @@ fn case(mode: u8, tls: bool) {
         });
         let returned = lock(&RETURNED_AT).expect("the task returned");
         let error = lock(&WRITER_ERROR).clone();
+        eprintln!(
+            "run {run}: the peer saw the end {:?} after the return; writer: {error:?}",
+            end.saturating_duration_since(returned)
+        );
         if mode == MODE_WAITING {
             assert_eq!(
                 WAITING_AT_RETURN.load(Ordering::SeqCst),
