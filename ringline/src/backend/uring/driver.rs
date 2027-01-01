@@ -243,6 +243,13 @@ pub(crate) struct Driver {
     /// the end of the task in any case. Closing at the FIN gave the held bytes
     /// back to the ring unsent (RINGLINE-189).
     pub(crate) recv_fin_deferred: Vec<bool>,
+    /// With `keep_open_after_peer_fin`, the peer's end of stream ended the
+    /// read half (`RecvMode::Closed`) and left the connection open
+    /// (`Driver::end_read_half`). Used only to close a connection from
+    /// `connect` once the task that owns it has ended
+    /// (`close_ownerless_fins`); an accepted connection closes when its task
+    /// ends.
+    pub(crate) read_half_ended: Vec<bool>,
     /// The connections from `connect` whose close waits (`recv_fin_deferred`;
     /// entries can be stale). No task's end closes these, so the event loop
     /// closes one once the task that owns it is gone (`close_ownerless_fins`).
@@ -351,6 +358,10 @@ pub(crate) struct Driver {
     pub(crate) region_rx: crate::region_registry::RegionControlRx,
     /// Whether to set TCP_NODELAY on connections.
     pub(crate) tcp_nodelay: bool,
+    /// `ConfigBuilder::keep_open_after_peer_fin`: the peer's end of stream
+    /// (FIN, or TLS close_notify) ends the read half and closes nothing
+    /// (`Driver::end_read_half`).
+    pub(crate) keep_open_after_peer_fin: bool,
     /// Print event-loop diagnostics at shutdown (Config::loop_diag).
     pub(crate) loop_diag: bool,
     /// Guard sends below this total length fall back to copy (0 = always ZC).
@@ -680,6 +691,7 @@ impl Driver {
                 .collect(),
             recv_forward: vec![false; config.max_connections as usize],
             recv_fin_deferred: vec![false; config.max_connections as usize],
+            read_half_ended: vec![false; config.max_connections as usize],
             fin_deferred_outbound: Vec::new(),
             outbound_forwarders: Vec::new(),
             forward_dropped: vec![false; config.max_connections as usize],
@@ -710,6 +722,7 @@ impl Driver {
             connect_timespecs,
             cqe_batch: Vec::with_capacity(config.sq_entries as usize * 4),
             tcp_nodelay: config.tcp_nodelay,
+            keep_open_after_peer_fin: config.keep_open_after_peer_fin,
             loop_diag: config.loop_diag,
             send_zc_threshold: config.send_zc_threshold,
             recv_segment_reserve: config.recv_segment_reserve,
@@ -922,6 +935,7 @@ impl Driver {
         state.close_submitted = false;
         state.send_failed = false;
         state.close_by_app = false;
+        self.read_half_ended[conn_index as usize] = false;
         // Defensive: the close now waits on this, so a slot should never be
         // reactivated with a Shutdown still outstanding. If the gate ever leaks,
         // the next occupant must not inherit the block (#518).
@@ -1104,7 +1118,10 @@ impl Driver {
 
     /// Task `task_id` has ended: it no longer owns the connections from
     /// `connect` that it left forwarding. A FIN can come after its id has gone
-    /// to another task, which would pass for the owner (`has_owner`).
+    /// to another task, which would pass for the owner (`has_owner`). (With
+    /// `keep_open_after_peer_fin`, `close_ownerless_fins` asks
+    /// `has_current_owner` instead, which a later task with the same id does
+    /// not pass, for every connection from `connect`.)
     pub(crate) fn disown_forwarders(&self, executor: &mut crate::runtime::Executor, task_id: u32) {
         for &c in &self.outbound_forwarders {
             let owner = &mut executor.owner_task[c as usize];
@@ -1198,6 +1215,7 @@ impl Driver {
             }
         }
         self.recv_fin_deferred[conn_index as usize] = false;
+        self.read_half_ended[conn_index as usize] = false;
         // Do NOT drain held segmented-recv buffers here. When a peer FIN drives
         // this close, a parked Mode B reader must still consume the bytes already
         // held — draining them now (before the woken reader is polled) would
@@ -1312,6 +1330,33 @@ impl Driver {
             // poll; a send queued in that poll drains under `close_pending`
             // first (#371).
             self.pending_finalize_closes.push(conn_index);
+        }
+    }
+
+    /// With `keep_open_after_peer_fin`: the peer's end of stream (its FIN,
+    /// or on TLS its close_notify) ends the read half and closes nothing.
+    /// Receiving stops (`RecvMode::Closed`, so reads see the end once what
+    /// was received is consumed), and the task is woken. Sends stay open:
+    /// the connection closes when its task ends or closes it, on a failed
+    /// send, or, for a connection from `connect`, once the task that owns it
+    /// has ended (`close_ownerless_fins`). Does nothing to a connection already
+    /// closing. A multishot recv still armed (a TLS close_notify before the
+    /// FIN) stays armed; `try_finalize_close` cancels it.
+    pub(crate) fn end_read_half(&mut self, conn_index: u32) {
+        let Some(cs) = self.connections.get_mut(conn_index) else {
+            return;
+        };
+        if matches!(cs.recv_mode, RecvMode::Closed) {
+            return;
+        }
+        cs.recv_mode = RecvMode::Closed;
+        let outbound = cs.outbound;
+        let ci = conn_index as usize;
+        if !self.read_half_ended[ci] {
+            self.read_half_ended[ci] = true;
+            if outbound {
+                self.fin_deferred_outbound.push(conn_index);
+            }
         }
     }
 

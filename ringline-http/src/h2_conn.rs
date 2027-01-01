@@ -392,7 +392,9 @@ impl H2AsyncConn {
     /// for the server SETTINGS exchange to complete.
     pub async fn connect(addr: SocketAddr, host: &str) -> Result<Self, HttpError> {
         let conn = ringline::connect_tls(addr, host)?.await?;
-        Self::from_conn(conn).await
+        // The connection is ours until `from_conn` returns it: close it on
+        // an error, or it leaks (a `ConnCtx` has no `Drop`).
+        Self::from_conn(conn).await.inspect_err(|_| conn.close())
     }
 
     /// Connect with a timeout (milliseconds).
@@ -402,7 +404,9 @@ impl H2AsyncConn {
         timeout_ms: u64,
     ) -> Result<Self, HttpError> {
         let conn = ringline::connect_tls_with_timeout(addr, host, timeout_ms)?.await?;
-        Self::from_conn(conn).await
+        // The connection is ours until `from_conn` returns it: close it on
+        // an error, or it leaks (a `ConnCtx` has no `Drop`).
+        Self::from_conn(conn).await.inspect_err(|_| conn.close())
     }
 
     /// Wrap an already-connected `ConnCtx` (must be TLS for H2).

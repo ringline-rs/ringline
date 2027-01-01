@@ -144,7 +144,7 @@ impl AsyncRead for ConnStream {
                 return Poll::Ready(Ok(0));
             }
 
-            executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.recv_waiters[conn_index as usize] = true;
             Poll::Pending
         })
@@ -183,7 +183,7 @@ impl AsyncBufRead for ConnStream {
                 return Ok(None); // EOF
             }
 
-            executor.owner_task[conn_index as usize] = Some(CURRENT_TASK_ID.with(|c| c.get()));
+            executor.set_owner(conn_index as usize, CURRENT_TASK_ID.with(|c| c.get()));
             executor.recv_waiters[conn_index as usize] = true;
             Err(()) // Pending
         });

@@ -32,6 +32,12 @@ enum TaskSlot {
 /// dropped on close. O(1) lookup by `ConnToken::index()`.
 pub(crate) struct TaskSlab {
     tasks: Vec<TaskSlot>,
+    /// Per slot: how many tasks have been spawned in it. Tells a task from a
+    /// later one that took the same id, even while a task that was cancelled
+    /// during its own poll is still running, unless that same poll has also
+    /// spawned the later one.
+    #[cfg(has_io_uring)]
+    spawns: Vec<u32>,
 }
 
 impl TaskSlab {
@@ -41,7 +47,11 @@ impl TaskSlab {
         for _ in 0..max_connections {
             tasks.push(TaskSlot::Empty);
         }
-        TaskSlab { tasks }
+        TaskSlab {
+            #[cfg(has_io_uring)]
+            spawns: vec![0; tasks.len()],
+            tasks,
+        }
     }
 
     /// Spawn a new task for the given connection index.
@@ -54,6 +64,10 @@ impl TaskSlab {
             "task already exists for conn_index {conn_index}"
         );
         self.tasks[idx] = TaskSlot::Ready(future);
+        #[cfg(has_io_uring)]
+        {
+            self.spawns[idx] = self.spawns[idx].wrapping_add(1);
+        }
     }
 
     /// Take a Ready task out for polling. Returns None if the slot is
@@ -113,6 +127,12 @@ impl TaskSlab {
         }
     }
 
+    /// How many tasks have been spawned in slot `conn_index`.
+    #[cfg(has_io_uring)]
+    pub(crate) fn spawns(&self, conn_index: u32) -> u32 {
+        self.spawns.get(conn_index as usize).copied().unwrap_or(0)
+    }
+
     /// Check if a task exists for the given connection index.
     #[cfg(any(test, has_io_uring))]
     pub(crate) fn has_task(&self, conn_index: u32) -> bool {
@@ -128,6 +148,10 @@ impl TaskSlab {
 pub(crate) struct StandaloneTaskSlab {
     tasks: Vec<TaskSlot>,
     free_list: Vec<u32>,
+    /// Per slot: how many tasks have been spawned in it (see
+    /// `TaskSlab::spawns`).
+    #[cfg(has_io_uring)]
+    spawns: Vec<u32>,
 }
 
 impl StandaloneTaskSlab {
@@ -139,13 +163,22 @@ impl StandaloneTaskSlab {
             tasks.push(TaskSlot::Empty);
             free_list.push(i);
         }
-        StandaloneTaskSlab { tasks, free_list }
+        StandaloneTaskSlab {
+            #[cfg(has_io_uring)]
+            spawns: vec![0; tasks.len()],
+            tasks,
+            free_list,
+        }
     }
 
     /// Spawn a task. Returns the slot index, or None if the slab is full.
     pub(crate) fn spawn(&mut self, future: BoxFuture) -> Option<u32> {
         let idx = self.free_list.pop()?;
         self.tasks[idx as usize] = TaskSlot::Ready(future);
+        #[cfg(has_io_uring)]
+        {
+            self.spawns[idx as usize] = self.spawns[idx as usize].wrapping_add(1);
+        }
         Some(idx)
     }
 
@@ -224,6 +257,12 @@ impl StandaloneTaskSlab {
         if !matches!(prev, TaskSlot::Empty) {
             self.free_list.push(task_idx);
         }
+    }
+
+    /// How many tasks have been spawned in slot `task_idx`.
+    #[cfg(has_io_uring)]
+    pub(crate) fn spawns(&self, task_idx: u32) -> u32 {
+        self.spawns.get(task_idx as usize).copied().unwrap_or(0)
     }
 
     /// Check if a task exists at the given index.

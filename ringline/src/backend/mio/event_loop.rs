@@ -641,7 +641,15 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
                     }
                     crate::tls::TlsRecvResult::Closed => {
                         self.executor.wake_recv(conn_index);
-                        self.driver.close_connection(conn_index);
+                        if self.driver.keep_open_after_peer_fin {
+                            // End the read half only, as a plaintext FIN
+                            // does; the task's end closes.
+                            if let Some(cs) = self.driver.connections.get_mut(conn_index) {
+                                cs.recv_mode = RecvMode::Closed;
+                            }
+                        } else {
+                            self.driver.close_connection(conn_index);
+                        }
                         break;
                     }
                 }
@@ -1149,7 +1157,7 @@ impl<A: AsyncEventHandler> AsyncEventLoop<A> {
         let generation = self.driver.connections.generation(conn_index);
         let conn_ctx = ConnCtx::new(conn_index, generation);
         let future = Box::pin(self.handler.on_accept(conn_ctx));
-        self.executor.owner_task[conn_index as usize] = Some(conn_index);
+        self.executor.set_owner(conn_index as usize, conn_index);
         self.executor.task_slab.spawn(conn_index, future);
         self.executor.ready_queue.push_back(conn_index);
     }

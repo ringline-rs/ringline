@@ -128,12 +128,22 @@ impl ShardedClient {
     }
 
     /// Eagerly connect all connections on all shards.
+    ///
+    /// A slot that is already connected is connected again, and the
+    /// connection it replaces is closed. A client obtained earlier for that
+    /// connection fails from then on.
     pub async fn connect_all(&mut self) -> Result<(), Error> {
         let opts = self.connect_opts();
         for shard in &mut self.shards {
             for slot in &mut shard.conns {
                 let conn = do_connect(shard.addr, &opts).await?;
-                *slot = ShardConn::Connected(conn);
+                // Close the connection this replaces, or it leaks (a
+                // `ConnCtx` has no `Drop`).
+                if let ShardConn::Connected(old) =
+                    std::mem::replace(slot, ShardConn::Connected(conn))
+                {
+                    old.close();
+                }
             }
         }
         Ok(())
@@ -211,7 +221,12 @@ impl ShardedClient {
                     return Ok(value);
                 }
                 Err(Error::ConnectionClosed) => {
+                    // The read saw the server's end. Close our side too: the
+                    // connection would otherwise keep its slot of
+                    // `max_connections` (on mio, and on io_uring with
+                    // `keep_open_after_peer_fin`).
                     shard.conns[idx] = ShardConn::Disconnected;
+                    conn.close();
                     continue;
                 }
                 Err(e) => return Err(e),
@@ -1119,9 +1134,15 @@ async fn do_connect(addr: SocketAddr, opts: &ConnectOpts) -> Result<ConnCtx, Err
         fut.await?
     };
 
-    Client::new(conn)
+    // The connection is ours until it is returned: close it if AUTH
+    // failed, or it leaks (a `ConnCtx` has no `Drop`).
+    if let Err(e) = Client::new(conn)
         .maybe_auth(opts.password.as_deref(), opts.username.as_deref())
-        .await?;
+        .await
+    {
+        conn.close();
+        return Err(e);
+    }
     Ok(conn)
 }
 

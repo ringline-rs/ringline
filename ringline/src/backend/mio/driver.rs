@@ -80,6 +80,10 @@ pub(crate) struct Driver {
     pub(crate) wake_pipe_fd: RawFd,
     /// Whether to set TCP_NODELAY on accepted connections.
     pub(crate) tcp_nodelay: bool,
+    /// `ConfigBuilder::keep_open_after_peer_fin`: a TLS peer's close_notify
+    /// ends the read half and closes nothing (a plaintext FIN never closes
+    /// on mio).
+    pub(crate) keep_open_after_peer_fin: bool,
     /// Connections whose close was requested (`close_pending`), awaiting
     /// executor cleanup and slot release by the event loop's
     /// `drain_pending_closes`. An entry stays until its `pending_sends` have
@@ -242,6 +246,7 @@ impl Driver {
             connect_deadlines: vec![None; max_conn],
             wake_pipe_fd: eventfd,
             tcp_nodelay: config.tcp_nodelay,
+            keep_open_after_peer_fin: config.keep_open_after_peer_fin,
             send_completions: (0..max_conn).map(|_| VecDeque::new()).collect(),
             udp_sockets,
             udp_gro: config.udp_gro,

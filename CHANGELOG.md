@@ -24,6 +24,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   first. Backport of #1184, an agreed exception to this line taking only
   fixes.
 
+- `ConfigBuilder::keep_open_after_peer_fin(bool)`, **off by default**.
+  With it on, the peer's end of stream (its FIN, or on TLS its
+  close_notify) ends only the read half: reads return 0 as before, but
+  nothing is closed and the task is not dropped. The task can keep
+  sending from any poll, whatever woke it (a timer, a channel, another
+  connection's I/O such as a proxy's backend), and the sends reach the
+  peer in order. An accepted connection closes when its task returns or
+  a task calls `close()`. After the peer's end, a connection from
+  `connect` closes on io_uring once the task that owns it has ended, even
+  if another task has taken that task's id since; on mio it stays open
+  until a task closes it or a send on it fails. Either kind also
+  closes on a failed send (a peer that closed fully answers the first
+  send with a reset, and the next send fails and closes) and on a TLS
+  error. A FIN during a TLS handshake still closes, as with the flag off.
+  On io_uring a reset or read error that arrives before the peer's end
+  closes at once and drops the task, including a reset between a TLS
+  close_notify and the FIN; on mio it only ends the read half.
+  After the peer's FIN, on both backends, a reset is noticed only by the
+  next send. A half-open connection whose task is idle does not spin the
+  worker. **A task that never returns after the
+  peer's end keeps its connection and slot open**, and so does an
+  outbound connection a long-lived task keeps (a pool's) after the server
+  closes it, until a task closes it or a send on it fails. Reading the
+  end does not free it, and the first send after the server has closed
+  usually succeeds; the next one fails and closes it. With the flag off
+  nothing changes. It fixes, when on, the reply still lost on io_uring
+  after #1207 (a send made in a poll something other than the connection
+  woke), a reply after a `forward_to` started once the peer's FIN had
+  been read, and on mio a reply sent after a TLS close_notify that an
+  established connection read, from a later poll (20 of 20 lost with a
+  50 ms timer before the reply; mio's plaintext FIN already closes
+  nothing). Backport of the semantics of #809, opt-in on this line.
+
 ### Security
 
 - `ringline-http` and `ringline-grpc` require `zstd` 0.13.4 or later (with
@@ -49,6 +82,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   its `"0.2"` requirement, as on main.
 
 ### Fixed
+
+- `ringline-redis`, `ringline-memcache`: `ShardedClient` closes a
+  connection whose read reported that the server closed it. It was marked
+  disconnected but left open, on mio and, with `keep_open_after_peer_fin`
+  on, on io_uring, so each server close held a slot of `max_connections`
+  and, once they ran out, every command failed. `ShardedClient`, `Pool`
+  and `ClusterClient` in `ringline-redis` also close a connection whose
+  AUTH failed. It was left open in the same cases, and, when the server
+  answered AUTH with an error and did not close the connection, on both
+  backends with the flag on or off. `H2AsyncConn::connect` and
+  `connect_with_timeout` in `ringline-http` (and so
+  `HttpClient::connect_h2`, `connect_h2_with_timeout` and an HTTP/2
+  `Pool`) also close a connection whose HTTP/2 setup failed; it was left
+  open when the failure did not close it, as with
+  `keep_open_after_peer_fin` on, on both backends, when the server sends
+  close_notify before its SETTINGS.
+
+- `ringline-redis` and `ringline-memcache` (`ShardedClient` and `Pool`),
+  `ringline-ping` and `ringline-http` (`Pool`): `connect_all` closes the
+  connection it replaces in a slot that was already connected. It was
+  left open, on both backends and with `keep_open_after_peer_fin` on or
+  off, so each `connect_all` after the first (a retry after one that
+  failed part way, say) held a slot of `max_connections` for each
+  connection it replaced.
+
+- `ringline-redis`: `Pool` closes a connection it evicts after a
+  `get_stream` because `is_alive()` is false. With
+  `keep_open_after_peer_fin` on, a connection the server had closed was
+  evicted but left open, holding its slot until the task that held the
+  pool ended.
 
 - io_uring: with `tick_timeout_us(0)`, `request_shutdown()` from a task on
   an otherwise idle worker ends that worker. The request only set a
@@ -84,6 +147,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   that sees the end, or in the polls its own sends' completions wake.
   Also still lost, as before this change: a reply sent after a
   `forward_to` that was started once the peer's FIN had been processed.
+  `ConfigBuilder::keep_open_after_peer_fin(true)` (see Added) delivers
+  both.
   A close the application asks for (`ConnCtx::close()`, the connection
   task returning or panicking) is committed as before: at once when
   nothing is outstanding, otherwise by the completion of the last

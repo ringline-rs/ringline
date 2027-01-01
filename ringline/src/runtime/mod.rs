@@ -576,6 +576,11 @@ pub(crate) struct Executor {
     /// `wake_connect` to wake the correct task even when the connection index differs
     /// from the task index.
     pub(crate) owner_task: Vec<Option<u32>>,
+    /// Per connection: how many tasks had been spawned in the slot of the
+    /// task in `owner_task` when it was set (`TaskSlab::spawns`). A task that
+    /// later takes the same id sees a larger count (`has_current_owner`).
+    #[cfg(has_io_uring)]
+    owner_spawns: Vec<u32>,
     /// Per-connection recv sink for direct-to-buffer writes.
     pub(crate) recv_sinks: Vec<Option<RecvSink>>,
     /// Per-UDP-socket datagram recv queue for async tasks.
@@ -672,6 +677,8 @@ impl Executor {
                 v
             },
             owner_task: vec![None; cap],
+            #[cfg(has_io_uring)]
+            owner_spawns: vec![0; cap],
             recv_sinks: {
                 let mut v = Vec::with_capacity(cap);
                 for _ in 0..cap {
@@ -781,7 +788,51 @@ impl Executor {
         false
     }
 
-    /// Whether the task that owns `conn_index` (`owner_task`) still exists.
+    /// Make task `task_id` the owner of connection `idx` (`owner_task`).
+    pub(crate) fn set_owner(&mut self, idx: usize, task_id: u32) {
+        self.owner_task[idx] = Some(task_id);
+        #[cfg(has_io_uring)]
+        {
+            self.owner_spawns[idx] = self.task_spawns(task_id);
+        }
+    }
+
+    /// How many tasks have been spawned in the slot of task id `task_id`.
+    #[cfg(has_io_uring)]
+    fn task_spawns(&self, task_id: u32) -> u32 {
+        if task_id & waker::STANDALONE_BIT != 0 {
+            self.standalone_slab
+                .spawns(task_id & !waker::STANDALONE_BIT)
+        } else {
+            self.task_slab.spawns(task_id)
+        }
+    }
+
+    /// Whether `conn_index` has a live owner, as the peer's-FIN paths judge
+    /// it: with `keep_open_after_peer_fin` on, the task that became the owner
+    /// (`has_current_owner`); with it off, any live task with the owner's id
+    /// (`has_owner`), the check this line made before the flag.
+    #[cfg(has_io_uring)]
+    pub(crate) fn owner_alive(&self, conn_index: u32, keep_open_after_peer_fin: bool) -> bool {
+        if keep_open_after_peer_fin {
+            self.has_current_owner(conn_index)
+        } else {
+            self.has_owner(conn_index)
+        }
+    }
+
+    /// Whether the task that became the owner of `conn_index` (`set_owner`)
+    /// is still running. Unlike `has_owner`, a later task that took its id
+    /// does not count.
+    #[cfg(has_io_uring)]
+    pub(crate) fn has_current_owner(&self, conn_index: u32) -> bool {
+        self.has_owner(conn_index)
+            && self.owner_task[conn_index as usize]
+                .is_some_and(|id| self.task_spawns(id) == self.owner_spawns[conn_index as usize])
+    }
+
+    /// Whether a live task holds the id in `owner_task` for `conn_index`: the
+    /// owner, or a later task that took its id (see `has_current_owner`).
     #[cfg(has_io_uring)]
     pub(crate) fn has_owner(&self, conn_index: u32) -> bool {
         self.owner_task[conn_index as usize].is_some_and(|id| {
@@ -1139,6 +1190,58 @@ mod tests {
         assert_eq!(exec.connect_waiters.len(), 16);
         assert_eq!(exec.io_results.len(), 16);
         assert_eq!(exec.owner_task.len(), 16);
+    }
+
+    /// A task that takes the id of the ended owner is not the owner.
+    #[cfg(has_io_uring)]
+    #[test]
+    fn current_owner_is_not_a_later_task_with_the_same_id() {
+        let mut exec = Executor::new(4, 4, 4, 0, 0);
+        // Connection 2 is owned by connection 0's task, then by a standalone
+        // task. Returns the task's id.
+        fn spawn(exec: &mut Executor, standalone: bool) -> u32 {
+            if standalone {
+                exec.standalone_slab.spawn(Box::pin(async {})).unwrap() | waker::STANDALONE_BIT
+            } else {
+                exec.task_slab.spawn(0, Box::pin(async {}));
+                0
+            }
+        }
+        fn end(exec: &mut Executor, id: u32) {
+            if id & waker::STANDALONE_BIT != 0 {
+                exec.standalone_slab.remove(id & !waker::STANDALONE_BIT);
+            } else {
+                exec.task_slab.remove(id);
+            }
+        }
+        for standalone in [false, true] {
+            let owner = spawn(&mut exec, standalone);
+            exec.set_owner(2, owner);
+            assert!(exec.has_owner(2) && exec.has_current_owner(2));
+            end(&mut exec, owner);
+            assert!(!exec.has_owner(2) && !exec.has_current_owner(2));
+            assert_eq!(spawn(&mut exec, standalone), owner, "the id is reused");
+            assert!(exec.has_owner(2), "a live task has the id");
+            assert!(!exec.has_current_owner(2), "but it is not the owner");
+            // A wait by the new task makes it the owner.
+            exec.set_owner(2, owner);
+            assert!(exec.has_current_owner(2));
+            end(&mut exec, owner);
+        }
+        // A standalone task cancelled during its own poll, which then becomes
+        // the owner in the same poll, does not make the next task with its id
+        // the owner.
+        let owner = spawn(&mut exec, true);
+        let idx = owner & !waker::STANDALONE_BIT;
+        let fut = exec.standalone_slab.take_ready(idx).unwrap();
+        exec.standalone_slab.remove(idx);
+        exec.set_owner(2, owner);
+        drop(fut);
+        assert!(!exec.has_owner(2) && !exec.has_current_owner(2));
+        assert_eq!(spawn(&mut exec, true), owner, "the id is reused");
+        assert!(exec.has_owner(2), "a live task has the id");
+        assert!(!exec.has_current_owner(2), "but it is not the owner");
+        assert!(!exec.owner_alive(2, true) && exec.owner_alive(2, false));
     }
 
     #[test]

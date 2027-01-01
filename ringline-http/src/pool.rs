@@ -97,10 +97,19 @@ impl Pool {
     }
 
     /// Eagerly connect all slots.
+    ///
+    /// A slot that is already connected is connected again, and the
+    /// connection it replaces is closed.
     pub async fn connect_all(&mut self) -> Result<(), HttpError> {
         for i in 0..self.slots.len() {
             let client = self.do_connect().await?;
-            self.slots[i] = Slot::Connected(Box::new(client));
+            // Close the connection this replaces, or it leaks (a `ConnCtx`
+            // has no `Drop`).
+            if let Slot::Connected(old) =
+                std::mem::replace(&mut self.slots[i], Slot::Connected(Box::new(client)))
+            {
+                old.close();
+            }
         }
         Ok(())
     }
