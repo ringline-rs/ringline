@@ -4505,10 +4505,10 @@ mod tests {
     }
 
     /// A `Recv` that reads bytes and a one-slice `Send` that writes all its
-    /// bytes, the completions `finish_direct` finishes without `on_op_cqe`, each
-    /// leave the descriptor with no operation and no SQE, put their entry on
-    /// `free_ops`, and post one completion; the receive records whether it
-    /// left the socket empty; and a `Close` after them completes.
+    /// bytes, the completions `finish_direct` finishes without `on_op_cqe`,
+    /// each leave the descriptor with no operation and no SQE, put their
+    /// entry on `free_ops`, and post one completion; the receive records
+    /// whether it left the socket empty; and a `Close` after them completes.
     #[test]
     fn directly_finished_completions_leave_nothing_on_the_descriptor() {
         use crate::backend::completion_backend::contract::Harness;

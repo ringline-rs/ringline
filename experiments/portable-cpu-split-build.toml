@@ -5,6 +5,8 @@
 #   uring2    a byte-identical copy of uring (the A-vs-A arm)
 #   portable  ringline {ref} with RUSTFLAGS="--cfg ringline_uring_backend"
 #             (the portable driver on UringBackend)
+#   portable-base  ringline {base_ref} with the same RUSTFLAGS, built only
+#             when base_ref is set (RINGLINE-206: a fix against its parent)
 #
 # Both builds use CARGO_PROFILE_RELEASE_DEBUG=line-tables-only so a profile
 # can name inlined code by source line; neither has frame pointers. The job
@@ -14,6 +16,7 @@ name = "portable-cpu-split build ({ref})"
 [params]
 repo = "https://github.com/ringline-rs/ringline"
 ref  = "5471c569c7b7b7aedb1979c75065772ec56c4363"
+base_ref = ""
 
 [[jobs]]
 name = "build"
@@ -27,7 +30,7 @@ slots = 1
 memory_gib = 8
 ports = 0
 gpu = false
-payload_timeout = 5400
+payload_timeout = 7200
 artifacts = ["/home/anvil/bins.tgz", "/home/anvil/build.log"]
 upload = true
 payload = '''
@@ -52,18 +55,27 @@ cd /home/anvil
   }
   build uring "" || exit 1
   build portable "--cfg ringline_uring_backend" || exit 1
+  m=$(git -C src rev-parse HEAD)
+  arms="uring uring2 portable"
+  base="{base_ref}"
+  if [ -n "$base" ]; then
+    git -C src checkout -q --detach "$base" || exit 1
+    build portable-base "--cfg ringline_uring_backend" || exit 1
+    b=$(git -C src rev-parse HEAD)
+    arms="$arms portable-base"
+  fi
   cp -a out/uring out/uring2
   chmod +x out/*/*
   sha256sum out/*/*
-  for arm in uring uring2 portable; do
+  for arm in $arms; do
     got=$(./out/$arm/bench-server --print-backend)
     case "$arm:$got" in
-      uring:io_uring|uring2:io_uring|portable:portable-io_uring) echo "backend ok: $arm -> $got" ;;
+      uring:io_uring|uring2:io_uring|portable:portable-io_uring|portable-base:portable-io_uring) echo "backend ok: $arm -> $got" ;;
       *) echo "BACKEND MISMATCH: $arm built as $got"; exit 1 ;;
     esac
   done
-  m=$(git -C src rev-parse HEAD)
-  ( echo "uring $m"; echo "uring2 $m (copy of uring)"; echo "portable $m --cfg ringline_uring_backend" ) > out/COMMITS
+  ( echo "uring $m"; echo "uring2 $m (copy of uring)"; echo "portable $m --cfg ringline_uring_backend"
+    [ -n "$base" ] && echo "portable-base $b --cfg ringline_uring_backend" ) > out/COMMITS
   cat out/COMMITS
   tar czf bins.tgz out
 } 2>&1 | tee /home/anvil/build.log
