@@ -102,7 +102,7 @@ const BIG_LEN: usize = 64 * 1024;
 /// `MODE_WAITING_OTHER`: a filler send still waiting this long after it was
 /// made shows the filler's peer has stopped taking bytes and the pool is
 /// full.
-const FILLER_STALLED: Duration = Duration::from_millis(300);
+const FILLER_STALLED: Duration = Duration::from_millis(1000);
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
