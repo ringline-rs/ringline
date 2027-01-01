@@ -5,6 +5,13 @@
 //! the same poll, with nothing queued before it, is refused (io_uring; mio
 //! accepts and delivers it).
 //!
+//! With two sends outstanding at the close (a `send_nowait` queued behind
+//! the writer's send), the same holds, with `keep_open_after_peer_fin` off
+//! and on: every byte a send accepted before the close reaches the peer, and
+//! the writer is refused after it (RINGLINE-212, fault B). Each completion
+//! used to wake the writer, whose next send was accepted and queued before
+//! the queue drained, so the last outstanding send never ended.
+//!
 //! The deferral that lets a task reply after the peer's end of stream
 //! (#371) is for a close the peer or the runtime asked for, and must not
 //! apply to the application's close: each awaited send's completion would
@@ -31,6 +38,9 @@ const MODE_CLOSE_WRITER: u8 = 0;
 const MODE_RETURN_WRITER: u8 = 1;
 const MODE_CLOSE_SEND: u8 = 2;
 const MODE_PANIC_WRITER: u8 = 3;
+/// As `MODE_CLOSE_WRITER`, with a `send_nowait` queued just before the
+/// close, at 0.3 s, so two sends are outstanding.
+const MODE_CLOSE_TWO_SENDS: u8 = 4;
 
 static MODE: AtomicU8 = AtomicU8::new(0);
 /// When the connection task closed, returned or panicked.
@@ -43,6 +53,11 @@ static WRITERS_DONE: AtomicUsize = AtomicUsize::new(0);
 /// `close_send`: sends after `close()` that were accepted.
 static ACCEPTED_AFTER_CLOSE: AtomicUsize = AtomicUsize::new(0);
 static CLOSE_SENDS: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of the sends the connection accepted (the writer's and the
+/// `send_nowait`); all of them must reach the peer.
+static ACCEPTED_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// `MODE_CLOSE_TWO_SENDS`: the queued send's length.
+const QUEUED_LEN: usize = 50_000;
 
 const WRITER_LIMIT: Duration = Duration::from_secs(4);
 /// How soon after the close the writer must be refused and the peer see
@@ -74,7 +89,10 @@ impl AsyncEventHandler for AppClose {
                         break;
                     }
                     let refused = match conn.send(&[7u8; 1024]) {
-                        Ok(fut) => fut.await.is_err(),
+                        Ok(fut) => {
+                            ACCEPTED_BYTES.fetch_add(1024, Ordering::SeqCst);
+                            fut.await.is_err()
+                        }
                         Err(_) => true,
                     };
                     if refused {
@@ -87,9 +105,20 @@ impl AsyncEventHandler for AppClose {
             })
             .expect("spawn writer");
             // Let the writer get going.
-            ringline::sleep(Duration::from_millis(100)).await;
+            let pause = if mode == MODE_CLOSE_TWO_SENDS {
+                300
+            } else {
+                100
+            };
+            ringline::sleep(Duration::from_millis(pause)).await;
+            if mode == MODE_CLOSE_TWO_SENDS {
+                // Queued behind the writer's send in flight.
+                conn.send_nowait(&[9u8; QUEUED_LEN])
+                    .expect("the send before the close is accepted");
+                ACCEPTED_BYTES.fetch_add(QUEUED_LEN, Ordering::SeqCst);
+            }
             *CLOSED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            if mode == MODE_CLOSE_WRITER {
+            if mode == MODE_CLOSE_WRITER || mode == MODE_CLOSE_TWO_SENDS {
                 conn.close();
                 // Stay alive, so the close is `close()`'s and not the
                 // task's return.
@@ -129,6 +158,11 @@ fn builder() -> ConfigBuilder {
         .workers(1)
         .pin_to_core(false)
         .max_connections(4)
+}
+
+/// With `keep_open_after_peer_fin` set to `keep_open`.
+fn builder_with(keep_open: bool) -> ConfigBuilder {
+    builder().keep_open_after_peer_fin(keep_open)
 }
 
 struct Tls {
@@ -215,11 +249,15 @@ fn slot(m: &Mutex<Option<Instant>>) -> Option<Instant> {
 }
 
 fn writer_case(mode: u8, tls: bool) {
+    writer_case_with(mode, tls, false);
+}
+
+fn writer_case_with(mode: u8, tls: bool, keep_open: bool) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     MODE.store(mode, Ordering::SeqCst);
     WRITERS_DONE.store(0, Ordering::SeqCst);
     let configs = tls.then(tls_configs);
-    let mut b = builder();
+    let mut b = builder_with(keep_open);
     if let Some(c) = &configs {
         b = b.tls(ringline::TlsConfig::new(c.server.clone()));
     }
@@ -227,10 +265,16 @@ fn writer_case(mode: u8, tls: bool) {
     for run in 0..RUNS {
         *CLOSED_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *WRITER_REFUSED_AT.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let (_n, end) = exchange(addr, configs.as_ref().map(|c| &c.client));
+        ACCEPTED_BYTES.store(0, Ordering::SeqCst);
+        let (n, end) = exchange(addr, configs.as_ref().map(|c| &c.client));
         wait_until("the writer to end", || {
             WRITERS_DONE.load(Ordering::SeqCst) == run + 1
         });
+        assert_eq!(
+            n,
+            ACCEPTED_BYTES.load(Ordering::SeqCst),
+            "run {run}: the peer got {n} bytes; the sends accepted had more"
+        );
         let closed = slot(&CLOSED_AT).expect("the task closed");
         let refused = slot(&WRITER_REFUSED_AT)
             .unwrap_or_else(|| panic!("run {run}: the writer was still accepted after the close"));
@@ -306,6 +350,36 @@ fn task_panic_refuses_a_looping_writer_plaintext() {
 #[test]
 fn task_panic_refuses_a_looping_writer_tls() {
     writer_case(MODE_PANIC_WRITER, true);
+}
+
+#[test]
+fn close_with_two_sends_outstanding_refuses_a_looping_writer_plaintext() {
+    writer_case_with(MODE_CLOSE_TWO_SENDS, false, false);
+}
+
+#[test]
+fn close_with_two_sends_outstanding_refuses_a_looping_writer_tls() {
+    writer_case_with(MODE_CLOSE_TWO_SENDS, true, false);
+}
+
+#[test]
+fn close_with_two_sends_outstanding_refuses_a_looping_writer_plaintext_keep_open() {
+    writer_case_with(MODE_CLOSE_TWO_SENDS, false, true);
+}
+
+#[test]
+fn close_with_two_sends_outstanding_refuses_a_looping_writer_tls_keep_open() {
+    writer_case_with(MODE_CLOSE_TWO_SENDS, true, true);
+}
+
+#[test]
+fn close_refuses_a_looping_writer_plaintext_keep_open() {
+    writer_case_with(MODE_CLOSE_WRITER, false, true);
+}
+
+#[test]
+fn close_refuses_a_looping_writer_tls_keep_open() {
+    writer_case_with(MODE_CLOSE_WRITER, true, true);
 }
 
 // mio accepts a send made after `close()` and delivers it before the
