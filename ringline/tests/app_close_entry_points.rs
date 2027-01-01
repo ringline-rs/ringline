@@ -9,9 +9,15 @@
 //! `forward_to_conn` from the second connection into it. The first client
 //! must read the bytes sent before the close and then the end.
 //!
+//! The `*_after_the_task_returns_*` tests end the sink with its connection
+//! task's return instead of `close()` (RINGLINE-226): the sink's task
+//! returns once the second connection's request arrives, and the entry
+//! points are tried after that, with the same results.
+//!
 //! A bounded send already waiting for send-pool capacity at the close is
 //! covered by `ticket_order.rs`'s
-//! `close_fails_a_bounded_send_waiting_on_the_connection`.
+//! `close_fails_a_bounded_send_waiting_on_the_connection`, and one waiting
+//! at the task's return by `task_return_refuses_sends.rs`.
 
 #![allow(clippy::manual_async_fn)]
 
@@ -19,6 +25,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,9 +40,23 @@ static SERIAL: Mutex<()> = Mutex::new(());
 /// Each entry point and how it ended: `Ok` or the error's kind and message.
 static RESULTS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
 static DONE: Mutex<bool> = Mutex::new(false);
+/// The sink is ended by its task's return, not by `close()`.
+static BY_RETURN: AtomicBool = AtomicBool::new(false);
+/// Set by the second connection's task: the sink's task returns now.
+static RETURN_NOW: AtomicBool = AtomicBool::new(false);
+/// Set by the sink's task as it returns.
+static RETURNED: AtomicBool = AtomicBool::new(false);
 
-/// Sent on the sink before the close; the peer must read exactly this.
+/// Sent on the sink before the close, followed by `FILL_SENDS` sends of
+/// `FILL_LEN` bytes of `FILL_BYTE`; the peer must read exactly these.
 const BEFORE: &[u8] = b"before the close";
+/// The fill keeps bytes queued on the sink while the entry points are
+/// tried, since the peer does not read until later: the sink's Close then
+/// waits for them, and its slot still holds it, so a send that is not
+/// refused is accepted rather than refused as stale.
+const FILL_SENDS: usize = 512;
+const FILL_LEN: usize = 16384;
+const FILL_BYTE: u8 = b'f';
 
 thread_local! {
     /// The first connection's send half, on the single worker.
@@ -67,16 +88,36 @@ impl AsyncEventHandler for Closer {
                 // The first connection: send what must arrive, and keep the
                 // send half for the second connection's task.
                 drop(tx.send(BEFORE).expect("the send before the close"));
+                for _ in 0..FILL_SENDS {
+                    drop(tx.send(&[FILL_BYTE; FILL_LEN]).expect("a fill send"));
+                }
                 SINK.with(|s| *s.borrow_mut() = Some(tx));
                 // Keep the receive half alive: dropping both halves would
                 // close the connection.
-                ringline::sleep(Duration::from_secs(10)).await;
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(10) {
+                    if RETURN_NOW.load(Ordering::SeqCst) {
+                        RETURNED.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    ringline::sleep(Duration::from_millis(1)).await;
+                }
                 drop(rx);
                 return;
             };
             // The client sends the forward's bytes behind its request.
             let _ = rx.recv_ready().await;
-            sink.close();
+            if BY_RETURN.load(Ordering::SeqCst) {
+                // The sink's task returns; its return closes the sink in the
+                // poll that returns, before this task runs again.
+                RETURN_NOW.store(true, Ordering::SeqCst);
+                while !RETURNED.load(Ordering::SeqCst) {
+                    ringline::sleep(Duration::from_millis(1)).await;
+                }
+                ringline::yield_now().await;
+            } else {
+                sink.close();
+            }
             // First, in the poll that closed, while the sink's slot still
             // holds it: once its Close has completed, a forward into it is
             // refused with `EPIPE` for the stale slot, whatever the close.
@@ -200,10 +241,13 @@ impl Client {
     }
 }
 
-fn case(tls: bool) {
+fn case(tls: bool, by_return: bool) {
     let _serial = lock(&SERIAL);
     lock(&RESULTS).clear();
     *lock(&DONE) = false;
+    BY_RETURN.store(by_return, Ordering::SeqCst);
+    RETURN_NOW.store(false, Ordering::SeqCst);
+    RETURNED.store(false, Ordering::SeqCst);
     let configs = tls.then(tls_configs);
     let mut b = ConfigBuilder::new()
         .workers(1)
@@ -230,6 +274,8 @@ fn case(tls: bool) {
     source.write(b"second");
     std::thread::sleep(Duration::from_millis(100));
     source.write(b"forward");
+    // Leave the fill unread while the server tries the entry points.
+    std::thread::sleep(Duration::from_millis(200));
 
     let got = sink.read_to_end();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -253,15 +299,24 @@ fn case(tls: bool) {
         .collect();
     assert!(
         accepted.is_empty(),
-        "entry points not refused after close(): {accepted:?}"
+        "entry points not refused after {}: {accepted:?}",
+        if by_return {
+            "the task's return"
+        } else {
+            "close()"
+        }
     );
     assert_eq!(results.len(), 8, "every entry point ran: {results:?}");
+    let mut expected = BEFORE.to_vec();
+    expected.resize(BEFORE.len() + FILL_SENDS * FILL_LEN, FILL_BYTE);
     assert_eq!(
-        got,
-        BEFORE,
-        "the peer got {:?}",
-        String::from_utf8_lossy(&got)
+        got.len(),
+        expected.len(),
+        "the peer got {} bytes, not the {} sent before the end",
+        got.len(),
+        expected.len()
     );
+    assert!(got == expected, "the peer's bytes differ from those sent");
     drop(source);
     runtime.shutdown();
     for h in handles {
@@ -271,10 +326,20 @@ fn case(tls: bool) {
 
 #[test]
 fn every_send_entry_point_is_refused_after_close_plaintext() {
-    case(false);
+    case(false, false);
 }
 
 #[test]
 fn every_send_entry_point_is_refused_after_close_tls() {
-    case(true);
+    case(true, false);
+}
+
+#[test]
+fn every_send_entry_point_is_refused_after_the_task_returns_plaintext() {
+    case(false, true);
+}
+
+#[test]
+fn every_send_entry_point_is_refused_after_the_task_returns_tls() {
+    case(true, true);
 }
