@@ -2,7 +2,7 @@
 
 - **Status:** closed. The TLS prediction held; part 1 (region, fwd) not resolved at these floors; CPU per op: no change resolved, as predicted. RINGLINE-202 is worth merging.
 - **Span:** Jan 2027 · RINGLINE-222 · specs `experiments/portable-cpu-split-build.toml` and `experiments/ringline-206-cuts.toml` (run with parameters); analysis `experiments/ringline-222-analyze.py`, output `experiments/ringline-222-analysis.md`; ledger `experiments/ringline-222-ledger.md` · SystemsLab context `01a2d189-cf4a-7095-95c5-e8ef77dfb01a`, experiments `01a2d189-e9a4-71bf-10fc-a5cca03e8821` (build) and `01a2d18d-0152-7189-b593-103fecdccea0` (rig)
-- **Doc:** autobahn `experiments/RINGLINE-222-portable-send-cuts` (same text)
+- **Doc:** autobahn `experiments/ringline-222-portable-send-cuts` (same text)
 - **Follows:** RINGLINE-206 ([2027-01-portable-completion-cuts.md](2027-01-portable-completion-cuts.md))
 
 ## Question
