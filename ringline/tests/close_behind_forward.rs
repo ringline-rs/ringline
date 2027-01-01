@@ -12,10 +12,10 @@
 //! that never takes its bytes, so the slot is freed within 3 s, with the
 //! flag off and on.
 //!
-//! After the application's close, `forward_held` resolves `Ok(0)` when the
-//! close gave the held buffers back (`ConnCtx::close`), and is refused with
-//! `NotConnected` when they are still held (`DriverCtx::close`); the peer
-//! gets no more bytes either way.
+//! After the application's close, `ConnCtx::close` or `DriverCtx::close`,
+//! `forward_held` resolves `Ok(0)`: the close gave the held buffers back
+//! (`DriverCtx::close` too since RINGLINE-224), and the peer gets no more
+//! bytes.
 #![cfg(has_io_uring)]
 #![allow(clippy::manual_async_fn)]
 
@@ -422,12 +422,14 @@ fn forward_held_after_conn_close_resolves_zero() {
     }
 }
 
-/// `DriverCtx::close` leaves the held buffers: `forward_held` is refused
-/// with `NotConnected`, and they are not sent.
+/// `DriverCtx::close` gives the held buffers back to the ring, as
+/// `ConnCtx::close` does: `forward_held` finds the hold empty and resolves
+/// `Ok(0)`, and they are not sent. (Before RINGLINE-224 the buffers stayed
+/// held, and `forward_held` was refused with `NotConnected`.)
 #[test]
-fn forward_held_after_driver_close_is_refused() {
+fn forward_held_after_driver_close_resolves_zero() {
     for keep_open in [false, true] {
         let events = forward_held_after_close(MODE_HELD_DRIVER_CLOSE, keep_open);
-        assert_eq!(events, vec!["forward_held Err(NotConnected)".to_string()]);
+        assert_eq!(events, vec!["forward_held Ok(0)".to_string()]);
     }
 }

@@ -264,6 +264,13 @@ pub(crate) struct Driver {
     /// The open connections from `connect` with `recv_forward` set. A task's
     /// end clears its ownership of these (`disown_forwarders`).
     pub(crate) outbound_forwarders: Vec<u32>,
+    /// Closes `DriverCtx::close` started in the callback that just ran, as
+    /// `(conn_index, generation, started_here)`: `started_here` is false when
+    /// the connection was already closing. The `DriverCtx` borrows only part
+    /// of the driver, so the rest of the close (`finish_ctx_closes`) runs
+    /// once the callback has returned and before anything else touches the
+    /// connection.
+    pub(crate) ctx_closes: Vec<(u32, u32, bool)>,
     /// A `ForwardToFuture` was dropped before it resolved and no other has
     /// been polled since: nothing will forward what is held, so a FIN closes
     /// at once.
@@ -701,6 +708,7 @@ impl Driver {
             read_half_ended: vec![false; config.max_connections as usize],
             fin_deferred_outbound: Vec::new(),
             outbound_forwarders: Vec::new(),
+            ctx_closes: Vec::new(),
             forward_dropped: vec![false; config.max_connections as usize],
             recv_domain: vec![
                 crate::recv::domain::RecvDomain::default();
@@ -909,6 +917,7 @@ impl Driver {
             fs_cmd_slab: &mut self.fs_cmd_slab,
             fs_fd_base: self.fs_fd_base,
             pending_finalize_closes: &mut self.pending_finalize_closes,
+            ctx_closes: &mut self.ctx_closes,
             pending_send_retries: &mut self.pending_send_retries,
             close_notify_timeout: self.close_notify_timeout,
             next_disk_io_seq: &mut self.next_disk_io_seq,
@@ -967,6 +976,19 @@ impl Driver {
     /// it also restores the domain to the default in case a slot is reused
     /// without an intervening close.
     pub(crate) fn reset_segment_state(&mut self, conn_index: u32) {
+        // The buffers held for `forward_held` are given back at close and
+        // again at the `Close` completion (`release_recv_hold`); one left here
+        // would be the previous connection's bytes, read by the next
+        // (RINGLINE-224). Not cleared here: a bid in the hold is still out of
+        // the ring, and dropping it would leak it.
+        debug_assert!(
+            self.recv_hold[conn_index as usize].is_empty(),
+            "slot {conn_index} reused with buffers held for forward_held"
+        );
+        debug_assert!(
+            !self.recv_forward[conn_index as usize],
+            "slot {conn_index} reused with recv_forward set"
+        );
         self.recv_domain[conn_index as usize] = crate::recv::domain::RecvDomain::default();
         self.segment_hold[conn_index as usize].clear();
         // The pin slot should already be None (close drains it), but clear it
@@ -1221,23 +1243,105 @@ impl Driver {
         } else {
             return;
         }
-        // Replenish any held (not-yet-forwarded) zero-copy recv buffers so their
-        // bids aren't leaked, and clear the opt-in flag for slot reuse. An
-        // in-flight forward's bids live in its slab entry (already drained from
-        // recv_hold) and are replenished by its own completion handler.
-        if self.recv_forward[conn_index as usize] {
-            for pending in self.recv_hold[conn_index as usize].drain(..) {
-                self.pending_replenish.push(pending.bid);
-            }
-            self.recv_forward[conn_index as usize] = false;
-            if let Some(pos) = self
+        self.release_recv_state_for_close(conn_index, stop_forward);
+        // An active chain keeps its state: its SQEs are already in the kernel
+        // and their CQEs drive the chain accounting to completion (an error
+        // in one linked op cancels the rest — still CQEs). `close_pending`
+        // is set below and `try_finalize_close` defers the Close until the
+        // chain drains, so the Close cannot recycle the slot while chain
+        // CQEs are outstanding. (An earlier version called
+        // `chain_table.cancel` here, which *dropped* the accounting and let
+        // the Close race the still-in-flight chain sends.)
+        // Defer the actual `Close` SQE until every queued send has
+        // drained through the regular `submit_next_queued` cycle and
+        // its CQE has been handled. Two earlier mistakes are worth
+        // calling out:
+        //
+        //   (a) The original code called `drain_conn_send_queue`,
+        //       which freed slab/pool resources for queued sends
+        //       *without ever submitting them* — silently dropping
+        //       every byte queued behind the in-flight send.
+        //
+        //   (b) An interim attempt pushed all queued SQEs in parallel
+        //       at close time, but io_uring doesn't strictly order
+        //       independent SQEs, so the kernel could process them
+        //       out of order and scramble the byte stream. (Visible
+        //       in release mode where the SQEs land close together.)
+        //
+        // The current rule: this call never commits the Close. It leaves
+        // in_flight + queue alone and marks `close_pending`. With nothing
+        // outstanding it registers the connection on
+        // `pending_finalize_closes`; otherwise the completion that drains
+        // the last send, chain, `Shutdown` or forward write registers it
+        // (`defer_finalize_close`). Either way the event loop's
+        // end-of-iteration drain commits it, after the task poll, so a send
+        // the woken task queues goes out first (#371, #771). An
+        // application's close does not wait for the drain: `close_by_app`
+        // commits it at once, or that completion does. `DriverCtx::close`
+        // does its own send-side setup (a TLS close_notify and its deadline)
+        // and shares only the teardown above (`finish_ctx_closes`); with
+        // nothing outstanding it waits for the drain. `end_after_send_error` and `force_finalize_close` call
+        // `try_finalize_close` themselves.
+        let state = &mut self.send_queues[conn_index as usize];
+        state.close_pending = true;
+        if state.in_flight {
+            // Something is in-flight; wait for its CQE to drain the queue.
+            return;
+        }
+        // Nothing in-flight but queue has items — start the serialized drain:
+        // submit only the queue head (submit_next_queued coalesces a safe
+        // run) and let each CQE pull the next entry. Pushing the whole queue
+        // as parallel SQEs here would repeat "mistake (b)" above.
+        if !state.queue.is_empty() {
+            state.in_flight = true;
+            // A `false` here means the head was parked (SQ still full):
+            // it stays queued with `in_flight = true`, `drain_send_retries`
+            // re-pushes it, and `close_pending` keeps the Close deferred
+            // behind it until it drains or the retry cap fails the send.
+            self.submit_next_queued(conn_index);
+        } else if !self.pending_finalize_closes.contains(&conn_index) {
+            // Nothing queued: register the close for the event loop's
+            // end-of-iteration drain, which commits it after the task's
+            // poll; a send queued in that poll drains under `close_pending`
+            // first (#371).
+            self.pending_finalize_closes.push(conn_index);
+        }
+    }
+
+    /// Give back the received buffers a connection still holds for
+    /// `forward_held` (`recv_hold`) to the ring, exactly once (the hold is
+    /// drained), and clear its opt-in flag and its entry on
+    /// `outbound_forwarders`. An in-flight forward's bids live in its slab
+    /// entry (already drained from recv_hold) and are replenished by its own
+    /// completion handler. Called by a close (`release_recv_state_for_close`)
+    /// and, as a backstop, by the `Close` completion (`handle_close`).
+    pub(crate) fn release_recv_hold(&mut self, conn_index: u32) {
+        let ci = conn_index as usize;
+        for pending in self.recv_hold[ci].drain(..) {
+            self.pending_replenish.push(pending.bid);
+        }
+        if std::mem::take(&mut self.recv_forward[ci])
+            && let Some(pos) = self
                 .outbound_forwarders
                 .iter()
                 .position(|&c| c == conn_index)
-            {
-                self.outbound_forwarders.swap_remove(pos);
-            }
+        {
+            self.outbound_forwarders.swap_remove(pos);
         }
+    }
+
+    /// The receive- and forward-side teardown of a close: every close the
+    /// application or the runtime starts runs it, `close_connection` and
+    /// `DriverCtx::close` (through `finish_ctx_closes`) alike. Gives the
+    /// buffers held for `forward_held` back to the ring, clears the
+    /// per-connection forward, FIN and throttle flags, and, with
+    /// `stop_forward`, stops an in-flight `forward_to` write
+    /// (`stop_forward_for_close`) or drops a completed one's result. Safe to
+    /// run twice: the hold is drained, and the stop is guarded.
+    pub(crate) fn release_recv_state_for_close(&mut self, conn_index: u32, stop_forward: bool) {
+        // Replenish any held (not-yet-forwarded) zero-copy recv buffers so their
+        // bids aren't leaked, and clear the opt-in flag for slot reuse.
+        self.release_recv_hold(conn_index);
         self.recv_fin_deferred[conn_index as usize] = false;
         self.read_half_ended[conn_index as usize] = false;
         // Do NOT drain held segmented-recv buffers here. When a peer FIN drives
@@ -1297,67 +1401,6 @@ impl Driver {
         // generation-checked in handle_recv_fallback and only releases its
         // pool slot — it can no longer touch connection state.
         self.recv_fallback_inflight[conn_index as usize] = false;
-        // An active chain keeps its state: its SQEs are already in the kernel
-        // and their CQEs drive the chain accounting to completion (an error
-        // in one linked op cancels the rest — still CQEs). `close_pending`
-        // is set below and `try_finalize_close` defers the Close until the
-        // chain drains, so the Close cannot recycle the slot while chain
-        // CQEs are outstanding. (An earlier version called
-        // `chain_table.cancel` here, which *dropped* the accounting and let
-        // the Close race the still-in-flight chain sends.)
-        // Defer the actual `Close` SQE until every queued send has
-        // drained through the regular `submit_next_queued` cycle and
-        // its CQE has been handled. Two earlier mistakes are worth
-        // calling out:
-        //
-        //   (a) The original code called `drain_conn_send_queue`,
-        //       which freed slab/pool resources for queued sends
-        //       *without ever submitting them* — silently dropping
-        //       every byte queued behind the in-flight send.
-        //
-        //   (b) An interim attempt pushed all queued SQEs in parallel
-        //       at close time, but io_uring doesn't strictly order
-        //       independent SQEs, so the kernel could process them
-        //       out of order and scramble the byte stream. (Visible
-        //       in release mode where the SQEs land close together.)
-        //
-        // The current rule: this call never commits the Close. It leaves
-        // in_flight + queue alone and marks `close_pending`. With nothing
-        // outstanding it registers the connection on
-        // `pending_finalize_closes`; otherwise the completion that drains
-        // the last send, chain, `Shutdown` or forward write registers it
-        // (`defer_finalize_close`). Either way the event loop's
-        // end-of-iteration drain commits it, after the task poll, so a send
-        // the woken task queues goes out first (#371, #771). An
-        // application's close does not wait for the drain: `close_by_app`
-        // commits it at once, or that completion does. `DriverCtx::close`
-        // does not come through here; with nothing outstanding it waits for
-        // the drain. `end_after_send_error` and `force_finalize_close` call
-        // `try_finalize_close` themselves.
-        let state = &mut self.send_queues[conn_index as usize];
-        state.close_pending = true;
-        if state.in_flight {
-            // Something is in-flight; wait for its CQE to drain the queue.
-            return;
-        }
-        // Nothing in-flight but queue has items — start the serialized drain:
-        // submit only the queue head (submit_next_queued coalesces a safe
-        // run) and let each CQE pull the next entry. Pushing the whole queue
-        // as parallel SQEs here would repeat "mistake (b)" above.
-        if !state.queue.is_empty() {
-            state.in_flight = true;
-            // A `false` here means the head was parked (SQ still full):
-            // it stays queued with `in_flight = true`, `drain_send_retries`
-            // re-pushes it, and `close_pending` keeps the Close deferred
-            // behind it until it drains or the retry cap fails the send.
-            self.submit_next_queued(conn_index);
-        } else if !self.pending_finalize_closes.contains(&conn_index) {
-            // Nothing queued: register the close for the event loop's
-            // end-of-iteration drain, which commits it after the task's
-            // poll; a send queued in that poll drains under `close_pending`
-            // first (#371).
-            self.pending_finalize_closes.push(conn_index);
-        }
     }
 
     /// With `keep_open_after_peer_fin`: the peer's end of stream (its FIN,
@@ -1519,6 +1562,40 @@ impl Driver {
         // application's close stops it.
         self.stop_forward_for_close(conn_index);
         self.try_finalize_close(conn_index);
+    }
+
+    /// The rest of each close `DriverCtx::close` started in the callback that
+    /// just returned: the same receive- and forward-side teardown as
+    /// `close_connection` (`release_recv_state_for_close`), so the buffers
+    /// held for `forward_held` go back to the ring and an in-flight
+    /// `forward_to` write is cancelled, as after `ConnCtx::close`. For a
+    /// connection that was already closing (the peer's FIN or close_notify
+    /// started it) only the forward is stopped, as `close_by_app` does.
+    /// The Close itself is committed as before: by the end-of-iteration
+    /// drain, or by the completion of the last outstanding work.
+    ///
+    /// Leaving this out gave the next connection in the slot the previous
+    /// one's held bytes (RINGLINE-224).
+    pub(crate) fn finish_ctx_closes(&mut self) {
+        if self.ctx_closes.is_empty() {
+            return;
+        }
+        let mut closes = std::mem::take(&mut self.ctx_closes);
+        for (conn_index, generation, started_here) in closes.drain(..) {
+            // No Close is committed inside a callback, so the slot still
+            // holds the connection; checked all the same.
+            if self.connections.get(conn_index).is_none()
+                || self.connections.generation(conn_index) != generation
+            {
+                continue;
+            }
+            if started_here {
+                self.release_recv_state_for_close(conn_index, true);
+            } else {
+                self.stop_forward_for_close(conn_index);
+            }
+        }
+        self.ctx_closes = closes;
     }
 
     /// Stop the in-flight forward write of a connection that is closing:

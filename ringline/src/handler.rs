@@ -269,6 +269,10 @@ pub struct DriverCtx<'a> {
     /// on the same deferred path as `close_connection` — the Close SQE is
     /// only submitted once in-flight sends, queued sends, and chains drain.
     pub(crate) pending_finalize_closes: &'a mut Vec<u32>,
+    /// Closes started by `DriverCtx::close`, finished by the event loop once
+    /// the callback returns (`Driver::finish_ctx_closes`). Same list as
+    /// `backend::uring::driver::Driver::ctx_closes`.
+    pub(crate) ctx_closes: &'a mut Vec<(u32, u32, bool)>,
     /// Connections whose queued head send could not be pushed (SQ still
     /// full after submit); `submit_or_queue` parks the entry here instead of
     /// failing. Same list as `backend::uring::driver::Driver::pending_send_retries`,
@@ -628,9 +632,22 @@ impl<'a> DriverCtx<'a> {
             // `cancel()` marks the receive side closed without starting a
             // close, so the mark alone does not mean a close is pending.
             let state = &self.send_queues[conn.index as usize];
-            if matches!(conn_state.recv_mode, crate::connection::RecvMode::Closed)
-                && (state.close_pending || state.close_submitted)
+            let already_closing =
+                matches!(conn_state.recv_mode, crate::connection::RecvMode::Closed)
+                    && (state.close_pending || state.close_submitted);
+            // The receive- and forward-side teardown needs parts of the
+            // driver this ctx does not borrow; the event loop runs it once
+            // the callback returns (`Driver::finish_ctx_closes`), the same
+            // teardown as `ConnCtx::close`.
+            if !self
+                .ctx_closes
+                .iter()
+                .any(|&(i, g, _)| i == conn.index && g == conn.generation)
             {
+                self.ctx_closes
+                    .push((conn.index, conn.generation, !already_closing));
+            }
+            if already_closing {
                 return;
             }
             conn_state.recv_mode = crate::connection::RecvMode::Closed;
